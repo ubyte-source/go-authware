@@ -1,13 +1,13 @@
 GO            ?= go
-GOLANGCI_LINT ?= GOTOOLCHAIN=go1.27.4 $(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
-GOVULNCHECK   ?= $(GO) run golang.org/x/vuln/cmd/govulncheck@v1.9.0
-DEADCODE      ?= $(GO) run golang.org/x/tools/cmd/deadcode@v0.52.0
+GOLANGCI_LINT ?= GOTOOLCHAIN=go1.27.5 $(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+GOVULNCHECK   ?= $(GO) run golang.org/x/vuln/cmd/govulncheck@v1.11.0
+DEADCODE      ?= $(GO) run golang.org/x/tools/cmd/deadcode@v0.54.0
 FUZZTIME      ?= 30s
 FUZZ_TARGETS  ?=
 # FUZZ_GO runs the fuzzer of Go 1.27, which ends a FUZZTIME run without a
 # spurious "context deadline exceeded" failure.
-FUZZ_GO       ?= GOTOOLCHAIN=go1.27.4 $(GO)
-NILAWAY       ?= $(GO) run go.uber.org/nilaway/cmd/nilaway@v0.0.0-20261112030514-ccd005690d1e
+FUZZ_GO       ?= GOTOOLCHAIN=go1.27.5 $(GO)
+NILAWAY       ?= $(GO) run go.uber.org/nilaway/cmd/nilaway@v0.0.0-20261221013447-adfa1f863cc3
 TESTTIME_MAX  ?= 10
 RACECOUNT     ?= 10
 FINAL_FUZZTIME ?= 60s
