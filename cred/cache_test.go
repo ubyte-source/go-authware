@@ -719,10 +719,12 @@ func TestCachedSourceFetchShares(t *testing.T) {
 		t.Fatalf(wantCache, err)
 	}
 	tok, err := c.fetch(t.Context())
-	if err != nil || tok == own || tok.rendered.Reveal() != dpopABC || !own.rendered.IsZero() ||
-		c.cur.Load().tok != tok {
-		t.Fatalf("fetch = %p rendering %q, %v, source token %p rendering %t; want a cached copy rendering DPoP abc",
-			tok, tok.rendered.Reveal(), err, own, !own.rendered.IsZero())
+	if err != nil {
+		t.Fatalf("fetch = %v, want a cached copy rendering DPoP abc", err)
+	}
+	if tok == own || tok.rendered.Reveal() != dpopABC || !own.rendered.IsZero() || c.cur.Load().tok != tok {
+		t.Fatalf("fetch = %p rendering %q, source token %p rendering %t; want a cached copy rendering DPoP abc",
+			tok, tok.rendered.Reveal(), own, !own.rendered.IsZero())
 	}
 }
 

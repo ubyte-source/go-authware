@@ -104,8 +104,11 @@ func TestConfigFromEnvPinEncodings(t *testing.T) {
 		clearAuthEnv(t)
 		t.Setenv("AUTH_MTLS_SPKI_PINS", enc.EncodeToString(pin))
 		cfg, err := ConfigFromEnv("")
-		if err != nil || len(cfg.MTLS.AllowedSPKIPins) != 1 || !bytes.Equal(cfg.MTLS.AllowedSPKIPins[0], pin) {
-			t.Fatalf("pins = %x, %v, want [%x]", cfg.MTLS.AllowedSPKIPins, err, pin)
+		if err != nil {
+			t.Fatalf(wantEnvConfig, err)
+		}
+		if len(cfg.MTLS.AllowedSPKIPins) != 1 || !bytes.Equal(cfg.MTLS.AllowedSPKIPins[0], pin) {
+			t.Fatalf("pins = %x, want [%x]", cfg.MTLS.AllowedSPKIPins, pin)
 		}
 	}
 }
