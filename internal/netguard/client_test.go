@@ -1,11 +1,9 @@
 package netguard
 
 import (
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -42,61 +40,60 @@ func TestClientTimeout(t *testing.T) {
 func TestClientKeepsBase(t *testing.T) {
 	t.Parallel()
 	transport := &http.Transport{}
-	allow := func(*http.Request, []*http.Request) error { return nil }
-	base := &http.Client{Transport: transport, CheckRedirect: allow, Timeout: baseTimeout}
+	base := &http.Client{Transport: transport, Timeout: baseTimeout}
 	c := Client(base, time.Second)
 	if c == base {
 		t.Fatal("Client(base) = base, want a copy")
 	}
-	if c.Transport != transport {
-		t.Fatalf("Client transport = %v, want the base transport", c.Transport)
+	if want := (unlocated{transport}); c.Transport != want {
+		t.Fatalf("Client transport = %+v, want %+v", c.Transport, want)
 	}
-	if base.Timeout != baseTimeout || base.CheckRedirect == nil {
-		t.Fatalf("base = timeout %v, redirect policy set %t, want %v and true", base.Timeout,
-			base.CheckRedirect != nil, baseTimeout)
+	if base.Timeout != baseTimeout || base.Transport != transport {
+		t.Fatalf("base = timeout %v, transport %v, want %v and %v", base.Timeout, base.Transport, baseTimeout,
+			transport)
 	}
-	if err := base.CheckRedirect(nil, nil); err != nil {
-		t.Fatalf("base CheckRedirect = %v, want nil: base keeps its policy", err)
+	if want := (unlocated{http.DefaultTransport}); Client(nil, 0).Transport != want {
+		t.Fatalf("Client(nil) transport = %+v, want %+v", Client(nil, 0).Transport, want)
 	}
 }
 
-func TestClientRefusesRedirect(t *testing.T) {
+// TestClientFollowsNoRedirect returns a redirect like any other answer, be its Location
+// a URL or not, and takes that off it, whatever the policy of the base client.
+func TestClientFollowsNoRedirect(t *testing.T) {
 	t.Parallel()
-	var hits atomic.Int32
-	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		hits.Add(1)
+	const good, bad, last2xx = "/next", "/next%zz", 299
+	type answer struct {
+		location string
+		status   int
+	}
+	sent, requests := answer{}, 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		w.Header().Set("Location", sent.location)
+		w.WriteHeader(sent.status)
 	}))
-	defer target.Close()
-	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
-	}))
-	defer origin.Close()
-
+	defer srv.Close()
 	allow := func(*http.Request, []*http.Request) error { return nil }
-	for _, base := range []*http.Client{nil, {CheckRedirect: allow}} {
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, origin.URL, strings.NewReader("secret=x"))
-		if err != nil {
-			t.Fatalf("NewRequestWithContext = %v, want a request", err)
+	for _, sent = range []answer{
+		{good, http.StatusCreated}, {bad, last2xx}, {good, http.StatusMultipleChoices}, {good, http.StatusFound},
+		{bad, http.StatusFound}, {bad, http.StatusUnauthorized},
+	} {
+		want := answer{sent.location, sent.status}
+		if sent.status > last2xx {
+			want.location = ""
 		}
-		resp, err := Client(base, time.Second).Do(req)
-		if err != nil {
-			t.Fatalf("Do = %v, want the redirect answer", err)
+		for _, base := range []*http.Client{nil, {CheckRedirect: allow}} {
+			requests = 0
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL, strings.NewReader("secret=x"))
+			if err != nil {
+				t.Fatalf("NewRequestWithContext = %v, want a request", err)
+			}
+			got, err := Exchange(Client(base, time.Second), req, func(resp *http.Response) (answer, error) {
+				return answer{resp.Header.Get("Location"), resp.StatusCode}, nil
+			})
+			if got != want || err != nil || requests != 1 {
+				t.Errorf("answer %+v = %+v, %v after %d requests, want %+v after one", sent, got, err, requests, want)
+			}
 		}
-		if err := resp.Body.Close(); err != nil {
-			t.Fatalf("Close = %v, want nil", err)
-		}
-		if resp.StatusCode != http.StatusTemporaryRedirect {
-			t.Fatalf("status = %d, want 307", resp.StatusCode)
-		}
-	}
-	if n := hits.Load(); n != 0 {
-		t.Fatalf("redirect target requests = %d, want 0", n)
-	}
-}
-
-func TestRefuseRedirect(t *testing.T) {
-	t.Parallel()
-	if err := refuseRedirect(nil, nil); !errors.Is(err, http.ErrUseLastResponse) {
-		t.Fatalf("refuseRedirect = %v, want http.ErrUseLastResponse", err)
 	}
 }

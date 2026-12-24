@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"reflect"
 	"runtime"
 	"runtime/debug"
 	"slices"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"github.com/ubyte-source/go-authware/v2/internal/jsonobj"
+	"github.com/ubyte-source/go-authware/v2/internal/netguard"
 	"github.com/ubyte-source/go-authware/v2/internal/syntax"
 	"github.com/ubyte-source/go-authware/v2/secret"
 )
@@ -515,6 +517,11 @@ func closeResponse(t *testing.T, resp *http.Response) {
 	if err := resp.Body.Close(); err != nil {
 		t.Errorf("Close = %v, want nil", err)
 	}
+}
+
+// guarded reports whether c is a client of netguard.Client, which follows no redirect.
+func guarded(c *http.Client) bool {
+	return reflect.TypeOf(c.Transport) == reflect.TypeOf(netguard.Client(nil, 0).Transport)
 }
 
 // rotatingServer issues rt-(n+1) for rt-n and fails on any reuse.

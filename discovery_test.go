@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -225,6 +226,11 @@ func TestNewIssuerLogsFailures(t *testing.T) {
 	}
 }
 
+// guarded reports whether c is a client of netguard.Client, which follows no redirect.
+func guarded(c *http.Client) bool {
+	return reflect.TypeOf(c.Transport) == reflect.TypeOf(netguard.Client(nil, 0).Transport)
+}
+
 func TestNewIssuer(t *testing.T) {
 	srv := newMetadataServer(t, openIDDoc(func(b string) string { return metadataDoc(b, b) }))
 	caller := &http.Client{Transport: srv.Client().Transport, Timeout: time.Minute}
@@ -237,11 +243,11 @@ func TestNewIssuer(t *testing.T) {
 		guarded, shared, logging    bool
 	}
 	got := summary{
-		iss.url, iss.client.Timeout, iss.metadata.ttl, iss.metadata.timeout, iss.client.CheckRedirect != nil,
+		iss.url, iss.client.Timeout, iss.metadata.ttl, iss.metadata.timeout, guarded(iss.client),
 		iss.client == caller, iss.log.Enabled(t.Context(), slog.LevelError),
 	}
 	if want := (summary{srv.URL, time.Second, time.Hour, time.Second, true, false, false}); got != want ||
-		caller.CheckRedirect != nil {
+		guarded(caller) {
 		t.Fatalf("newIssuer = %+v, want %+v with the caller's client untouched and no log", got, want)
 	}
 	now := time.Unix(testUnix, 0)

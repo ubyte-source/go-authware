@@ -11,9 +11,9 @@ import (
 func TestDefaultTimeout(t *testing.T) {
 	for timeout, want := range map[time.Duration]time.Duration{0: wantTimeout, customTimeout: customTimeout} {
 		for _, src := range timedSources(t, timeout) {
-			if c := sourceClient(t, src); c.Timeout != want || c.CheckRedirect == nil {
-				t.Errorf("%T with Timeout %v: timeout %v, redirect policy set %v, want %v and true",
-					src, timeout, c.Timeout, c.CheckRedirect != nil, want)
+			if c := sourceClient(t, src); c.Timeout != want || !guarded(c) {
+				t.Errorf("%T with Timeout %v: timeout %v, refusing redirects %t, want %v and true", src, timeout,
+					c.Timeout, guarded(c), want)
 			}
 		}
 	}

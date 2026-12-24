@@ -70,7 +70,7 @@ func TestClientConfigEndpoint(t *testing.T) {
 		cfg := clientConfig(idpEndpoint)
 		cfg.HTTPClient, cfg.AuthStyle, cfg.Timeout = base, AuthStyleParams, timeout
 		ep, err := cfg.endpoint()
-		if err != nil || ep.client.Timeout != want || ep.client.CheckRedirect == nil || ep.client == base {
+		if err != nil || ep.client.Timeout != want || !guarded(ep.client) || ep.client == base {
 			t.Fatalf("endpoint(Timeout %v) client = %+v, %v, want a copy refusing redirects within %v", timeout,
 				ep.client, err, want)
 		}
