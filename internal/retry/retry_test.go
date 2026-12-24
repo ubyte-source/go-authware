@@ -21,38 +21,54 @@ func TestBackoffWaiting(t *testing.T) {
 	if b.Waiting(epoch()) {
 		t.Fatal("zero Backoff Waiting = true, want false")
 	}
-	b.Fail(epoch())
+	b.Hold(epoch())
 	for at, want := range map[time.Duration]bool{
-		-time.Hour:              true,
-		0:                       true,
-		pause - time.Nanosecond: true,
-		pause:                   false,
-		pause + time.Nanosecond: false,
-		pause + day:             false,
+		-day:             true,
+		-time.Nanosecond: true,
+		0:                false,
+		time.Nanosecond:  false,
+		day:              false,
 	} {
 		if got := b.Waiting(epoch().Add(at)); got != want {
-			t.Errorf("Waiting(Fail + %v) = %v, want %v", at, got, want)
+			t.Errorf("Waiting(%v after the end of the pause) = %t, want %t", at, got, want)
 		}
 	}
 }
 
-func TestBackoffFail(t *testing.T) {
+func TestBackoffEnded(t *testing.T) {
 	t.Parallel()
 	var b Backoff
-	b.Fail(epoch())
-	b.Fail(epoch().Add(time.Minute))
-	if !b.Waiting(epoch().Add(time.Minute+pause-time.Nanosecond)) || b.Waiting(epoch().Add(time.Minute+pause)) {
-		t.Fatal("a second Fail left the first pause, want the pause restarted from the second")
+	if b.Ended(epoch()) {
+		t.Fatal("zero Backoff Ended = true, want false: it holds no pause")
+	}
+	b.Hold(epoch())
+	for at, want := range map[time.Duration]bool{-time.Nanosecond: false, 0: true, day: true} {
+		if got := b.Ended(epoch().Add(at)); got != want {
+			t.Errorf("Ended(%v after the end of the pause) = %t, want %t", at, got, want)
+		}
+	}
+}
+
+// TestBackoffHold moves the end of the pause to the given instant, later or earlier.
+func TestBackoffHold(t *testing.T) {
+	t.Parallel()
+	var b Backoff
+	for _, end := range []time.Duration{day, time.Minute} {
+		b.Hold(epoch().Add(end))
+		before, at := b.Waiting(epoch().Add(end-time.Nanosecond)), b.Waiting(epoch().Add(end))
+		if !before || at {
+			t.Fatalf("after Hold(+%v) Waiting = %t just before it and %t at it, want true and false", end, before, at)
+		}
 	}
 }
 
 func TestBackoffReset(t *testing.T) {
 	t.Parallel()
 	var b Backoff
-	b.Fail(epoch())
+	b.Hold(epoch().Add(pause))
 	b.Reset()
-	if b.Waiting(epoch()) {
-		t.Fatal("Waiting after Reset = true, want false")
+	if waiting, ended := b.Waiting(epoch()), b.Ended(epoch().Add(day)); waiting || ended {
+		t.Fatalf("after Reset Waiting = %t and Ended = %t, want both false: no pause is left", waiting, ended)
 	}
 }
 
@@ -73,7 +89,7 @@ func TestBackoffClaim(t *testing.T) {
 		}
 	}
 	var failed Backoff
-	failed.Fail(epoch())
+	failed.Hold(epoch().Add(pause))
 	failed.Claim(epoch().Add(pause - time.Nanosecond))
 	if got := failed.Waiting(epoch().Add(pause)); got {
 		t.Fatalf("Claim during the pause of a failure, then Waiting(end of that pause) = %t, want false", got)
@@ -86,13 +102,13 @@ func TestBackoffClaim(t *testing.T) {
 	}
 }
 
-// TestBackoffClaimAfterConcurrentFail replays a claim whose load a Fail follows
+// TestBackoffClaimAfterConcurrentHold replays a claim whose load a failure follows
 // before its swap: the claim starts no pause, and the pause of the failure stays.
-func TestBackoffClaimAfterConcurrentFail(t *testing.T) {
+func TestBackoffClaimAfterConcurrentHold(t *testing.T) {
 	t.Parallel()
 	var b Backoff
 	loaded := b.until.Load()
-	b.Fail(epoch().Add(time.Second))
+	b.Hold(epoch().Add(time.Second + pause))
 	b.claimAfter(loaded, epoch())
 	if kept, ended := b.Waiting(epoch().Add(pause)), b.Waiting(epoch().Add(time.Second+pause)); !kept || ended {
 		t.Fatalf("Waiting at the end of the claim's pause and of the failure's = %t, %t; want true, then false: "+

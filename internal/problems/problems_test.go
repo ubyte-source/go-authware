@@ -113,8 +113,9 @@ func TestListErr(t *testing.T) {
 func TestListNonNegative(t *testing.T) {
 	l := New(errSentinel)
 	l.NonNegative("zero", 0)
+	l.NonNegative("lifetime", time.Nanosecond)
 	if err := l.Err(); err != nil {
-		t.Fatalf("NonNegative(0) = %v, want no problem", err)
+		t.Fatalf("NonNegative(0 and 1ns) = %v, want no problem", err)
 	}
 	l.NonNegative("timeout", -time.Nanosecond)
 	if err := l.Err(); !errors.Is(err, errSentinel) || err.Error() != errSentinel.Error()+": timeout is negative" {

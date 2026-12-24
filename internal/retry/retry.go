@@ -19,9 +19,15 @@ func (b *Backoff) Waiting(now time.Time) bool {
 	return inside(b.until.Load(), now)
 }
 
-// Fail starts a pause at now, when a call failed.
-func (b *Backoff) Fail(now time.Time) {
-	b.until.Store(pauseFrom(now))
+// Ended reports whether the current pause is over at now, false without one.
+func (b *Backoff) Ended(now time.Time) bool {
+	until := b.until.Load()
+	return until != nil && !now.Before(*until)
+}
+
+// Hold starts a pause that ends at until.
+func (b *Backoff) Hold(until time.Time) {
+	b.until.Store(&until)
 }
 
 // Reset ends the pause after a call that succeeded.

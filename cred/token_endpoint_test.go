@@ -204,7 +204,7 @@ func TestTokenEndpointPostPassesTheContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("endpoint = %v, want a token endpoint", err)
 	}
-	if _, err := ep.post(marked(t), url.Values{}); err != nil || transport.marked.Load() != 1 {
+	if _, err := ep.post(markedContext(t), url.Values{}); err != nil || transport.marked.Load() != 1 {
 		t.Fatalf("post = %v after %d marked requests, want nil after 1", err, transport.marked.Load())
 	}
 }

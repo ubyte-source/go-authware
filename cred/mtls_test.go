@@ -329,7 +329,7 @@ func TestCertReloaderReloadLogsUnderTheContext(t *testing.T) {
 	dir := t.TempDir()
 	certFile, keyFile := writeKeyPair(t, dir, certA)
 	var logged atomic.Int32
-	cfg, err := LoadClientTLS(&ClientTLSConfig{ErrorLog: slog.New(markHandler{marked: &logged}), CertFile: certFile,
+	cfg, err := LoadClientTLS(&ClientTLSConfig{ErrorLog: slog.New(markHandler{records: &logged}), CertFile: certFile,
 		KeyFile: keyFile, Interval: time.Nanosecond})
 	if err != nil {
 		t.Fatalf("LoadClientTLS = %v, want a config", err)
@@ -346,7 +346,7 @@ func TestCertReloaderReloadLogsUnderTheContext(t *testing.T) {
 		t.Fatalf("test server transport = %T, want *http.Transport", srv.Client().Transport)
 	}
 	cfg.RootCAs = transport.TLSClientConfig.RootCAs
-	conn, err := (&tls.Dialer{Config: cfg}).DialContext(marked(t), "tcp", srv.Listener.Addr().String())
+	conn, err := (&tls.Dialer{Config: cfg}).DialContext(markedContext(t), "tcp", srv.Listener.Addr().String())
 	if err != nil {
 		t.Fatalf("DialContext = %v, want a connection", err)
 	}

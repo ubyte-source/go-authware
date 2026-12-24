@@ -282,7 +282,7 @@ func TestNewTransportSignsUnderTheContext(t *testing.T) {
 	})
 	base := &markedTransport{}
 	resp, err := NewTransport(base, signer).RoundTrip(newReq(t, http.MethodGet, testAPIURL, http.NoBody).WithContext(
-		marked(t)))
+		markedContext(t)))
 	if err != nil || !signed || base.marked.Load() != 1 {
 		t.Fatalf("RoundTrip = %v, signed under the context %t, %d marked sends; want nil, true, 1", err, signed,
 			base.marked.Load())
@@ -314,10 +314,13 @@ func TestNewTransportRetriesUnderTheContext(t *testing.T) {
 		return &http.Response{StatusCode: status, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
 	})
 	resp, err := NewTransport(rejecting, AsSigner(c)).RoundTrip(newReq(t, http.MethodGet, testAPIURL,
-		http.NoBody).WithContext(marked(t)))
-	if err != nil || resp.StatusCode != http.StatusNoContent || fetches.Load() != 2 || sends.Load() != 2 {
-		t.Fatalf("RoundTrip after a 401 = %v, %d marked fetches and %d marked sends; want 204, 2 and 2", err,
-			fetches.Load(), sends.Load())
+		http.NoBody).WithContext(markedContext(t)))
+	if err != nil {
+		t.Fatalf("RoundTrip after a 401 = %v, want an answer", err)
+	}
+	if resp.StatusCode != http.StatusNoContent || fetches.Load() != 2 || sends.Load() != 2 {
+		t.Fatalf("RoundTrip after a 401 = %d, %d marked fetches and %d marked sends; want 204, 2 and 2",
+			resp.StatusCode, fetches.Load(), sends.Load())
 	}
 	closeResponse(t, resp)
 }

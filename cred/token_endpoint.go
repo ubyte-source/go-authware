@@ -16,15 +16,16 @@ import (
 	"github.com/ubyte-source/go-authware/v2/secret"
 )
 
-// OAuth2Error is an error answer of a token endpoint or a metadata service; its
-// text starts with "oauth2:" because it reports the peer.
+// OAuth2Error is an error answer of a token endpoint, a login or a metadata
+// service; its text starts with "oauth2:" because it reports the peer.
 type OAuth2Error struct {
 	// Status is the HTTP status code of the answer.
 	Status int
 	// Code is the OAuth error code, empty when the body carries none.
 	Code string
 	// Description is the error_description, or an excerpt of a body that is
-	// not an OAuth error.
+	// not an OAuth error. The answer of a login, which may repeat the
+	// credentials sent, leaves both empty.
 	Description string
 }
 

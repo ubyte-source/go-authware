@@ -8,33 +8,41 @@ import (
 	"github.com/ubyte-source/go-authware/v2/internal/netguard"
 )
 
-// maxErrorBody bounds in bytes what Fetch reads of an answer that is not 2xx.
+// maxErrorBody bounds in bytes what FetchAnswer reads of an answer that is not 2xx.
 const maxErrorBody = 4 << 10
 
-// Fetch sends req and returns the body of a 2xx answer, failing with tooLarge past
-// limit bytes; another status fails with the error, never nil, that refused makes of it
-// and the OAuth error in its first 4 KiB; a failed send, read or close fails it too.
+// Fetch is FetchAnswer for a caller that reads the body alone.
 func Fetch(client *http.Client, req *http.Request, limit int64, tooLarge error,
 	refused func(status int, code, description string) error,
 ) (string, error) {
-	return netguard.Exchange(client, req, func(resp *http.Response) (string, error) {
-		return readAnswer(resp, limit, tooLarge, refused)
+	ans, err := FetchAnswer(client, req, limit, tooLarge, refused)
+	return string(ans.Body), err
+}
+
+// FetchAnswer sends req and returns a 2xx answer, failing with tooLarge past limit
+// bytes; another status fails with the error, never nil, that refused makes of it and
+// the OAuth error in its first 4 KiB; a failed send, read or close fails it too.
+func FetchAnswer(client *http.Client, req *http.Request, limit int64, tooLarge error,
+	refused func(status int, code, description string) error,
+) (Answer, error) {
+	return netguard.Exchange(client, req, func(resp *http.Response) (Answer, error) {
+		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+			head, err := readHead(resp.Body)
+			code, description := errorMembers(head)
+			return Answer{}, errors.Join(refused(resp.StatusCode, code, description), err)
+		}
+		return readAnswer(resp, limit, tooLarge)
 	})
 }
 
-// readAnswer returns the body of resp when it is 2xx, failing with tooLarge past
-// limit bytes, and otherwise refused of its status and the OAuth error in its
-// first 4 KiB, with a failed read joined; the body stays open.
-func readAnswer(resp *http.Response, limit int64, tooLarge error,
-	refused func(status int, code, description string) error,
-) (string, error) {
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		head, err := readHead(resp.Body)
-		code, description := errorMembers(head)
-		return "", errors.Join(refused(resp.StatusCode, code, description), err)
-	}
+// readAnswer returns resp with its body read within limit bytes, failing with tooLarge
+// past them; the body stays open.
+func readAnswer(resp *http.Response, limit int64, tooLarge error) (Answer, error) {
 	body, err := netguard.ReadSized(resp.Body, resp.ContentLength, limit, tooLarge)
-	return string(body), err
+	if err != nil {
+		return Answer{}, err
+	}
+	return Answer{Header: resp.Header, Body: body, Status: resp.StatusCode}, nil
 }
 
 // readHead returns the first maxErrorBody bytes of r, or those before a failed

@@ -28,6 +28,20 @@ func Iterate(data string, invalid error, fn func(name, value string) error) erro
 	return nil
 }
 
+// Walk calls fn with each scalar, string, opener and closer of data, one UTF-8 JSON
+// value nested at most maxDepth deep in which no object repeats a name, and the decoded
+// name of the member it starts. Other input returns invalid, maybe after fn ran.
+func Walk(data string, invalid error, fn func(name, token string)) error {
+	err := jsonfast.WalkTokens(data, maxDepth, func(name, token string) error {
+		fn(name, token)
+		return nil
+	})
+	if err != nil {
+		return invalid
+	}
+	return nil
+}
+
 // Refusal wraps invalid with the shape that a document Iterate refuses lacks.
 func Refusal(invalid error) error {
 	return fmt.Errorf("%w: not one UTF-8 JSON object nested at most %d deep in which no object repeats a name",

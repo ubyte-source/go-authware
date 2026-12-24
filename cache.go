@@ -124,7 +124,7 @@ func (c *cache[T]) forcedFetch(now time.Time, gap *retry.Backoff) flight.Func[T]
 func (c *cache[T]) refresh(ctx context.Context, now time.Time) (T, error) {
 	v, err := c.fetch(ctx, now)
 	if err != nil {
-		c.backoff.Fail(now)
+		c.backoff.Hold(now.Add(retry.After))
 		var zero T
 		return zero, err
 	}

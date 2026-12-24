@@ -16,7 +16,7 @@
 | Import path | Purpose |
 |---|---|
 | `github.com/ubyte-source/go-authware/v2`        | Inbound authentication: the `Gate` (none, bearer, API key, OAuth/JWT, mTLS), OAuth metadata and authorization server facade, hardening middleware, log redaction |
-| `github.com/ubyte-source/go-authware/v2/cred`   | Outbound credentials: OAuth2 client credentials and refresh token, Azure MSI, GCP metadata, AWS SigV4, client mTLS, token cache, signing transport |
+| `github.com/ubyte-source/go-authware/v2/cred`   | Outbound credentials: OAuth2 client credentials and refresh token, login sessions, Azure MSI, GCP metadata, AWS SigV4, client mTLS, token cache, signing transport |
 | `github.com/ubyte-source/go-authware/v2/secret` | `secret.Value`, which never prints its content, providers (`Static`, `Env`, `File`) and a per-tenant `MapResolver` |
 | `github.com/ubyte-source/go-authware/v2/replay` | HMAC-SHA256 request signing with nonce replay protection (`NewSigner`, `NewVerifier`, `NewMemoryStore`) |
 
@@ -34,8 +34,8 @@ go get github.com/ubyte-source/go-authware/v2
 The module path is `github.com/ubyte-source/go-authware/v2`. These
 constructors validate their input and return an error: `authware.New`,
 `authware.ConfigFromEnv`, `cred.NewClientCredentials`, `cred.NewRefreshToken`,
-`cred.NewAzureMSI`, `cred.NewGCPMetadata`, `cred.NewSigV4`, `cred.Basic`,
-`cred.NewCachedSource`, `cred.LoadClientTLS`, `secret.File`,
+`cred.NewAzureMSI`, `cred.NewGCPMetadata`, `cred.NewLogin`, `cred.NewSigV4`,
+`cred.Basic`, `cred.NewCachedSource`, `cred.LoadClientTLS`, `secret.File`,
 `replay.NewSigner`, `replay.NewVerifier` and `replay.NewMemoryStore`;
 `authware`, `cred` and `replay` each name their configuration error
 `ErrInvalidConfig`. `authware.NewRedactor`, `cred.AsSigner` and
@@ -478,6 +478,8 @@ import "github.com/ubyte-source/go-authware/v2/cred"
 | `NewCachedSource(src, opts...) (*CachedSource, error)` | Memoizes tokens until `WithSkew` (default 30s, at most half the lifetime) before expiry, sharing its own copy of each with the header value rendered once; a token already expired when it arrives counts as a failed refresh; `WithTimeout` bounds each refresh and `WithErrorLog` receives every failed one |
 | `NewClientCredentials(&ClientCredentialsConfig{...})` | OAuth2 `client_credentials` grant: the token endpoint `ClientConfig` plus `Audience` |
 | `NewRefreshToken(&ClientConfig{...}, store)` | OAuth2 `refresh_token` grant; rotated tokens saved through a `RefreshTokenStore` (`NewMemoryRefreshStore`) |
+| `NewLogin(&LoginConfig{...})` | `Signer` with the session that a login opens, one for each tenant |
+| `WithTenant(ctx, tenant)`, `CheckTenant(tenant)` | Names the tenant whose session a `NewLogin` signer signs with, after the check that `CheckTenant` makes alone: 1 to 256 bytes of UTF-8, refused with `ErrInvalidTenant` otherwise |
 | `NewAzureMSI` | Azure managed identity |
 | `NewGCPMetadata` | GCE metadata access tokens, or ID tokens for an audience, below `BaseURL` |
 | `NewSigV4(&SigV4Config{...})` | AWS Signature Version 4 `Signer` |
@@ -524,15 +526,15 @@ src, err := cred.NewClientCredentials(&cred.ClientCredentialsConfig{
 
 - The `New*` constructors validate their configuration once and report every problem at
   once: bad settings, scopes that are not scope tokens or repeat one and negative timeouts
-  included, wrap `ErrInvalidConfig`; an insecure token or metadata URL also wraps
+  included, wrap `ErrInvalidConfig`; an insecure token, login or metadata URL also wraps
   `ErrInsecureTokenURL`. `NewSigV4` requires the access key, region and service to be
   header tokens and a session token to be a clean header value, and refuses
   `UnsignedPayload` unless `Service` is one of S3's signing names (s3, s3-object-lambda,
   s3-outposts, s3express); `NewGCPMetadata` requires scope tokens without a comma and
   refuses `Scopes` together with `Audience`. `NewCachedSource` and `NewRefreshToken`
   refuse a nil source or store with an error wrapping `ErrInvalidConfig`.
-- Token endpoints must be `https`, or `http` to a loopback host, and are
-  reached through a copy of `HTTPClient` that refuses redirects. Cloud
+- Token and login endpoints must be `https`, or `http` to a loopback host, and
+  are reached through a copy of `HTTPClient` that refuses redirects. Cloud
   metadata endpoints may also be plain `http` on a link-local address or
   `metadata.google.internal`. The `Timeout` of each source config bounds
   every exchange (default 10s).
@@ -562,6 +564,114 @@ src, err := cred.NewClientCredentials(&cred.ClientCredentialsConfig{
   the store error; the rotated token stays in memory and the next exchange
   saves it again before presenting it. While `Load` returns the zero Value,
   each exchange fails with `ErrNoRefreshToken` and reads the store again.
+
+An API that answers a login with a session, in cookies, headers or JSON
+members, needs a `NewLogin` signer. Its config says what the login sends and
+which headers of a request carry the session:
+
+```go
+signer, err := cred.NewLogin(&cred.LoginConfig{
+    URL:      appliance.URL + "/api/login",
+    Body:     secret.New(`{"user":"{username}","password":"{password}"}`),
+    Username: "inventory",
+    Password: secret.New(`p4"ss`),
+    SessionHeaders: map[string]secret.Value{
+        "Cookie":       secret.New("sid={cookie:sid}"),
+        "X-Csrf-Token": secret.New("{json:data.csrf}"),
+    },
+    TenantMember: "site",
+    TenantEcho:   "data.site",
+})
+if err != nil {
+    log.Fatal(err)
+}
+client := &http.Client{Transport: cred.NewTransport(nil, signer)}
+ctx, err := cred.WithTenant(context.Background(), "alpha")
+if err != nil {
+    log.Fatal(err)
+}
+req, err := http.NewRequestWithContext(ctx, http.MethodGet, appliance.URL+"/api/devices", http.NoBody)
+if err != nil {
+    log.Fatal(err)
+}
+```
+
+- `Headers` holds the headers of the login, a `Host` among them replacing that
+  of `URL`. `Content-Type` and `Accept` are `application/json` unless they name
+  others: a login by a form names `application/x-www-form-urlencoded`. A `Body`
+  that is not of its type, JSON or a form, is refused, and so is a form that
+  holds a control character, such as the line break at the end of a file.
+- `{username}` and `{password}` in `Headers` and `Body` stand for `Username`
+  and `Password`, and `{basic}` for the two as HTTP Basic sends them, as in
+  `Authorization: Basic {basic}`. `Body` writes them as JSON or a form asks, so
+  no quote or ampersand of a password ends the value it stands in; a body of
+  another type takes them only when it is JSON. One that is empty where the
+  login refers to it is refused, and so is one that the login never refers to
+  or that is not UTF-8 text without control characters.
+- `{cookies}` stands for every cookie the answer sets, as the server wrote
+  it, `{cookie:NAME}` for the value of the last one of a name without its
+  quotes, `{header:NAME}` for a header and `{json:A.B}` for a string member.
+  A cookie does not count when it is empty or expired, by its `Max-Age` or,
+  without one, an HTTP date, when a later one has its name, domain and path,
+  or when net/http does not read it, as one whose name is not a token or
+  whose value holds a quote inside it, a backslash or a byte outside
+  printable ASCII. A login whose answer lacks a value referred to is a
+  refused one: where a wrong password is answered with a 200, refer to a
+  value that only an accepted login has.
+- Each tenant has a session of its own, opened at the first request that names
+  it and never moved to another, so requests for different tenants run side by
+  side; a request that names none signs with a session opened without a tenant.
+  `TenantMember` is where the login names the tenant, a member of its JSON or a
+  parameter of its form, and `TenantEcho` is where the answer must name it
+  again, in any letter case. The sessions of 1024 tenants are kept: one more
+  takes the place of a tenant that has none and whose wait after a failed login
+  is over, or else of the one named longest ago. A tenant that loses its place
+  then waits as one that never opened and was never refused.
+- A session is used until a request signed with it is answered with 401. Where
+  the server ends a session without a 401, set `Lifetime`: another then opens
+  30s before its end, or at half of one under a minute. A request answered
+  with 401 is sent once more in a new session when its body can be replayed;
+  a tenant drops one session every 30s at most.
+- The error of a login refused with a status is an `*OAuth2Error` with the
+  status alone, as the text of the answer may repeat the credentials; that of
+  an answer that lacks a value wraps `ErrInvalidTokenResponse`. `ErrorLog`
+  receives every failed login with its tenant.
+- Nothing signs out: a session left behind stays open on the server until the
+  server ends it. Not covered are a login of two requests, by GET or answered
+  with a redirect, a session that travels in the query or the body of a request
+  or that later answers renew, a member inside an array and a tenant in a body
+  that is neither JSON nor a form.
+
+Each signer paces its logins, so that few refusals reach the server: build one
+for each account. They run one at a time, and one whose turn does not come
+within `Timeout`, or that finds 1024 others waiting, fails with
+`ErrTooManyLogins`. One that is refused, or answered with 429 as a locked
+account may be, is followed by a check: a login to the last other tenant that
+opened and has not failed since, where the login without a tenant counts as one
+that opened at the start. The outcome says which logins wait and how long:
+
+| Outcome | Logins that wait | Wait |
+|---|---|---|
+| No answer, or a 5xx | of the tenant | 30s |
+| 429, and the check opens | of the tenant | 2 min |
+| Refused, and the check opens: the error wraps `ErrInvalidTenant` | of the tenant | 2 min, 32 min after its second and third refusal in a row, then doubled at every second one more up to 256 min |
+| Refused, and the check does not open, or there is none | all, and the tenant also as above | 2 min after the second refusal in a row, that of a check counted, 32 min after the third and fourth, then doubled at every second one more up to 256 min |
+| 429, and the check does not open, or there is none | all | 1s, doubled at each further 429 up to 256 min, and never less than after a refusal in its place |
+
+- While no login opens, at most four refusals in 30 minutes reach the server.
+  A login that opens ends the wait of all, no later failure shortens it, and
+  a tenant whose own login was just denied waits up to 2 minutes longer, so
+  that another goes first. Open sessions serve on all the while, also after a
+  401.
+- Four tenants that never opened can be denied alone at once, and one more
+  every 30s. Past them one that never opened fails with `ErrTooManyLogins`
+  and no login, so callers that name wrong ones make the server refuse one
+  login every 30s at most after those four.
+- Until a tenant has opened, a server that refuses a login without a tenant
+  leaves a wrong tenant looking like wrong credentials: all logins wait, one
+  refusal later than above. A server may also count the refusals of wrong
+  tenants against the account and lock it out after fewer than four, so let
+  callers choose a tenant from a list.
 
 AWS SigV4, verified against the AWS test suite vectors. The signature covers
 the hash of a body of at most 1 MiB unless `UnsignedPayload` is set, which
@@ -755,6 +865,7 @@ expire.
 | `cred`     | `CachedSourceToken` (hit, expiring token)        |     7.3 |     0 |         0 |
 | `cred`     | `TokenApply` (1.5 KiB token)                     |     685 |  1808 |         2 |
 | `cred`     | `AsSigner` (cached token)                        |      24 |    16 |         1 |
+| `cred`     | `NewLogin` (open session of a tenant)            |     238 |    16 |         1 |
 | `cred`     | `NewTransport` plain (1.5 KiB token)             |     384 |  1024 |         6 |
 | `cred`     | `NewTransport` renewing (1.5 KiB expiring token) |     400 |  1024 |         6 |
 | `cred`     | `SigV4Sign`                                      |     650 |   728 |        13 |
@@ -792,9 +903,9 @@ expire.
 | `secret`   | `Value` Reveal (1 KiB secret)                    |     1.8 |     0 |         0 |
 | `secret`   | `Value` Equal (1 KiB secret)                     |     644 |     0 |         0 |
 
-`KeySourceGet` and `KeySourceKeyParallel` call from 32 goroutines at once
+`KeySourceGet` and `KeySourceKeyParallel` call from 11 goroutines at once
 and divide the wall time among them; where they land on the cores moves each
-sample, so their rows give the lowest and the highest of the six.
+sample.
 
 ## Project layout
 
@@ -807,10 +918,10 @@ go-authware/
 │   ├── jsonobj/               # strict JSON objects through go-jsonfast
 │   ├── keyedmac/              # pooled HMAC states of one key
 │   ├── netguard/              # outbound URL policy, no-redirect client, bounded bodies and digests
-│   ├── oauthwire/             # OAuth token requests, responses, errors and parameter names
+│   ├── oauthwire/             # OAuth token requests, responses, errors and parameter names; any login POST
 │   ├── problems/              # configuration problems joined under one sentinel, scope tokens and lists
 │   ├── reply/                 # plain-text 401, 403 and 503 answers
-│   ├── retry/                 # the 30s backoff after a failed fetch
+│   ├── retry/                 # the pause after a failed fetch
 │   └── syntax/                # URI, header, scope and compact JWS rules
 ├── cred/                      # outbound credentials
 ├── secret/                    # secret values and providers

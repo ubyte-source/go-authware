@@ -110,7 +110,7 @@ func TestClientCredentialsTokenPassesTheContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClientCredentials = %v, want a source", err)
 	}
-	if _, err := src.Token(marked(t)); err != nil || transport.marked.Load() != 1 {
+	if _, err := src.Token(markedContext(t)); err != nil || transport.marked.Load() != 1 {
 		t.Fatalf("Token = %v after %d marked requests, want nil after 1", err, transport.marked.Load())
 	}
 }

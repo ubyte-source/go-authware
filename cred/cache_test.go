@@ -150,12 +150,12 @@ func TestWithErrorLog(t *testing.T) {
 func TestWithErrorLogPassesTheContext(t *testing.T) {
 	var logged atomic.Int32
 	src := &sequence{}
-	c, err := NewCachedSource(src, WithErrorLog(slog.New(markHandler{marked: &logged})))
+	c, err := NewCachedSource(src, WithErrorLog(slog.New(markHandler{records: &logged})))
 	if err != nil {
 		t.Fatalf(wantCache, err)
 	}
 	src.fail(errSource)
-	if _, err := c.Token(marked(t)); !errors.Is(err, errSource) || logged.Load() != 1 {
+	if _, err := c.Token(markedContext(t)); !errors.Is(err, errSource) || logged.Load() != 1 {
 		t.Fatalf("Token = %v with %d records under the caller's context, want errSource and 1", err, logged.Load())
 	}
 }
@@ -340,7 +340,8 @@ func TestCachedSourceTokenSlowAnswer(t *testing.T) {
 }
 
 // TestCachedSourceTokenBackoffWrapsTheFailure fails, while a refresh backs off,
-// with the class of the failure that started the pause: the last one.
+// with the class of the failure that started the pause: the last one. The failure of
+// a source that signs with a login which waits starts the same pause.
 func TestCachedSourceTokenBackoffWrapsTheFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		src := &sequence{}
@@ -348,7 +349,9 @@ func TestCachedSourceTokenBackoffWrapsTheFailure(t *testing.T) {
 		if err != nil {
 			t.Fatalf(wantCache, err)
 		}
-		for _, cause := range []error{&OAuth2Error{Status: http.StatusServiceUnavailable}, ErrInvalidTokenResponse} {
+		causes := []error{&OAuth2Error{Status: http.StatusServiceUnavailable}, ErrInvalidTokenResponse,
+			&heldError{err: errSource}}
+		for _, cause := range causes {
 			src.fail(cause)
 			if _, err := c.Token(t.Context()); !errors.Is(err, cause) || errors.Is(err, errRefreshBackoff) {
 				t.Fatalf("Token(failing) = %v, want %v alone", err, cause)
@@ -360,8 +363,8 @@ func TestCachedSourceTokenBackoffWrapsTheFailure(t *testing.T) {
 			}
 			time.Sleep(pause)
 		}
-		if n := src.calls.Load(); n != 2 {
-			t.Fatalf("source calls = %d, want 2: none while backing off", n)
+		if n := src.calls.Load(); n != int64(len(causes)) {
+			t.Fatalf("source calls = %d, want %d: none while backing off", n, len(causes))
 		}
 	})
 }
@@ -733,7 +736,7 @@ func TestCachedSourceFetchShares(t *testing.T) {
 func TestCachedSourceFetchResetsBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, src := newCache(t, time.Hour)
-		c.backoff.Fail(time.Now())
+		c.backoff.Hold(time.Now().Add(pause))
 		tok, err := c.fetch(t.Context())
 		if waiting := c.backoff.Waiting(time.Now()); err != nil || tok.Value.Reveal() != seq1 || waiting {
 			t.Fatalf("fetch = %v, %v after %d calls, backing off %t; want %s, not backing off", tok, err,

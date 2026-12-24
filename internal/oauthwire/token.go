@@ -3,7 +3,6 @@ package oauthwire
 import (
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -14,7 +13,7 @@ import (
 	"github.com/ubyte-source/go-authware/v2/internal/jsonobj"
 )
 
-// MaxTokenBody bounds a token endpoint response body in bytes.
+// MaxTokenBody bounds in bytes the answer that grants a token or opens a session.
 const MaxTokenBody = 1 << 20
 
 // FormContentType is the media type of token requests.
@@ -24,8 +23,6 @@ const FormContentType = "application/x-www-form-urlencoded"
 // absolute expiry.
 const MaxLifetime = 365 * 24 * time.Hour
 
-// The parameters of token requests and responses that the credential
-// sources, the facade and the log redactor name.
 const (
 	// ParamGrantType names in a token request the grant it exchanges.
 	ParamGrantType = "grant_type"
@@ -152,14 +149,5 @@ func zeroDigits(text string) bool {
 // NewTokenRequest builds a replayable form POST of form to a copy of endpoint,
 // which passed netguard.Check.
 func NewTokenRequest(ctx context.Context, endpoint *url.URL, form url.Values) *http.Request {
-	req := newRequest(ctx, http.MethodPost, endpoint)
-	payload := form.Encode()
-	req.Body = io.NopCloser(strings.NewReader(payload))
-	req.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(strings.NewReader(payload)), nil
-	}
-	req.ContentLength = int64(len(payload))
-	req.Header.Set("Content-Type", FormContentType)
-	req.Header.Set("Accept", JSONContentType)
-	return req
+	return NewPostRequest(ctx, endpoint, FormContentType, form.Encode())
 }

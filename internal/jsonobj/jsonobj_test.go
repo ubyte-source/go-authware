@@ -98,6 +98,41 @@ func TestIterateRefusalAllocs(t *testing.T) {
 	}
 }
 
+// tokens lists the name=token pairs Walk hands over for data.
+func tokens(data string) ([]string, error) {
+	var got []string
+	err := Walk(data, errTest, func(name, token string) { got = append(got, name+"="+token) })
+	return got, err
+}
+
+func TestWalk(t *testing.T) {
+	t.Parallel()
+	for _, tc := range [][2]string{
+		{` {"a":"x\u0063","b\u0063":[1,{"n":null}],"e":{}} `, `={|a="x\u0063"|bc=[|=1|={|n=null|=}|=]|e={|=}|=}`},
+		{`[true,"x"]`, `=[|=true|="x"|=]`},
+		{`-1.5e3`, `=-1.5e3`},
+	} {
+		if got, err := tokens(tc[0]); err != nil || strings.Join(got, "|") != tc[1] {
+			t.Errorf("Walk(%s) = %q, %v, want %q", tc[0], strings.Join(got, "|"), err, tc[1])
+		}
+	}
+	if got, err := tokens(nest(levels)); err != nil || len(got) != 2*levels {
+		t.Fatalf("Walk(%d levels) = %d tokens, %v, want an opener and a closer for each", levels, len(got), err)
+	}
+}
+
+func TestWalkRejects(t *testing.T) {
+	t.Parallel()
+	for _, data := range []string{
+		``, nest(levels + 1), `{"a":"x",}`, `{"a":1} {}`, "{\"a\":\"\xff\"}", `{"a":"\ud800"}`, repeatedName,
+		`{"r":[{"k":1,"\u006b":2}]}`,
+	} {
+		if _, err := tokens(data); !errors.Is(err, errTest) || err.Error() != errTest.Error() {
+			t.Errorf("Walk(%q) err = %v, want errTest itself", data, err)
+		}
+	}
+}
+
 func TestRefusal(t *testing.T) {
 	t.Parallel()
 	refused := Refusal(errTest)

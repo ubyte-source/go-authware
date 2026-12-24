@@ -14,13 +14,15 @@
 // grants, Azure managed identities and GCE metadata, each exchange bounded by
 // the Timeout of its config; [NewSigV4] signs with AWS Signature Version 4, and
 // [LoadClientTLS] builds mutual TLS configs, reloading the key pair at an
-// interval when asked. Token endpoints must be https, or http to a loopback
-// host, and are reached through clients that refuse redirects; cloud metadata
-// services may also be plain http on link-local addresses or the GCE metadata
-// name. Secrets are held in [secret.Value], which never prints them. Every
-// TokenSource, Signer and transport the package returns is safe for concurrent
-// use, and a Token that a TokenSource returns may be shared, so its callers
-// must not modify it. A CachedSource comes from NewCachedSource; the zero value
-// of every other struct type is ready to use, and its methods only read it, so
-// it is safe for concurrent use while nothing modifies it.
+// interval when asked. [NewLogin] signs with the session that a login by one
+// POST opens, one for each tenant that [WithTenant] names, and spaces the
+// logins out after a failure. Token and login endpoints must be https, or http
+// to a loopback host, and are reached through clients that refuse redirects;
+// cloud metadata services may also be plain http on link-local addresses or the
+// GCE metadata name. Secrets are held in [secret.Value], which never prints
+// them. Every TokenSource, Signer and transport the package returns is safe for
+// concurrent use, and a Token that a TokenSource returns may be shared, so its
+// callers must not modify it. A CachedSource comes from NewCachedSource; the
+// zero value of every other struct type is ready to use, and its methods only
+// read it, so it is safe for concurrent use while nothing modifies it.
 package cred

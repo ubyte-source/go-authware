@@ -155,7 +155,7 @@ func TestRefreshTokenTokenPassesTheContext(t *testing.T) {
 	})
 	st := &markStore{}
 	src := newRefresh(t, &http.Client{Transport: idp}, idpEndpoint, st)
-	if _, err := src.Token(marked(t)); err != nil || exchanges.Load() != 1 || st.marked.Load() != 1 {
+	if _, err := src.Token(markedContext(t)); err != nil || exchanges.Load() != 1 || st.marked.Load() != 1 {
 		t.Fatalf("Token = %v after %d marked exchanges and %d marked saves, want nil after 1 and 1", err,
 			exchanges.Load(), st.marked.Load())
 	}
@@ -185,10 +185,10 @@ func TestRefreshTokenTokenSavesPendingUnderTheContext(t *testing.T) {
 	})
 	st := &failOnceStore{}
 	src := newRefresh(t, &http.Client{Transport: idp}, idpEndpoint, st)
-	if _, err := src.Token(marked(t)); !errors.Is(err, ErrRotationNotSaved) {
+	if _, err := src.Token(markedContext(t)); !errors.Is(err, ErrRotationNotSaved) {
 		t.Fatalf("first Token = %v, want ErrRotationNotSaved", err)
 	}
-	if _, err := src.Token(marked(t)); err != nil || st.saves.Load() != 2 || st.marked.Load() != 1 {
+	if _, err := src.Token(markedContext(t)); err != nil || st.saves.Load() != 2 || st.marked.Load() != 1 {
 		t.Fatalf("second Token = %v after %d saves, %d marked; want nil after 2, the second marked", err,
 			st.saves.Load(), st.marked.Load())
 	}

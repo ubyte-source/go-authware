@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -94,6 +95,24 @@ func TestTokenApplyAllocs(t *testing.T) {
 			t.Fatalf("Apply set %s to %.20q, want Bearer and the token", tc.header, got)
 		}
 	}
+}
+
+// TestTokenApplyCompanions sets every header of a session, one allocation each, on a
+// request without a header map too.
+func TestTokenApplyCompanions(t *testing.T) {
+	csrf := &Token{Value: secret.New("c2"), Header: "x-csrf-token", Bare: true}
+	tok := &Token{Value: secret.New("sid=s1"), Header: "cookie", Bare: true, companions: []*Token{csrf.shared()}}
+	want := http.Header{"Cookie": {"sid=s1"}, "X-Csrf-Token": {"c2"}}
+	shared := tok.shared()
+	for _, apply := range []*Token{tok, shared} {
+		r := &http.Request{}
+		apply.Apply(r)
+		if !reflect.DeepEqual(r.Header, want) {
+			t.Fatalf("Apply set %v, want %v", r.Header, want)
+		}
+	}
+	r := &http.Request{Header: http.Header{}}
+	assertAllocs(t, 2, func() { shared.Apply(r) })
 }
 
 func TestTokenApplyBare(t *testing.T) {
@@ -247,7 +266,7 @@ func TestSignerFuncPassesTheContext(t *testing.T) {
 	err := SignerFunc(func(ctx context.Context, _ *http.Request) error {
 		got = isMarked(ctx)
 		return nil
-	}).Sign(marked(t), r)
+	}).Sign(markedContext(t), r)
 	if err != nil || !got {
 		t.Fatalf("Sign = %v with the caller's context passed %t, want nil and true", err, got)
 	}
@@ -261,7 +280,8 @@ func TestAsSignerPassesTheContext(t *testing.T) {
 		got = isMarked(ctx)
 		return &Token{Value: secret.New(seq1)}, nil
 	})
-	if err := AsSigner(src).Sign(marked(t), newReq(t, http.MethodGet, testAPIURL, http.NoBody)); err != nil || !got {
+	err := AsSigner(src).Sign(markedContext(t), newReq(t, http.MethodGet, testAPIURL, http.NoBody))
+	if err != nil || !got {
 		t.Fatalf("Sign = %v with the caller's context passed %t, want nil and true", err, got)
 	}
 }

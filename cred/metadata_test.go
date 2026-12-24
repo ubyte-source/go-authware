@@ -152,7 +152,7 @@ func TestMetadataSourceTokenPassesTheContext(t *testing.T) {
 	m := newMetadata(t, idpEndpoint)
 	transport := &markedTransport{}
 	m.client = &http.Client{Transport: transport}
-	if _, err := m.Token(marked(t)); err != nil || transport.marked.Load() != 1 {
+	if _, err := m.Token(markedContext(t)); err != nil || transport.marked.Load() != 1 {
 		t.Fatalf("Token = %v after %d marked requests, want nil after 1", err, transport.marked.Load())
 	}
 }

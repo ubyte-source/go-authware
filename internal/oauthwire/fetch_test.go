@@ -5,6 +5,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -37,8 +38,8 @@ func refuse(status int, code, description string) error {
 	return &refusal{status: status, code: code, description: description}
 }
 
-// fetchAnswer runs Fetch against a transport answering status and body.
-func fetchAnswer(t *testing.T, status int, body *closeBody, limit int64) (string, error) {
+// fetchBody runs Fetch against a transport answering status and body.
+func fetchBody(t *testing.T, status int, body *closeBody, limit int64) (string, error) {
 	t.Helper()
 	client := &http.Client{Transport: answerTransport{body: body, status: status}}
 	return Fetch(client, NewGetRequest(t.Context(), tokenURL()), limit, errTooLarge, refuse)
@@ -60,22 +61,46 @@ func TestFetch(t *testing.T) {
 	t.Parallel()
 	for _, status := range []int{http.StatusOK, lastSuccess} {
 		body := &closeBody{Reader: strings.NewReader(testBody)}
-		if got, err := fetchAnswer(t, status, body, bodySize); err != nil || got != testBody || body.closes != 1 {
+		if got, err := fetchBody(t, status, body, bodySize); err != nil || got != testBody || body.closes != 1 {
 			t.Errorf("status %d: Fetch = %q, %v after %d closes, want the body after 1", status, got, err, body.closes)
 		}
 	}
 	for _, status := range []int{http.StatusOK - 1, lastSuccess + 1, http.StatusNotFound} {
 		body := &closeBody{Reader: strings.NewReader(testBody)}
-		got, err := fetchAnswer(t, status, body, bodySize)
+		got, err := fetchBody(t, status, body, bodySize)
 		if want := (refusal{status: status, description: testBody}); got != "" || refusedAs(err) != want ||
 			body.closes != 1 {
 			t.Errorf("status %d: Fetch = %q, %v after %d closes, want %+v after 1", status, got, err, body.closes, want)
 		}
 	}
 	coded := `{"error":"invalid_client","error_description":"unknown client"}`
-	_, err := fetchAnswer(t, http.StatusUnauthorized, &closeBody{Reader: strings.NewReader(coded)}, bodySize)
+	_, err := fetchBody(t, http.StatusUnauthorized, &closeBody{Reader: strings.NewReader(coded)}, bodySize)
 	if want := (refusal{http.StatusUnauthorized, "invalid_client", "unknown client"}); refusedAs(err) != want {
 		t.Errorf("coded refusal: Fetch = %v, want %+v", err, want)
+	}
+}
+
+// TestFetchAnswer returns the status and the headers of a 2xx answer beside its body,
+// and nothing of a refused one.
+func TestFetchAnswer(t *testing.T) {
+	t.Parallel()
+	header := http.Header{"X-Session": {"s"}}
+	for status, want := range map[int]Answer{
+		http.StatusCreated: {Header: header, Body: []byte(testBody), Status: http.StatusCreated},
+		http.StatusFound:   {},
+	} {
+		refused := refusal{}
+		if want.Status == 0 {
+			refused = refusal{status: status, description: testBody}
+		}
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Header: header, Request: r,
+				Body: io.NopCloser(strings.NewReader(testBody)), ContentLength: -1}, nil
+		})}
+		got, err := FetchAnswer(client, NewGetRequest(t.Context(), tokenURL()), bodySize, errTooLarge, refuse)
+		if !reflect.DeepEqual(got, want) || refusedAs(err) != refused {
+			t.Errorf("status %d: FetchAnswer = %+v, %v, want %+v and %+v", status, got, err, want, refused)
+		}
 	}
 }
 
@@ -86,7 +111,7 @@ func TestFetchReadsTheStatusFirst(t *testing.T) {
 	const errorBodyRead = 4 << 10
 	src := strings.NewReader(strings.Repeat("x", 3*errorBodyRead))
 	body := &closeBody{Reader: src}
-	got, err := fetchAnswer(t, http.StatusServiceUnavailable, body, bodySize)
+	got, err := fetchBody(t, http.StatusServiceUnavailable, body, bodySize)
 	if r := refusedAs(err); got != "" || r.status != http.StatusServiceUnavailable || errors.Is(err, errTooLarge) ||
 		src.Len() != 2*errorBodyRead || body.closes != 1 {
 		t.Fatalf("oversized 503: Fetch = %q, %v with %d bytes unread after %d closes; want its refusal, %d unread, "+
@@ -99,12 +124,12 @@ func TestFetchReadsTheStatusFirst(t *testing.T) {
 func TestFetchRejectsAFailedClose(t *testing.T) {
 	t.Parallel()
 	body := &closeBody{Reader: strings.NewReader(testBody), err: errClose}
-	if got, err := fetchAnswer(t, http.StatusOK, body, bodySize); got != "" || !errors.Is(err, errClose) ||
+	if got, err := fetchBody(t, http.StatusOK, body, bodySize); got != "" || !errors.Is(err, errClose) ||
 		body.closes != 1 {
 		t.Errorf("success: Fetch = %q, %v after %d closes, want errClose after 1", got, err, body.closes)
 	}
 	body = &closeBody{Reader: strings.NewReader(testBody), err: errClose}
-	if got, err := fetchAnswer(t, http.StatusNotFound, body, bodySize); got != "" || !errors.Is(err, errClose) ||
+	if got, err := fetchBody(t, http.StatusNotFound, body, bodySize); got != "" || !errors.Is(err, errClose) ||
 		refusedAs(err).status != http.StatusNotFound || body.closes != 1 {
 		t.Errorf("refusal: Fetch = %q, %v after %d closes, want the refusal and errClose after 1", got, err,
 			body.closes)
@@ -116,14 +141,16 @@ func TestFetchRejectsAFailedClose(t *testing.T) {
 func TestFetchRejectsAFailedRead(t *testing.T) {
 	t.Parallel()
 	failing := &closeBody{Reader: io.MultiReader(strings.NewReader(testBody), iotest.ErrReader(errRead))}
-	if _, err := fetchAnswer(t, http.StatusBadGateway, failing, bodySize); !errors.Is(err, errRead) ||
+	if _, err := fetchBody(t, http.StatusBadGateway, failing, bodySize); !errors.Is(err, errRead) ||
 		refusedAs(err) != (refusal{status: http.StatusBadGateway, description: testBody}) || failing.closes != 1 {
-		t.Errorf("refusal read failure: Fetch = %v, want the refusal of what arrived and the read failure", err)
+		t.Errorf("refusal read failure: Fetch = %v after %d closes, want the refusal of what arrived and the read"+
+			" failure after 1", err, failing.closes)
 	}
 	failing = &closeBody{Reader: iotest.ErrReader(errRead)}
-	if got, err := fetchAnswer(t, http.StatusOK, failing, bodySize); got != "" || !errors.Is(err, errRead) ||
+	if got, err := fetchBody(t, http.StatusOK, failing, bodySize); got != "" || !errors.Is(err, errRead) ||
 		failing.closes != 1 {
-		t.Errorf("success read failure: Fetch = %q, %v, want the read failure", got, err)
+		t.Errorf("success read failure: Fetch = %q, %v after %d closes, want the read failure after 1", got, err,
+			failing.closes)
 	}
 }
 
@@ -131,7 +158,7 @@ func TestFetchRejectsAFailedRead(t *testing.T) {
 func TestFetchRejectsAnOversizedAnswer(t *testing.T) {
 	t.Parallel()
 	body := &closeBody{Reader: strings.NewReader(testBody)}
-	if got, err := fetchAnswer(t, http.StatusOK, body, bodySize-1); got != "" || !errors.Is(err, errTooLarge) ||
+	if got, err := fetchBody(t, http.StatusOK, body, bodySize-1); got != "" || !errors.Is(err, errTooLarge) ||
 		body.closes != 1 {
 		t.Errorf("oversized Fetch = %q, %v after %d closes, want errTooLarge after 1", got, err, body.closes)
 	}

@@ -204,7 +204,7 @@ func TestCacheUpdate(t *testing.T) {
 	var src countingSource
 	c := newCountingCache(&src, time.Minute)
 	now := time.Unix(testUnix, 0)
-	c.backoff.Fail(now)
+	c.backoff.Hold(now.Add(fetchPause))
 	if v, err := c.update(t.Context(), now); !errors.Is(err, errRetryBackoff) || v != 0 || src.calls.Load() != 0 {
 		t.Fatalf("update(backing off) = %d, %v after %d fetches, want errRetryBackoff before any", v, err,
 			src.calls.Load())
@@ -388,7 +388,7 @@ func TestCacheRefreshSuccess(t *testing.T) {
 	var src countingSource
 	c := newCountingCache(&src, time.Second)
 	now := time.Unix(testUnix, 0)
-	c.backoff.Fail(now)
+	c.backoff.Hold(now.Add(fetchPause))
 	v, err := c.refresh(t.Context(), now)
 	if snap := c.snap.Load(); err != nil || v != 1 || *snap != (snapshot[int32]{fetched: now, value: 1}) ||
 		c.backoff.Waiting(now) {

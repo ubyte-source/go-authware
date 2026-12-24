@@ -33,11 +33,11 @@ var (
 	// ErrNoToken reports a TokenSource that returned neither a token nor an
 	// error.
 	ErrNoToken = errors.New(errPrefix + "source returned no token")
-	// ErrInvalidTokenResponse reports a success answer of a token endpoint or a
-	// metadata service over 1 MiB, not a strict JSON object or without a valid
-	// token, or a token already expired when it arrives.
+	// ErrInvalidTokenResponse reports a success answer of a token endpoint, a login or a
+	// metadata service that is over 1 MiB, is no strict JSON object where one is read or
+	// holds no valid token or session, or a token already expired when it arrives.
 	ErrInvalidTokenResponse = errors.New("invalid token response")
-	// ErrInsecureTokenURL reports a token or metadata URL that the outbound
+	// ErrInsecureTokenURL reports a token, login or metadata URL that the outbound
 	// policy refuses, or that carries userinfo; it wraps ErrInvalidConfig.
 	ErrInsecureTokenURL = fmt.Errorf("%w: insecure token URL", ErrInvalidConfig)
 	// ErrInvalidBody reports a request body that a NewSigV4 signer fails to read or
@@ -60,6 +60,14 @@ var (
 	// ErrInvalidConfig.
 	ErrEmptyCAFile = fmt.Errorf("%w: CA file holds no certificate", ErrInvalidConfig)
 
+	// ErrInvalidTenant reports a tenant that is empty, over 256 bytes or not UTF-8, one
+	// named to a NewLogin signer without a TenantMember, or one whose login the server
+	// refuses while it accepts another.
+	ErrInvalidTenant = errors.New(errPrefix + "invalid tenant")
+	// ErrTooManyLogins reports a login of a NewLogin signer that did not run after too
+	// many others: those before it filled the queue, took too long, or failed for
+	// tenants that never opened. A later request may run it.
+	ErrTooManyLogins = errors.New(errPrefix + "too many logins before it")
 	// ErrNoRefreshToken reports a store that holds no refresh token.
 	ErrNoRefreshToken = errors.New(errPrefix + "no refresh token")
 	// ErrRotationNotSaved reports an exchange whose rotated refresh token the
@@ -95,15 +103,21 @@ type Token struct {
 	rendered        secret.Value
 	canonicalHeader string
 	owner           *Token
+	// companions are the other headers of a login session, which Apply sets too.
+	companions []*Token
 
 	// Bare sends Value alone, with no scheme; Type must then be empty.
 	Bare bool
 }
 
-// Apply sets the token header on r, creating r.Header when it is nil.
+// Apply sets the token header on r, or every header of a login session, creating
+// r.Header when it is nil.
 func (t *Token) Apply(r *http.Request) {
 	if r.Header == nil {
 		r.Header = http.Header{}
+	}
+	for _, c := range t.companions {
+		c.Apply(r)
 	}
 	if t.owner == t {
 		r.Header[t.canonicalHeader] = []string{t.rendered.Reveal()}

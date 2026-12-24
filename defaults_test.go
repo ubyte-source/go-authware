@@ -75,6 +75,7 @@ func limitProbes() map[string][]string {
 		},
 	}
 	maps.Copy(probes, answerProbes())
+	maps.Copy(probes, loginProbes())
 	maps.Copy(probes, secretProbes())
 	maps.Copy(probes, timeProbes())
 	return probes
@@ -84,12 +85,12 @@ func limitProbes() map[string][]string {
 // to their probes.
 func answerProbes() map[string][]string {
 	return map[string][]string{
-		"Token endpoint response (`cred`, facade relay)": {
+		"Token endpoint response (`cred`, facade relay), login answer (`cred.NewLogin`)": {
 			"cred:TestTokenEndpointPostBodyLimit", ".:TestFacadeServeTokenAnswerLimit",
-			"internal/oauthwire:TestSendRejects",
+			"internal/oauthwire:TestSendRejects", "cred:TestLoginEndpointLoginSize",
 		},
 		"Cloud metadata response": {"cred:TestMetadataSourceTokenOversized"},
-		"Token endpoint, metadata and discovery error answer read (`cred`, root)": {
+		"Token endpoint, login, metadata and discovery error answer read (`cred`, root)": {
 			"internal/oauthwire:TestReadHead", "internal/oauthwire:TestFetchReadsTheStatusFirst",
 		},
 		"`cred.NewTransport` 401 answer drained before its retry": {"cred:TestDrain"},
@@ -100,6 +101,35 @@ func answerProbes() map[string][]string {
 			"cred:TestSigV4PayloadHashLimit", "cred:TestSigV4SignRefusesBodies", "cred:TestSigV4SignUnsignedPayload",
 		},
 		"`replay` canonical input kept between calls": {"replay:TestMACScratchPut"},
+	}
+}
+
+// loginProbes maps the rows of the logins and their sessions to their probes.
+func loginProbes() map[string][]string {
+	return map[string][]string{
+		"Tenant of a login (`cred.CheckTenant`)": {"cred:TestCheckTenant"},
+		"Tenants whose login session is kept (`cred.NewLogin`)": {
+			"cred:TestSessionsSource", "cred:TestAccountTryBound",
+		},
+		"Logins that wait for the one that runs": {
+			"cred:TestAccountTakeQueue", "cred:TestAccountTake", "cred:TestSessionsTokenQueued",
+		},
+		"Headers that carry a login session": {"cred:TestHeadersTokenSize"},
+		"Wait of a tenant denied alone": {
+			"cred:TestRefusalWait", "cred:TestSessionsTokenRefusedTenant", "cred:TestTenantLoginTokenLimitedAlone",
+		},
+		"Tenants that never opened denied alone before another of them waits": {
+			"cred:TestAccountCrowded", "cred:TestTenantLoginTokenStrays",
+		},
+		"Wait of every login after refused credentials": {
+			"cred:TestRefusalWait", "cred:TestTenantLoginTokenRefusedAccount", "cred:TestTenantLoginTokenRefusals",
+		},
+		"Wait of every login after one answered with 429": {
+			"cred:TestAccountTry", "cred:TestTenantLoginTokenLimited", "cred:TestTenantLoginTokenLimitedRefused",
+		},
+		"Longer wait of a tenant whose own login was just denied": {
+			"cred:TestAccountHold", "cred:TestTenantLoginTokenDenied",
+		},
 	}
 }
 
@@ -131,10 +161,15 @@ func timeProbes() map[string][]string {
 			"cred:TestNewCachedSourceDefaults",
 		},
 		"Stale keys and issuer metadata served while fetches fail": {".:TestStale", ".:TestCacheGetStale"},
-		"Backoff after a failed key or metadata fetch, or `cred.CachedSource` refresh": {
+		"Backoff after a failed key or metadata fetch, a failed `cred.CachedSource` refresh, " +
+			"or a login without an answer or answered with 5xx": {
 			"internal/retry:TestBackoffWaiting", ".:TestCacheGetStale", "cred:TestCachedSourceTokenBackoff",
+			"cred:TestTenantLoginTokenOutage", "cred:TestSessionsTokenOutage",
 		},
 		"Forced key refresh interval": {".:TestOAuthAuthenticatorValidateTokenRenewsKeys", ".:TestKeySourceKey"},
+		"Token of a `cred.CachedSource`, session of a tenant (`cred.NewLogin`) dropped after a 401": {
+			"cred:TestCachedSourceInvalidatePaced", "cred:TestSessionsInvalidatePaced",
+		},
 		"`replay` window": {
 			"replay:TestWithWindow", "replay:TestNewVerifierConfigRejects", "replay:TestNewVerifierConfigDefaults",
 			"replay:TestVerifierVerifyWindow",
@@ -157,21 +192,38 @@ func limitConstants() map[string][]string {
 		"JSON nesting":       {"internal/jsonobj:maxDepth"},
 		"Facade `/register` and `/token` request bodies": {".:maxFacadeBodyBytes"},
 		"Facade `/token` `code_verifier`":                {".:minVerifierLen", ".:maxVerifierLen"},
-		"Token endpoint response (`cred`, facade relay)": {"internal/oauthwire:MaxTokenBody"},
-		"Token endpoint, metadata and discovery error answer read (`cred`, root)": {
+		"Token endpoint response (`cred`, facade relay), login answer (`cred.NewLogin`)": {
+			"internal/oauthwire:MaxTokenBody",
+		},
+		"Token endpoint, login, metadata and discovery error answer read (`cred`, root)": {
 			"internal/oauthwire:maxErrorBody",
 		},
 		"`cred.NewTransport` 401 answer drained before its retry": {"cred:maxDrain"},
 		"Token endpoint error code and description kept":          {"internal/oauthwire:maxErrorExcerpt"},
-		"Token lifetime":                              {"internal/oauthwire:MaxLifetime"},
-		"Bearer token, API key, replay key":           {".:minSecretLen", "replay:minKeyLen"},
-		"Time claims":                                 {".:maxNumericDate"},
-		"RSA modulus":                                 {".:minRSABits", ".:maxRSABits"},
-		"RSA exponent":                                {".:minRSAExponentBits", ".:maxRSAExponentBits"},
-		"`replay` body read":                          {"replay:maxBodyBytes"},
-		"Secrets file (`secret.File`)":                {"secret:maxFileBytes"},
-		"`cred.NewSigV4` signed body":                 {"cred:maxSignedBody"},
-		"`replay` window":                             {"replay:minWindowSeconds", "replay:maxWindowSeconds"},
+		"Tenant of a login (`cred.CheckTenant`)":                  {"cred:maxTenant"},
+		"Tenants whose login session is kept (`cred.NewLogin`)":   {"cred:maxSessions"},
+		"Logins that wait for the one that runs":                  {"cred:maxQueue"},
+		"Headers that carry a login session":                      {"cred:maxSession"},
+		"Wait of a tenant denied alone": {
+			"cred:firstWait", "cred:baseWait", "cred:longestWait", "cred:tenantLimitWait",
+		},
+		"Tenants that never opened denied alone before another of them waits": {"cred:maxStrays"},
+		"Wait of every login after refused credentials": {
+			"cred:firstWait", "cred:baseWait", "cred:longestWait",
+		},
+		"Wait of every login after one answered with 429":         {"cred:limitWait", "cred:longestWait"},
+		"Longer wait of a tenant whose own login was just denied": {"cred:maxLag"},
+		"Token lifetime":                    {"internal/oauthwire:MaxLifetime"},
+		"Bearer token, API key, replay key": {".:minSecretLen", "replay:minKeyLen"},
+		"Time claims":                       {".:maxNumericDate"},
+		"RSA modulus":                       {".:minRSABits", ".:maxRSABits"},
+		"RSA exponent":                      {".:minRSAExponentBits", ".:maxRSAExponentBits"},
+		"`replay` body read":                {"replay:maxBodyBytes"},
+		"Secrets file (`secret.File`)":      {"secret:maxFileBytes"},
+		"`cred.NewSigV4` signed body":       {"cred:maxSignedBody"},
+		"`replay` window": {
+			"replay:minWindowSeconds", "replay:maxWindowSeconds",
+		},
 		"`replay` canonical input kept between calls": {"replay:maxPooledInput"},
 		"": {
 			".:maxChallengeParams", ".:minArcs", ".:maxDERBody", ".:derSignatureSize", "internal/netguard:maxRoom",

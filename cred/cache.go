@@ -27,7 +27,10 @@ var errRefreshBackoff = errors.New(errPrefix + "token refresh backing off after 
 
 // cacheConfig holds the settings of NewCachedSource.
 type cacheConfig struct {
-	log     *slog.Logger
+	log *slog.Logger
+	// resume returns the instant from which another refresh may follow one that failed
+	// with err at now.
+	resume  func(err error, now time.Time) time.Time
 	skew    time.Duration
 	timeout time.Duration
 }
@@ -79,7 +82,7 @@ func (e *entry) fresh() bool {
 // copied.
 type CachedSource struct {
 	src      TokenSource
-	settings cacheConfig
+	settings *cacheConfig
 	group    flight.Group[*Token]
 	backoff  retry.Backoff
 	// failure is the error of the last failed refresh, stored before backoff
@@ -92,10 +95,10 @@ type CachedSource struct {
 // each wrapping ErrInvalidConfig. Concurrent refreshes share one upstream call,
 // and a token already expired when it arrives counts as a failed refresh.
 func NewCachedSource(src TokenSource, opts ...CacheOption) (*CachedSource, error) {
-	cfg := cacheConfig{skew: defaultCacheSkew}
+	cfg := &cacheConfig{resume: resumeAfter, skew: defaultCacheSkew}
 	for _, opt := range opts {
 		if opt != nil {
-			opt.applyCache(&cfg)
+			opt.applyCache(cfg)
 		}
 	}
 	p := problems.New(ErrInvalidConfig)
@@ -139,8 +142,10 @@ func (c *CachedSource) Invalidate(stale *Token) {
 // seen holds stale and allows a drop now, so the drop and the pause it starts are
 // published at once; a cache that moved on since seen keeps its entry.
 func (c *CachedSource) drop(seen *entry, stale *Token) {
-	now := time.Now()
-	if seen != nil && seen.tok != nil && seen.tok == stale && !now.Before(seen.nextDrop) {
+	if seen == nil || seen.tok == nil || seen.tok != stale {
+		return
+	}
+	if now := time.Now(); !now.Before(seen.nextDrop) {
 		c.cur.CompareAndSwap(seen, &entry{nextDrop: now.Add(retry.After)})
 	}
 }
@@ -169,7 +174,7 @@ func (c *CachedSource) fetch(ctx context.Context) (*Token, error) {
 	tok, now, err := unexpiredToken(ctx, c.src)
 	if err != nil {
 		c.failure.Store(&err)
-		c.backoff.Fail(now)
+		c.backoff.Hold(c.settings.resume(err, now))
 		c.settings.log.LogAttrs(ctx, slog.LevelWarn, errPrefix+"token refresh failed", slog.Any("error", err))
 		return nil, err
 	}
@@ -193,6 +198,11 @@ func (c *CachedSource) replace(seen, e *entry) bool {
 		e.nextDrop = seen.nextDrop
 	}
 	return c.cur.CompareAndSwap(seen, e)
+}
+
+// resumeAfter returns the end of the pause that follows any failure at now.
+func resumeAfter(_ error, now time.Time) time.Time {
+	return now.Add(retry.After)
 }
 
 // errRefreshedExpired refuses a refreshed token expired when its answer arrives.

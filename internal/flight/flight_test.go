@@ -217,7 +217,7 @@ func TestGroupJoinRefused(t *testing.T) {
 	var g Group[int]
 	var idle, failed retry.Backoff
 	now := time.Now()
-	failed.Fail(now)
+	failed.Hold(now.Add(time.Nanosecond))
 	v, ok, err := g.Join(t.Context(), time.Minute, unstarted(t), now, &idle, &failed)
 	if v != 0 || ok || err != nil {
 		t.Fatalf("Join(refused) = %d, %t, %v, want 0, false, nil", v, ok, err)
@@ -234,7 +234,7 @@ func TestGroupJoinStarts(t *testing.T) {
 	var g Group[int]
 	var idle, ended retry.Backoff
 	now := time.Now()
-	ended.Fail(now.Add(-time.Hour))
+	ended.Hold(now)
 	v, ok, err := g.Join(t.Context(), time.Minute, func(context.Context) (int, error) { return failedValue, errCall },
 		now, &idle, &ended)
 	if v != failedValue || !ok || !errors.Is(err, errCall) {
@@ -262,7 +262,7 @@ func TestGroupJoinJoins(t *testing.T) {
 		go func() {
 			var failed retry.Backoff
 			now := time.Now()
-			failed.Fail(now)
+			failed.Hold(now.Add(time.Nanosecond))
 			v, ok, err := g.Join(t.Context(), time.Minute, unstarted(t), now, &failed)
 			if !ok {
 				t.Error("Join ok = false, want the call in flight joined")

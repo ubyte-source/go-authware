@@ -25,8 +25,8 @@ release.
 ## Threat Model
 
 go-authware sits between an HTTP server and untrusted clients, and calls
-identity providers (JWKS, discovery, token endpoints) and cloud metadata
-services. It defends against:
+identity providers (JWKS, discovery, token endpoints), login endpoints and
+cloud metadata services. It defends against:
 
 - Forged, expired or mis-addressed tokens, and ID tokens presented as access
   tokens, by their marks or by a setting that tells them apart.
@@ -35,6 +35,8 @@ services. It defends against:
 - Hostile or compromised discovery documents steering fetches or
   credentials elsewhere (off-origin endpoints, redirects, userinfo URLs).
 - An outbound credential or body following a redirect.
+- A request for one tenant signed with the session of another, and an account
+  locked out by logins that repeat a refused one.
 - Configurations that silently disable or never match a check.
 - Plaintext transport of signing material and client credentials.
 - Timing side channels in secret comparison.
@@ -50,11 +52,11 @@ services. It defends against:
 ## Implemented Defenses
 
 - **Outbound URL policy.** Issuer, JWKS, discovered endpoints, facade
-  upstream and `cred` token URLs must be `https`, or `http` to `localhost`,
-  `127.0.0.0/8` or `::1`, and must not carry userinfo. Only `cred` cloud
-  metadata endpoints may also be plain `http` to a link-local address or
-  `metadata.google.internal`. Every outbound client is a copy of the
-  configured one that refuses redirects, so the checked URL is the one
+  upstream and `cred` token and login URLs must be `https`, or `http` to
+  `localhost`, `127.0.0.0/8` or `::1`, and must not carry userinfo. Only
+  `cred` cloud metadata endpoints may also be plain `http` to a link-local
+  address or `metadata.google.internal`. Every outbound client is a copy of
+  the configured one that refuses redirects, so the checked URL is the one
   contacted. Error texts never echo a URL with its userinfo.
   `CheckOutboundURL` applies the same policy to a service's own URLs.
 - **Outbound signing.** `cred.NewTransport` sends no request that follows a
@@ -155,8 +157,8 @@ services. It defends against:
   fragment parameters, URL-valued headers (`Location`, `Content-Location`,
   `Referer`) included, and requests and responses as method or status, masked
   URL and masked header; `cred.Token` logs only its type and expiry, and the
-  error text of a failed token, metadata or key request holds neither the
-  query of its URL nor a word of an answer that net/http cannot parse.
+  error text of a failed token, login, metadata or key request holds neither
+  the query of its URL nor a word of an answer that net/http cannot parse.
 - **Anti-replay.** `replay` binds method, host, request URI, body digest,
   timestamp and nonce under HMAC-SHA256, checks the MAC before recording
   the nonce and the window again after it, so a replay whose body outlasts
@@ -165,14 +167,34 @@ services. It defends against:
 - **Refresh token rotation.** `cred.NewRefreshToken` serializes exchanges
   and saves a rotated refresh token before returning the access token or
   presenting it; while the store fails to save it, exchanges return no token.
-- **Strict JSON.** Every token response, OAuth error body, metadata
-  document, JWKS, JWT, client registration request and secrets file meets
-  one strict rule of
-  [go-jsonfast](https://github.com/ubyte-source/go-jsonfast), checked in one
-  pass: invalid UTF-8, lone surrogate escapes, a member name repeated in any
-  object, trailing data and nesting beyond 32 levels are refused. An error
-  body that is not a strict OAuth error object is kept as the description;
-  code and description are cut to 256 bytes. Production code does not import
+- **Login sessions.** `cred.NewLogin` opens one session for each tenant and
+  never moves it to another, refuses an answer whose `TenantEcho` names
+  another tenant, and keeps no cookie jar, so no login presents the session
+  of the one before. Its body holds the credentials and the name of the
+  tenant as JSON or a form writes them, so none of them changes the rest of
+  it. A refused login is followed by one to the last other tenant that
+  opened, which tells a wrong tenant from wrong credentials. A tenant refused
+  alone waits alone; past four that never opened, and one more every 30s, the
+  others that never opened wait too, and those that have opened do not while
+  they keep their place among the 1024. After two refusals in a row, three in
+  a signer that has opened none, every login waits, for up to 256 minutes,
+  which makes at most four refusals in 30 minutes for each signer while no
+  login opens. Until a tenant has opened, a login without one takes the place
+  of the last that opened, so a server that refuses it leaves a mistyped
+  tenant looking like refused credentials. A server that locks an account
+  after fewer refusals still can, and so can one that counts wrong tenants
+  against it. No error text and no log line of the module holds the body or a
+  header of a login, nor a word of its answer; the net/http error it wraps
+  quotes a line it cannot parse.
+- **Strict JSON.** Every token response, login answer read for a member,
+  OAuth error body, metadata document, JWKS, JWT, client registration
+  request and secrets file meets one strict rule of
+  [go-jsonfast](https://github.com/ubyte-source/go-jsonfast), checked in
+  one pass: invalid UTF-8, lone surrogate escapes, a member name repeated
+  in any object, trailing data and nesting beyond 32 levels are refused. An
+  error body of a `cred` token endpoint or cloud metadata service that is
+  not a strict OAuth error object is kept as the description; code and
+  description are cut to 256 bytes. Production code does not import
   `encoding/json` or `unsafe`.
 
 ## Operational Limits
@@ -186,11 +208,20 @@ services. It defends against:
 | JSON nesting | 32 levels |
 | Facade `/register` and `/token` request bodies | 64 KiB |
 | Facade `/token` `code_verifier` | 43 to 128 unreserved characters |
-| Token endpoint response (`cred`, facade relay) | 1 MiB |
+| Token endpoint response (`cred`, facade relay), login answer (`cred.NewLogin`) | 1 MiB |
 | Cloud metadata response | 1 MiB |
-| Token endpoint, metadata and discovery error answer read (`cred`, root) | 4 KiB |
+| Token endpoint, login, metadata and discovery error answer read (`cred`, root) | 4 KiB |
 | `cred.NewTransport` 401 answer drained before its retry | 4 KiB |
-| Token endpoint error code and description kept | 256 bytes each |
+| Token endpoint error code and description kept | 256 bytes each; none of a login |
+| Tenant of a login (`cred.CheckTenant`) | 1 to 256 bytes of UTF-8 |
+| Tenants whose login session is kept (`cred.NewLogin`) | 1024 sessions |
+| Logins that wait for the one that runs | a queue of 1024, each for `Timeout` at most |
+| Headers that carry a login session | 64 KiB of values |
+| Wait of a tenant denied alone | 2 min after a 429 and after its first refusal in a row, 32 min after its second and third, then doubled at every second one more up to 256 min |
+| Tenants that never opened denied alone before another of them waits | 4 at once, and one more every 30s |
+| Wait of every login after refused credentials | 2 min after the second refusal in a row, 32 min after the third and fourth, then doubled at every second one more up to 256 min; one refusal more in a signer where no login has opened |
+| Wait of every login after one answered with 429 | 1s, doubled at each further one up to 256 min, and never less than after a refusal in its place |
+| Longer wait of a tenant whose own login was just denied | as long as the wait of every login, up to 2 min |
 | Token lifetime | `expires_in` positive, clamped to 1ns to 1 year; an absolute expiry positive and capped at 1 year from now |
 | Bearer token, API key, replay key | at least 32 bytes |
 | HMAC secret | at least 32 bytes; 48 for HS384, 64 for HS512 |
@@ -198,8 +229,9 @@ services. It defends against:
 | Key cache TTL (`KeysCacheTTL`) | 5m default |
 | Fetch timeout (`FetchTimeout`, `Timeout` of each `cred` source) | 10s default |
 | Stale keys and issuer metadata served while fetches fail | until 24h after their fetch |
-| Backoff after a failed key or metadata fetch, or `cred.CachedSource` refresh | 30s |
+| Backoff after a failed key or metadata fetch, a failed `cred.CachedSource` refresh, or a login without an answer or answered with 5xx | 30s |
 | Forced key refresh interval | 30s minimum |
+| Token of a `cred.CachedSource`, session of a tenant (`cred.NewLogin`) dropped after a 401 | one every 30s |
 | Time claims | 0 to 2^53 seconds |
 | RSA modulus | 2048 to 8192 bits |
 | RSA exponent | odd, 3 to 2^31-1 |
@@ -263,7 +295,9 @@ services. It defends against:
   policy (`FuzzCheck`), the zones of IPv6 hosts (`FuzzSplitZone`), outbound
   body digests (`FuzzDigesterDigest`), token and error answers
   (`FuzzParseTokenResponse`, `FuzzErrorMembers`, `FuzzParseMSIResponse`,
-  `FuzzParseIDToken`, `FuzzParseAccessToken`, `FuzzParseEpoch`), SigV4 signing
+  `FuzzParseIDToken`, `FuzzParseAccessToken`, `FuzzParseEpoch`), the header
+  templates, bodies and answers of logins (`FuzzParsePieces`, `FuzzLoginBody`,
+  `FuzzSplitBody`, `FuzzLoginAnswerMember`), SigV4 signing
   (`FuzzSigV4SignHost`, `FuzzSigningHost`, `FuzzCanonicalHeaders`,
   `FuzzCanonicalQuery`, `FuzzAppendQueryComponent`, `FuzzAWSEncodePath`),
   secrets files (`FuzzDecodeFile`), replay signing and verification

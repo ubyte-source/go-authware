@@ -19,6 +19,10 @@ func Basic(user string, password secret.Value) (*Token, error) {
 	if !syntax.IsFieldValue(user) || strings.Contains(user, ":") {
 		return nil, fmt.Errorf("%w: basic user must be a header value without a colon", ErrInvalidConfig)
 	}
-	raw := base64.StdEncoding.EncodeToString([]byte(user + ":" + password.Reveal()))
-	return &Token{Value: secret.New(raw), Type: basicTokenType}, nil
+	return &Token{Value: secret.New(basicCredentials(user, password.Reveal())), Type: basicTokenType}, nil
+}
+
+// basicCredentials returns user and password as HTTP Basic sends them.
+func basicCredentials(user, password string) string {
+	return base64.StdEncoding.EncodeToString([]byte(user + ":" + password))
 }

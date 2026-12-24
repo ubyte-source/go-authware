@@ -1,6 +1,7 @@
 package cred
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -438,14 +439,14 @@ func serve(tb testing.TB, h http.HandlerFunc) *httptest.Server {
 // sequence is a TokenSource yielding t1, t2, ... that expire ttl after they
 // are issued; a zero ttl yields tokens without expiry.
 type sequence struct {
-	ttl   time.Duration
-	err   atomic.Pointer[error]
-	calls atomic.Int64
+	ttl     time.Duration
+	failure atomic.Pointer[error]
+	calls   atomic.Int64
 }
 
 func (s *sequence) Token(context.Context) (*Token, error) {
 	n := s.calls.Add(1)
-	if err := s.err.Load(); err != nil {
+	if err := s.failure.Load(); err != nil {
 		return nil, *err
 	}
 	tok := &Token{Value: secret.New("t" + strconv.FormatInt(n, decimalBase))}
@@ -458,10 +459,10 @@ func (s *sequence) Token(context.Context) (*Token, error) {
 // fail makes every later call return err; nil restores success.
 func (s *sequence) fail(err error) {
 	if err == nil {
-		s.err.Store(nil)
+		s.failure.Store(nil)
 		return
 	}
-	s.err.Store(&err)
+	s.failure.Store(&err)
 }
 
 // captured is one request seen by a recording server.
@@ -613,8 +614,8 @@ type ctxKey struct{}
 // mark is the value of the mark.
 const mark = "marked"
 
-// marked returns the context of tb carrying the mark.
-func marked(tb testing.TB) context.Context {
+// markedContext returns the context of tb carrying the mark.
+func markedContext(tb testing.TB) context.Context {
 	tb.Helper()
 	return context.WithValue(tb.Context(), ctxKey{}, mark)
 }
@@ -642,13 +643,13 @@ func (m *markedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 // markHandler is a slog.Handler that enables only a marked context and counts
 // the records it handles.
 type markHandler struct {
-	marked *atomic.Int32
+	records *atomic.Int32
 }
 
 func (markHandler) Enabled(ctx context.Context, _ slog.Level) bool { return isMarked(ctx) }
 
 func (h markHandler) Handle(context.Context, slog.Record) error {
-	h.marked.Add(1)
+	h.records.Add(1)
 	return nil
 }
 
@@ -672,4 +673,215 @@ func pauseAfter[L, R any](load func() L, finish func(L) R) (resume func() R) {
 		close(release)
 		return <-done
 	}
+}
+
+// loginURL is the endpoint of the logins that a loginServer answers.
+const loginURL = "https://api.example/login"
+
+// longest is the documented bound of the waits between the logins of an account.
+const longest = 256 * time.Minute
+
+// refusalWaits returns the documented waits after a refused login and after each of
+// those that follow it in a row.
+func refusalWaits() []time.Duration {
+	return []time.Duration{2 * time.Minute, 32 * time.Minute, 32 * time.Minute, 64 * time.Minute, 64 * time.Minute,
+		128 * time.Minute, 128 * time.Minute, longest, longest}
+}
+
+// errOutage is the failure of a login that no server answers.
+var errOutage = errors.New("test: no answer")
+
+// loginServer opens a session for each login it accepts. Its cookie names the tenant of
+// the login, so that a test sees whose session a request carries.
+type loginServer struct {
+	// status returns the status that answers a login of tenant: 200 opens the session,
+	// and zero leaves the login without an answer. Nil accepts every login.
+	status func(tenant string) int
+
+	mu    sync.Mutex
+	asked []string
+}
+
+func (s *loginServer) RoundTrip(r *http.Request) (*http.Response, error) {
+	var form struct {
+		Tenant string `json:"tenant"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&form); err != nil {
+		return nil, fmt.Errorf("login body: %w", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.asked = append(s.asked, form.Tenant)
+	status := http.StatusOK
+	if s.status != nil {
+		status = s.status(form.Tenant)
+	}
+	if status == 0 {
+		return nil, errOutage
+	}
+	header := http.Header{}
+	if status == http.StatusOK {
+		header.Set("Set-Cookie", "sid="+form.Tenant+"-"+strconv.Itoa(len(s.asked))+"; HttpOnly")
+	}
+	return &http.Response{StatusCode: status, Header: header, Request: r,
+		Body: io.NopCloser(strings.NewReader("{}"))}, nil
+}
+
+// seen returns the tenants of the logins so far, in their order, joined by spaces, with
+// a dash for a login without a tenant.
+func (s *loginServer) seen() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	names := make([]string, len(s.asked))
+	for i, tenant := range s.asked {
+		names[i] = cmp.Or(tenant, "-")
+	}
+	return strings.Join(names, " ")
+}
+
+// slowly returns base with every answer d later, for a login in a synctest bubble.
+func slowly(base http.RoundTripper, d time.Duration) http.RoundTripper {
+	return roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		time.Sleep(d)
+		return base.RoundTrip(r)
+	})
+}
+
+// loginConfig returns the config of a login through base whose session is one cookie.
+func loginConfig(base http.RoundTripper) *LoginConfig {
+	return &LoginConfig{
+		HTTPClient:     &http.Client{Transport: base},
+		URL:            loginURL,
+		Body:           secret.New(`{"user":"u","password":"p"}`),
+		SessionHeaders: map[string]secret.Value{"Cookie": secret.New("{cookies}")},
+		TenantMember:   "tenant",
+	}
+}
+
+// answering returns a status function that answers every login with status.
+func answering(status int) func(string) int {
+	return func(string) int { return status }
+}
+
+// failingOnly returns a status function that answers the logins of the tenants names
+// with status and accepts any other.
+func failingOnly(status int, names ...string) func(string) int {
+	return func(tenant string) int {
+		if slices.Contains(names, tenant) {
+			return status
+		}
+		return http.StatusOK
+	}
+}
+
+// secrets returns values as a config holds them.
+func secrets(values map[string]string) map[string]secret.Value {
+	held := make(map[string]secret.Value, len(values))
+	for name, value := range values {
+		held[name] = secret.New(value)
+	}
+	return held
+}
+
+func mustLogin(tb testing.TB, cfg *LoginConfig) *loginEndpoint {
+	tb.Helper()
+	e, err := cfg.endpoint()
+	if err != nil {
+		tb.Fatalf("endpoint = %v, want a login endpoint", err)
+	}
+	return e
+}
+
+// accountOf returns an account that logs in through base, for 10s at most.
+func accountOf(t *testing.T, base http.RoundTripper) *account {
+	t.Helper()
+	return newAccount(mustLogin(t, loginConfig(base)), slog.New(slog.DiscardHandler), wantTimeout)
+}
+
+func loginSigner(t *testing.T, cfg *LoginConfig) Signer {
+	t.Helper()
+	s, err := NewLogin(cfg)
+	if err != nil {
+		t.Fatalf("NewLogin = %v, want a signer", err)
+	}
+	return s
+}
+
+// sessionOf signs a request that names tenant, none when it is empty, and returns its
+// Cookie header.
+func sessionOf(t *testing.T, s Signer, tenant string) (string, error) {
+	t.Helper()
+	ctx := t.Context()
+	if tenant != "" {
+		named, err := WithTenant(ctx, tenant)
+		if err != nil {
+			t.Fatalf("WithTenant(%q) = %v, want a context", tenant, err)
+		}
+		ctx = named
+	}
+	r := newReq(t, http.MethodGet, testAPIURL, http.NoBody)
+	if err := s.Sign(ctx, r); err != nil {
+		return "", fmt.Errorf("sign: %w", err)
+	}
+	return r.Header.Get("Cookie"), nil
+}
+
+// sentLogin is what the server of a login receives.
+type sentLogin struct {
+	method, address, host, payload string
+	fields                         http.Header
+}
+
+// loginTo runs one login of e to tenant against a server that answers status, header
+// and body and then overwrites the headers it received, and returns what it received.
+func loginTo(t *testing.T, e *loginEndpoint, tenant string, status int, header http.Header, body string) (
+	sent sentLogin, tok *Token, err error,
+) {
+	t.Helper()
+	e.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		raw, readErr := io.ReadAll(r.Body)
+		if readErr != nil {
+			t.Errorf("read of the login body = %v, want nil", readErr)
+		}
+		sent = sentLogin{method: r.Method, address: r.URL.String(), host: r.Host, payload: string(raw),
+			fields: r.Header.Clone()}
+		for _, values := range r.Header {
+			values[0] = "overwritten"
+		}
+		return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(body)),
+			Request: r}, nil
+	})
+	tok, err = e.login(t.Context(), tenant)
+	return sent, tok, err
+}
+
+// answerOf returns the answer to a login with body and one Set-Cookie line for each of
+// cookies.
+func answerOf(body string, cookies ...string) *loginAnswer {
+	return &loginAnswer{Header: http.Header{"Set-Cookie": cookies}, Body: []byte(body), Status: http.StatusOK}
+}
+
+// statusOf returns the status of the error answer that err holds, 0 without one.
+func statusOf(err error) int {
+	var oe *OAuth2Error
+	if errors.As(err, &oe) {
+		return oe.Status
+	}
+	return 0
+}
+
+// outcome names how a login ended with err: open, behind the strays, refused alone,
+// with the status of its answer or without an answer.
+func outcome(err error) string {
+	switch {
+	case err == nil:
+		return "open"
+	case errors.Is(err, ErrTooManyLogins):
+		return "strays"
+	case errors.Is(err, ErrInvalidTenant):
+		return "alone"
+	case errors.Is(err, errOutage):
+		return "unanswered"
+	}
+	return strconv.Itoa(statusOf(err))
 }
