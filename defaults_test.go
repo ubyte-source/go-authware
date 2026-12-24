@@ -108,7 +108,7 @@ func answerProbes() map[string][]string {
 func secretProbes() map[string][]string {
 	return map[string][]string{
 		"Bearer token, API key, replay key": {
-			".:TestMinSecretLen", ".:TestLongEnough", ".:TestBearerConfigValidate", ".:TestAPIKeyConfigValidate",
+			".:TestMinSecretLen", ".:TestCheckLength", ".:TestBearerConfigValidate", ".:TestAPIKeyConfigValidate",
 			"replay:TestNewSigner", "replay:TestNewVerifier",
 		},
 		"HMAC secret":                      {".:TestMinSecretLen", ".:TestHMACKeyFits"},

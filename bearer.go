@@ -20,9 +20,9 @@ func (b *BearerConfig) inUse() bool { return !b.Token.IsZero() }
 
 // validate requires a bearer token long enough and sendable after the scheme.
 func (b *BearerConfig) validate(p *problems.List) {
+	checkLength(p, "bearer token", b.Token)
 	token := b.Token.Reveal()
-	sendable := syntax.IsFieldValue(token) && !strings.ContainsAny(token, " \t")
-	if longEnough(p, "bearer token", b.Token) && !sendable {
+	if token != "" && (!syntax.IsFieldValue(token) || strings.ContainsAny(token, " \t")) {
 		p.Addf("bearer token is not a header value without space or tab")
 	}
 }

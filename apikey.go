@@ -22,7 +22,8 @@ func (a *APIKeyConfig) inUse() bool { return !a.Key.IsZero() || a.Header != "" }
 // validate requires an API key long enough and sendable as a header value,
 // and a valid header name.
 func (a *APIKeyConfig) validate(p *problems.List) {
-	if longEnough(p, "API key", a.Key) && !syntax.IsFieldValue(a.Key.Reveal()) {
+	checkLength(p, "API key", a.Key)
+	if key := a.Key.Reveal(); key != "" && !syntax.IsFieldValue(key) {
 		p.Addf("API key is not a header value")
 	}
 	if !syntax.IsToken(a.Header) {

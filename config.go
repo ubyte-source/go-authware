@@ -145,12 +145,10 @@ func advertisable(issuerURL string) bool {
 // minSecretLen is the shortest static credential or HMAC key accepted, in bytes.
 const minSecretLen = 32
 
-// longEnough reports whether v, the named secret of a Config, holds at least
-// minSecretLen bytes, recording the problem when it does not.
-func longEnough(p *problems.List, name string, v secret.Value) bool {
+// checkLength requires v, the named secret of a Config, to hold at least minSecretLen
+// bytes.
+func checkLength(p *problems.List, name string, v secret.Value) {
 	if v.Len() < minSecretLen {
 		p.Addf("%s is shorter than %d bytes", name, minSecretLen)
-		return false
 	}
-	return true
 }

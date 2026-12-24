@@ -31,6 +31,33 @@ func TestConfigValidate(t *testing.T) {
 	}
 }
 
+// TestConfigValidateSecret reports every problem of a token, a key and an HMAC secret,
+// and the length alone of a token and a key that are not set.
+func TestConfigValidateSecret(t *testing.T) {
+	for _, tc := range []struct {
+		cfg  *Config
+		want []string
+	}{
+		{&Config{Mode: ModeBearer}, []string{"bearer token is shorter than 32 bytes"}},
+		{&Config{Mode: ModeBearer, Bearer: BearerConfig{Token: secret.New("a b")}}, []string{
+			"bearer token is shorter than 32 bytes", "bearer token is not a header value without space or tab"}},
+		{&Config{Mode: ModeAPIKey}, []string{"API key is shorter than 32 bytes"}},
+		{&Config{Mode: ModeAPIKey, APIKey: APIKeyConfig{Key: secret.New("a\n")}}, []string{
+			"API key is shorter than 32 bytes", "API key is not a header value"}},
+		{&Config{Mode: ModeOAuth, OAuth: OAuthConfig{Issuer: testIssuerURL, Audience: testAudience,
+			HMACSecret: secret.New("a"), JWKSURL: "ftp://idp.test"}}, []string{
+			"oauth HMAC secret is shorter than 32 bytes",
+			`oauth JWKS URL: insecure URL: scheme "ftp" to host "idp.test"`,
+			"oauth HMAC secret and JWKS URL are exclusive"}},
+	} {
+		prefix := ErrInvalidConfig.Error() + ": "
+		want := prefix + strings.Join(tc.want, "\n"+prefix)
+		if err := tc.cfg.Validate(); !errors.Is(err, ErrInvalidConfig) || err.Error() != want {
+			t.Errorf("Validate() of a mode %s = %v, want %s", tc.cfg.Mode, err, want)
+		}
+	}
+}
+
 func TestConfigPrepareRejects(t *testing.T) {
 	long := secret.New(testLongSecret)
 	short := secret.New(strings.Repeat(anyValue, secretFloor-1))
@@ -323,16 +350,16 @@ func setField(t *testing.T, v reflect.Value, path string) {
 	}
 }
 
-func TestLongEnough(t *testing.T) {
+func TestCheckLength(t *testing.T) {
 	p := problems.New(ErrInvalidConfig)
-	if !longEnough(p, "token", secret.New(testLongSecret)) || len(recorded(p)) != 0 {
-		t.Fatalf("longEnough(32 bytes) = false or %v, want true and no problem", recorded(p))
+	checkLength(p, "token", secret.New(testLongSecret))
+	if found := recorded(p); len(found) != 0 {
+		t.Fatalf("checkLength(32 bytes) = %v, want no problem", found)
 	}
-	short := strings.Repeat(anyValue, secretFloor-1)
+	checkLength(p, "token", secret.New(strings.Repeat(anyValue, secretFloor-1)))
 	want := ErrInvalidConfig.Error() + ": token is shorter than 32 bytes"
-	ok := longEnough(p, "token", secret.New(short))
-	if found := recorded(p); ok || len(found) != 1 || found[0].Error() != want {
-		t.Fatalf("longEnough(31 bytes) = %t with %v, want false and %q", ok, found, want)
+	if found := recorded(p); len(found) != 1 || found[0].Error() != want {
+		t.Fatalf("checkLength(31 bytes) = %v, want only %q", found, want)
 	}
 }
 

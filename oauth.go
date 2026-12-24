@@ -122,13 +122,14 @@ func (o *OAuthConfig) validateFacadeAudience(p *problems.List) {
 // validateKeys checks the verification key source and the URLs it fetches.
 func (o *OAuthConfig) validateKeys(p *problems.List) {
 	hmacMode := !o.HMACSecret.IsZero()
-	switch {
-	case hmacMode && o.JWKSURL != "":
-		p.Addf("oauth HMAC secret and JWKS URL are exclusive")
-	case hmacMode:
-		longEnough(p, "oauth HMAC secret", o.HMACSecret)
-	case o.JWKSURL != "":
+	if hmacMode {
+		checkLength(p, "oauth HMAC secret", o.HMACSecret)
+	}
+	if o.JWKSURL != "" {
 		checkURL(p, "oauth JWKS URL", o.JWKSURL)
+	}
+	if hmacMode && o.JWKSURL != "" {
+		p.Addf("oauth HMAC secret and JWKS URL are exclusive")
 	}
 	discovers := !hmacMode && o.JWKSURL == ""
 	if o.Issuer != "" && (discovers || o.Facade.ClientID != "") {
