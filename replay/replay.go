@@ -64,11 +64,11 @@ var (
 
 	// ErrInvalidConfig reports a constructor argument that cannot work.
 	ErrInvalidConfig = errors.New(errPrefix + "invalid config")
-	// ErrShortKey reports a key shorter than 32 bytes.
+	// ErrShortKey reports a key under 32 bytes given to NewSigner or NewVerifier.
 	ErrShortKey = fmt.Errorf("%w: key shorter than 32 bytes", ErrInvalidConfig)
 	// ErrInvalidOption reports an option outside its allowed range.
 	ErrInvalidOption = fmt.Errorf("%w: option out of range", ErrInvalidConfig)
-	// ErrInvalidCapacity reports a memory store capacity below 1.
+	// ErrInvalidCapacity reports a capacity under 1 given to NewMemoryStore.
 	ErrInvalidCapacity = fmt.Errorf("%w: memory store capacity below 1", ErrInvalidConfig)
 	// ErrStoreFull reports a memory store full of live nonces.
 	ErrStoreFull = errors.New(errPrefix + "memory store full")

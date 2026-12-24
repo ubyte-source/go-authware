@@ -102,7 +102,6 @@ func textMember(name, s string) []json.Token {
 	return []json.Token{name, string([]rune(s))}
 }
 
-// object returns the tokens of a JSON object of the members.
 func object(members ...[]json.Token) []json.Token {
 	return slices.Concat([]json.Token{json.Delim('{')}, slices.Concat(members...), []json.Token{json.Delim('}')})
 }

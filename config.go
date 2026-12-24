@@ -15,13 +15,18 @@ import (
 // Mode names an authentication scheme.
 type Mode string
 
-// These are the modes a Gate enforces; Config.Mode selects exactly one.
 const (
-	ModeNone   Mode = "none"
+	// ModeNone admits every request.
+	ModeNone Mode = "none"
+	// ModeBearer admits the one bearer token of BearerConfig.
 	ModeBearer Mode = "bearer"
+	// ModeAPIKey admits the one key of APIKeyConfig, in the header it names or in
+	// Authorization.
 	ModeAPIKey Mode = "apikey"
-	ModeOAuth  Mode = "oauth"
-	ModeMTLS   Mode = "mtls"
+	// ModeOAuth admits the access tokens of the issuer of OAuthConfig.
+	ModeOAuth Mode = "oauth"
+	// ModeMTLS admits the client certificates of MTLSConfig.
+	ModeMTLS Mode = "mtls"
 )
 
 // Config selects the mode and carries its settings; the sections of the

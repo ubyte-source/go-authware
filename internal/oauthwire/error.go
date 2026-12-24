@@ -14,9 +14,10 @@ const maxErrorExcerpt = 256
 // errNotOAuth refuses a body that is not a strict OAuth error object.
 var errNotOAuth = errors.New("not an OAuth error object")
 
-// The members of an OAuth error object.
 const (
-	ParamError            = "error"
+	// ParamError holds the code of an OAuth error object, which has always one.
+	ParamError = "error"
+	// ParamErrorDescription holds the text for a person that an error object may add.
 	ParamErrorDescription = "error_description"
 )
 

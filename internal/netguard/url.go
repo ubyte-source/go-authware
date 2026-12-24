@@ -8,9 +8,10 @@ import (
 	"strings"
 )
 
-// The schemes of the URLs the policy admits.
 const (
-	SchemeHTTP  = "http"
+	// SchemeHTTP is the scheme Check admits to a loopback host alone.
+	SchemeHTTP = "http"
+	// SchemeHTTPS is the scheme Check admits to every host.
 	SchemeHTTPS = "https"
 )
 

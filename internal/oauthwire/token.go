@@ -27,14 +27,22 @@ const MaxLifetime = 365 * 24 * time.Hour
 // The parameters of token requests and responses that the credential
 // sources, the facade and the log redactor name.
 const (
-	ParamGrantType    = "grant_type"
-	ParamClientID     = "client_id"
+	// ParamGrantType names in a token request the grant it exchanges.
+	ParamGrantType = "grant_type"
+	// ParamClientID names the client that asks for a token.
+	ParamClientID = "client_id"
+	// ParamClientSecret holds the secret of the client that ParamClientID names.
 	ParamClientSecret = "client_secret"
-	ParamScope        = "scope"
-	ParamResource     = "resource"
+	// ParamScope holds the scopes asked for or granted, separated by spaces.
+	ParamScope = "scope"
+	// ParamResource names the API a token is for, by the identifier of its server.
+	ParamResource = "resource"
+	// ParamRefreshToken holds the refresh token a request presents or an answer issues.
 	ParamRefreshToken = "refresh_token"
-	ParamAccessToken  = "access_token"
-	ParamIDToken      = "id_token"
+	// ParamAccessToken holds the token that an answer grants.
+	ParamAccessToken = "access_token"
+	// ParamIDToken holds the OpenID Connect token that says who signed in.
+	ParamIDToken = "id_token"
 )
 
 // The token response parameters that only ParseTokenResponse names.
