@@ -147,6 +147,23 @@ func TestTokenValidate(t *testing.T) {
 	}
 }
 
+// TestTokenValidateUnsentHeader refuses the headers that net/http leaves out of a
+// request when its Header holds them.
+func TestTokenValidateUnsentHeader(t *testing.T) {
+	for _, name := range []string{"host", "Content-Length", "transfer-encoding", "Trailer"} {
+		r := newReq(t, http.MethodGet, testAPIURL, http.NoBody)
+		r.Header[http.CanonicalHeaderKey(name)] = []string{testPayload}
+		var sent strings.Builder
+		if err := r.Write(&sent); err != nil || strings.Contains(sent.String(), testPayload) {
+			t.Fatalf("Write of a request with the header %s = %v, sent %q, want it left out", name, err, sent.String())
+		}
+		err := (&Token{Value: secret.New(testPayload), Header: name}).Validate()
+		if !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "token header") {
+			t.Errorf("Validate() of a token in %s = %v, want ErrInvalidConfig", name, err)
+		}
+	}
+}
+
 // TestTokenValidateNil reports a nil token as every sibling Validate reports a
 // nil config.
 func TestTokenValidateNil(t *testing.T) {

@@ -470,7 +470,7 @@ import "github.com/ubyte-source/go-authware/v2/cred"
 
 | Symbol | Role |
 |---|---|
-| `Token`, `Token.Apply`, `Token.Sign`, `Token.Validate` | Outbound credential written to a request header (`Authorization: Bearer` by default, the value alone when `Bare` is set); a `*Token` is a `Signer` of itself; `Validate` refuses a nil token, a header or scheme that is not a token, a scheme on a `Bare` token and a value that is empty or not a clean header value |
+| `Token`, `Token.Apply`, `Token.Sign`, `Token.Validate` | Outbound credential written to a request header (`Authorization: Bearer` by default, the value alone when `Bare` is set); a `*Token` is a `Signer` of itself; `Validate` refuses a nil token, a header that no request can set, a scheme that is not a token or is on a `Bare` token, and a value that is empty or not a clean header value |
 | `Basic(user, password) (*Token, error)` | HTTP Basic credentials as a `Token`; `user` must be a clean header value without a colon |
 | `TokenSource`, `TokenSourceFunc` | Produces tokens; safe for concurrent use |
 | `Signer`, `SignerFunc`, `AsSigner` | Signs a request in place; `AsSigner` adapts a `TokenSource` |

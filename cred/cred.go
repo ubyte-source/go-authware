@@ -118,9 +118,9 @@ func (t *Token) Sign(_ context.Context, r *http.Request) error {
 	return nil
 }
 
-// Validate reports, joined and wrapping ErrInvalidConfig, a nil token, a Header or
-// Type that is set but not a token, a Type on a Bare token and a Value that is not
-// a clean header value.
+// Validate reports, joined and wrapping ErrInvalidConfig, a nil token, a Header that no
+// request can set, a Type that is set but not a token or is set on a Bare token, and a
+// Value that is not a clean header value.
 func (t *Token) Validate() error {
 	if t == nil {
 		return errNilToken
@@ -136,8 +136,8 @@ func (t *Token) LogValue() slog.Value {
 // check is Validate with every problem wrapping invalid.
 func (t *Token) check(invalid error) error {
 	p := problems.New(invalid)
-	if t.Header != "" && !syntax.IsToken(t.Header) {
-		p.Addf("token header %q is not a valid header name", t.Header)
+	if t.Header != "" && !isHeader(t.Header) {
+		p.Addf(notHeaderName, fmt.Sprintf("token header %q", t.Header))
 	}
 	if t.Type != "" && t.Bare {
 		p.Addf("token type %q is set on a bare token", t.Type)
@@ -146,9 +146,28 @@ func (t *Token) check(invalid error) error {
 		p.Addf("token type %q is not a valid scheme", t.Type)
 	}
 	if !syntax.IsFieldValue(t.Value.Reveal()) {
-		p.Addf("token value is empty or not a valid header value")
+		p.Addf(notHeaderValue, "token value")
 	}
 	return p.Err()
+}
+
+// The problems of the name and of the value of a header, for what each names first.
+const (
+	notHeaderName  = "%s is not a header name a request can set"
+	notHeaderValue = "%s is empty or not a valid header value"
+)
+
+// hostHeader is the request header that names the host.
+const hostHeader = "Host"
+
+// isHeader reports whether name is a header name that net/http sends from the header of
+// a request: it takes the host and the framing of the body from elsewhere.
+func isHeader(name string) bool {
+	switch textproto.CanonicalMIMEHeaderKey(name) {
+	case hostHeader, "Content-Length", "Transfer-Encoding", "Trailer":
+		return false
+	}
+	return syntax.IsToken(name)
 }
 
 // render returns the credential of a Bare token, and otherwise the scheme and
