@@ -173,18 +173,19 @@ func TestJoinClose(t *testing.T) {
 			t.Fatalf("joinClose(errTooLarge, nil) = %v, want errTooLarge itself", err)
 		}
 	})
-	if err := joinClose(nil, errClose); !errors.Is(err, errClose) || err.Error() != "close body: test: close failed" {
-		t.Fatalf("joinClose(nil, errClose) = %v, want errClose behind close body", err)
+	if err := joinClose(nil, errSigner); !errors.Is(err, errSigner) ||
+		err.Error() != "close body: test: signed by ..." {
+		t.Fatalf("joinClose(nil, errSigner) = %v, want errSigner behind close body, without its quote", err)
 	}
 	if err := joinClose(errRead, errClose); !errors.Is(err, errRead) || !errors.Is(err, errClose) {
 		t.Fatalf("joinClose(errRead, errClose) = %v, want errRead and errClose", err)
 	}
 }
 
-// TestReadFailure wraps a failed read.
+// TestReadFailure wraps a failed read without what it quotes.
 func TestReadFailure(t *testing.T) {
 	t.Parallel()
-	if err := ReadFailure(errRead); !errors.Is(err, errRead) || err.Error() != "read body: test: read failed" {
-		t.Fatalf("ReadFailure = %v, want errRead behind read body", err)
+	if err := ReadFailure(errSigner); !errors.Is(err, errSigner) || err.Error() != "read body: test: signed by ..." {
+		t.Fatalf("ReadFailure = %v, want errSigner behind read body, without its quote", err)
 	}
 }

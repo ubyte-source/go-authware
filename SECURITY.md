@@ -150,12 +150,13 @@ services. It defends against:
   `log/slog`, JSON and text encoding, the zero Value as nothing, but `fmt`
   prints its type for `%T` and the address it holds, never the secret, for
   `%p`, for `%w` and inside an unexported field; `NewRedactor` and
-  `RedactHeader` mask sensitive log attributes and headers, and
-  `NewRedactor` logs URLs without their password or the values of
-  credential query and fragment parameters, URL-valued headers
-  (`Location`, `Content-Location`, `Referer`) included, and requests and
-  responses as method or status, masked URL and masked header;
-  `cred.Token` logs only its type and expiry.
+  `RedactHeader` mask sensitive log attributes and headers, and `NewRedactor`
+  logs URLs without their password or the values of credential query and
+  fragment parameters, URL-valued headers (`Location`, `Content-Location`,
+  `Referer`) included, and requests and responses as method or status, masked
+  URL and masked header; `cred.Token` logs only its type and expiry, and the
+  error text of a failed token, metadata or key request holds neither the
+  query of its URL nor a word of an answer that net/http cannot parse.
 - **Anti-replay.** `replay` binds method, host, request URI, body digest,
   timestamp and nonce under HMAC-SHA256, checks the MAC before recording
   the nonce and the window again after it, so a replay whose body outlasts

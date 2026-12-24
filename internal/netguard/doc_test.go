@@ -48,6 +48,8 @@ const (
 var (
 	errRead  = errors.New("test: read failed")
 	errClose = errors.New("test: close failed")
+	// errSigner is a failure that quotes a name.
+	errSigner = errors.New(`test: signed by "a"`)
 	// errTooLarge is the error the tests pass for an oversized body.
 	errTooLarge = errors.New("test: body too large")
 )

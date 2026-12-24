@@ -25,12 +25,12 @@ func joinClose(err, closeErr error) error {
 	if closeErr == nil {
 		return err
 	}
-	return errors.Join(err, fmt.Errorf("close body: %w", closeErr))
+	return errors.Join(err, fmt.Errorf("close body: %w", unquoted(closeErr)))
 }
 
-// ReadFailure wraps err, the failure of reading a body.
+// ReadFailure wraps err, the failure of reading a body, without the words it quotes.
 func ReadFailure(err error) error {
-	return fmt.Errorf("read body: %w", err)
+	return fmt.Errorf("read body: %w", unquoted(err))
 }
 
 // ReadRequest reads the body of the server request r with ReadSized, its
