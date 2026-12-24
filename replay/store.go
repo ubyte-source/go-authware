@@ -107,6 +107,12 @@ func (m *memoryStore) Seen(_ context.Context, nonce string, expires time.Time) (
 	if m.replayed(nonce, expires, now) {
 		return false, nil
 	}
+	return m.add(nonce, expires, now)
+}
+
+// add drops, under the write lock, the entries expired at now and records nonce,
+// reporting whether it is fresh; a nonce already there keeps the later expiry.
+func (m *memoryStore) add(nonce string, expires, now time.Time) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for len(m.heap.entries) > 0 && !m.heap.entries[0].expires.After(now) {

@@ -58,7 +58,7 @@ func ReadSized(r io.Reader, size, limit int64, tooLarge error) ([]byte, error) {
 		n, err := lr.Read(data[len(data):cap(data)])
 		data = data[:len(data)+n]
 		switch {
-		case errors.Is(err, io.EOF) && int64(len(data)) > limit:
+		case int64(len(data)) > limit:
 			return nil, tooLarge
 		case errors.Is(err, io.EOF):
 			return data, nil

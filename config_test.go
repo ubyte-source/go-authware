@@ -247,12 +247,13 @@ func TestConfigCloneIsIndependent(t *testing.T) {
 	scopes := []string{testAudience}
 	servers := []string{testIssuerURL}
 	subjects := []string{"s"}
+	pins := [][]byte{pin}
 	c := &Config{
 		OAuth: OAuthConfig{RequiredScopes: scopes, Resource: ResourceConfig{AuthorizationServers: servers}},
-		MTLS:  MTLSConfig{AllowedSubjects: subjects, AllowedSPKIPins: [][]byte{pin}},
+		MTLS:  MTLSConfig{AllowedSubjects: subjects, AllowedSPKIPins: pins},
 	}
 	out := c.clone()
-	scopes[0], servers[0], subjects[0], pin[0] = anyValue, anyValue, anyValue, 1
+	scopes[0], servers[0], subjects[0], pin[0], pins[0] = anyValue, anyValue, anyValue, 1, []byte{1}
 	if out.OAuth.RequiredScopes[0] != testAudience || out.OAuth.Resource.AuthorizationServers[0] != testIssuerURL ||
 		out.MTLS.AllowedSubjects[0] != "s" || out.MTLS.AllowedSPKIPins[0][0] != 0 {
 		t.Fatalf("clone = %+v, want copies unchanged by edits of the original", out)

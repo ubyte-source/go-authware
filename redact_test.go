@@ -155,10 +155,11 @@ func TestNewRedactorValues(t *testing.T) {
 	}
 	nilValues := redactedLog(t, func(l *slog.Logger) {
 		l.Info(logMessage, slog.Any("a", (*url.URL)(nil)), slog.Any("b", (*http.Request)(nil)),
-			slog.Any("c", (*http.Response)(nil)), slog.Any("d", (*http.Header)(nil)))
+			slog.Any("c", (*http.Response)(nil)), slog.Any("d", (*http.Header)(nil)),
+			slog.Any("e", (*url.Userinfo)(nil)))
 	})
-	if !strings.Contains(nilValues, `a="" b=<nil> c=<nil> d=<nil>`) {
-		t.Errorf("nil values: log = %s, want each as the handler renders nil", nilValues)
+	if want := `a="" b=<nil> c=<nil> d=<nil> e=""`; !strings.Contains(nilValues, want) {
+		t.Errorf("nil values: log = %s, want %s", nilValues, want)
 	}
 	if req.Header.Get(headerAuthorization) != "Bearer "+leaked || header.Get(headerAuthorization) != "Bearer "+leaked {
 		t.Fatal("logging masked the caller's headers, want copies masked")
@@ -195,6 +196,26 @@ func TestNewRedactorLocations(t *testing.T) {
 	}
 	if !strings.Contains(redirect.Header.Get("Location"), leaked) {
 		t.Fatal("logging masked the caller's Location, want a copy masked")
+	}
+}
+
+// TestNewRedactorNoValue masks no parameter without a value, of an empty name included,
+// so a URL without parameters logs as it is.
+func TestNewRedactorNoValue(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://api.example/x":                  "v=https://api.example/x",
+		"https://api.example/x#top":              "v=https://api.example/x#top",
+		"https://api.example/x?code&&=" + leaked: `v="https://api.example/x?code&&=***"`,
+	} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("Parse(%s) = %v, want nil", raw, err)
+		}
+		var out strings.Builder
+		slog.New(NewRedactor(slog.NewTextHandler(&out, nil), "code", "")).Info(logMessage, slog.Any(logKey, u))
+		if !strings.HasSuffix(out.String(), want+"\n") {
+			t.Errorf("log of %s = %s, want %s at its end", raw, &out, want)
+		}
 	}
 }
 

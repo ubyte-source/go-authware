@@ -56,18 +56,18 @@ func TestFacadeServeRegister(t *testing.T) {
 // padded to exactly the limit registers, one byte more is refused.
 func TestFacadeServeRegisterBodyLimit(t *testing.T) {
 	const limit = 64 << 10
+	const refusal = `{"error":"invalid_client_metadata","error_description":"unreadable or oversized body"}`
 	valid := `{"redirect_uris":["https://claude.ai/cb"]}`
 	for size, want := range map[int]int{limit: http.StatusCreated, limit + 1: http.StatusBadRequest} {
-		code, reply, errorCode := register(t, valid+strings.Repeat(" ", size-len(valid)))
-		if code != want || code == http.StatusBadRequest && errorCode != codeInvalidClientMetadata {
-			t.Errorf("register of %d bytes = %d %.80s, want %d (%s when refused)",
-				size, code, reply, want, codeInvalidClientMetadata)
+		code, reply, _ := register(t, valid+strings.Repeat(" ", size-len(valid)))
+		if code != want || (reply == refusal) != (code == http.StatusBadRequest) {
+			t.Errorf("register of %d bytes = %d %.90s, want %d (%s when refused)", size, code, reply, want, refusal)
 		}
 	}
 }
 
 func TestFacadeServeRegisterRejects(t *testing.T) {
-	const cb = `"https://claude.ai/cb"`
+	const cb, badURI = `"https://claude.ai/cb"`, "invalid_redirect_uri"
 	nested := strings.Repeat("[", nestDepth) + strings.Repeat("]", nestDepth)
 	for body, want := range map[string]string{
 		``:                        codeInvalidClientMetadata,
@@ -76,16 +76,16 @@ func TestFacadeServeRegisterRejects(t *testing.T) {
 		urisOpen + cb + `]} true`: codeInvalidClientMetadata,
 		urisOpen + cb + `],"redirect_uris":["http://evil.example/cb"]}`: codeInvalidClientMetadata,
 		urisOpen + cb + `],"x":` + nested + `}`:                         codeInvalidClientMetadata,
-		`{"client_name":"x"}`:                                           codeInvalidRedirectURI,
-		`{"redirect_uris":[]}`:                                          codeInvalidRedirectURI,
-		`{"redirect_uris":"javascript:alert(1)"}`:                       codeInvalidRedirectURI,
-		`{"redirect_uris":{"a":1}}`:                                     codeInvalidRedirectURI,
-		`{"redirect_uris":[1]}`:                                         codeInvalidRedirectURI,
-		urisOpen + cb + `,null]}`:                                       codeInvalidRedirectURI,
-		`{"redirect_uris":["javascript:alert(1)"]}`:                     codeInvalidRedirectURI,
-		`{"redirect_uris":["http://evil.example/cb"]}`:                  codeInvalidRedirectURI,
-		`{"redirect_uris":["https://claude.ai/cb#x"]}`:                  codeInvalidRedirectURI,
-		urisOpen + cb + `,"ftp://x"]}`:                                  codeInvalidRedirectURI,
+		`{"client_name":"x"}`:                                           badURI,
+		`{"redirect_uris":[]}`:                                          badURI,
+		`{"redirect_uris":"javascript:alert(1)"}`:                       badURI,
+		`{"redirect_uris":{"a":1}}`:                                     badURI,
+		`{"redirect_uris":[1]}`:                                         badURI,
+		urisOpen + cb + `,null]}`:                                       badURI,
+		`{"redirect_uris":["javascript:alert(1)"]}`:                     badURI,
+		`{"redirect_uris":["http://evil.example/cb"]}`:                  badURI,
+		`{"redirect_uris":["https://claude.ai/cb#x"]}`:                  badURI,
+		urisOpen + cb + `,"ftp://x"]}`:                                  badURI,
 	} {
 		if code, reply, got := register(t, body); code != http.StatusBadRequest || got != want {
 			t.Errorf("register(%.60s) = %d %s, want 400 %s", body, code, reply, want)

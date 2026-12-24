@@ -199,7 +199,7 @@ func TestGateMiddlewareRefusesTokenWithoutSubject(t *testing.T) {
 // checkAnswer is the answer of the check endpoint as a connection carries it:
 // the status, the subject and the scopes, and whether each header is sent.
 type checkAnswer struct {
-	subject, scopes         string
+	subject, scopeLine      string
 	status                  int
 	subjectSent, scopesSent bool
 }
@@ -219,7 +219,7 @@ func wireAnswer(t *testing.T, h http.Handler, token string) checkAnswer {
 		t.Fatalf("ReadMIMEHeader(%q) = %v, want the header", wire.String(), err)
 	}
 	return checkAnswer{
-		subject: hd.Get(headerSubject), scopes: hd.Get(headerScopes), status: w.Code,
+		subject: hd.Get(headerSubject), scopeLine: hd.Get(headerScopes), status: w.Code,
 		subjectSent: hd[headerSubject] != nil, scopesSent: hd[headerScopes] != nil,
 	}
 }
@@ -243,7 +243,7 @@ func FuzzGateCheckHandler(f *testing.F) {
 			want := checkAnswer{status: http.StatusUnauthorized}
 			if c, err := referenceClaims(payload); err == nil {
 				want = checkAnswer{
-					subject: c.subject, scopes: strings.Join(c.scopes, " "), status: http.StatusOK,
+					subject: c.subject, scopeLine: strings.Join(c.scopes, " "), status: http.StatusOK,
 					subjectSent: true, scopesSent: len(c.scopes) > 0,
 				}
 			}
@@ -1105,8 +1105,8 @@ func TestGateMiddlewareAllocs(t *testing.T) {
 }
 
 // TestGateMountPatterns serves the metadata of every path that endpoint path patterns
-// with a wildcard or {$} match and of its sub-paths, reads a method or host as path
-// text, and panics as ServeMux.Handle does on an invalid pattern or one the mux holds.
+// with a wildcard or {$} match and of its sub-paths, reads a method, a host or a lone
+// ...} as path text, and panics as ServeMux.Handle does on a pattern the mux refuses.
 func TestGateMountPatterns(t *testing.T) {
 	g := mustGate(t, validOAuth())
 	for _, tc := range []struct {
@@ -1122,6 +1122,7 @@ func TestGateMountPatterns(t *testing.T) {
 		{"/files/{path...}", "/files/", testAPIOrigin + "/files/"},
 		{"/files/{path...}", "/files/a/b", testAPIOrigin + "/files/a/b"},
 		{"/files/{path...}", "/other", nil},
+		{"/x...}", "/x...%7D/y", testAPIOrigin + "/x...%7D/y"},
 		{"POST /mcp", "/POST%20/mcp", testAPIOrigin + "/POST%20/mcp"},
 		{"POST /mcp", testEndpoint, nil},
 		{"api.example/mcp", "/api.example/mcp", testAPIOrigin + "/api.example/mcp"},

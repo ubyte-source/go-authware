@@ -103,10 +103,16 @@ func TestStaticAuthenticatorAPIKey(t *testing.T) {
 	}
 }
 
+// TestNewAPIKeyAuthenticator challenges in its realm with every refusal.
 func TestNewAPIKeyAuthenticator(t *testing.T) {
-	a := newAPIKeyAuthenticator(APIKeyConfig{Key: secret.New(testLongSecret), Header: defaultKeyHeader}, defaultRealm)
+	a := newAPIKeyAuthenticator(APIKeyConfig{Key: secret.New(testLongSecret), Header: defaultKeyHeader}, "api")
 	if a.keyHeader != defaultKeyHeader || a.id.Mode() != ModeAPIKey {
 		t.Fatalf("authenticator = %+v, want header %s and an API key identity", a, defaultKeyHeader)
+	}
+	for _, e := range []*authError{a.scheme.absent, a.scheme.malformed, a.invalid, a.repeated} {
+		if want := `ApiKey realm="api"`; e.rendered != want {
+			t.Errorf("challenge of %q = %q, want %s", e.msg, e.rendered, want)
+		}
 	}
 }
 

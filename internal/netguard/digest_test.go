@@ -78,6 +78,14 @@ func TestDigesterDigestAllocs(t *testing.T) {
 	})
 }
 
+// TestDigestStateStream keeps no reference to the body in the scratch that outlives it.
+func TestDigestStateStream(t *testing.T) {
+	st := digestState{h: sha256.New()}
+	if err := st.stream(strings.NewReader(atLimit), testLimit, errTooLarge); err != nil || st.limited.R != nil {
+		t.Fatalf("stream = %v and holds %v, want nil and no body held", err, st.limited.R)
+	}
+}
+
 func TestDigesterDigestRejects(t *testing.T) {
 	t.Parallel()
 	var d Digester

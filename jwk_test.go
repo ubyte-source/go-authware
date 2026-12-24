@@ -113,7 +113,8 @@ func TestParseJWKRejects(t *testing.T) {
 		t.Fatalf("Bytes = %v, want the point", err)
 	}
 	edJWK := publicJWK(t, mustEdKey(t), nil)
-	uneven := []string{enc.EncodeToString(point[1:32]), enc.EncodeToString(point[32:])}
+	shortX := map[string]any{memberX: enc.EncodeToString(point[1:32]), memberY: enc.EncodeToString(point[32:])}
+	longX := map[string]any{memberX: enc.EncodeToString(point[1:34]), memberY: enc.EncodeToString(point[34:])}
 	over := make([]byte, 1024)
 	tests := []struct {
 		name    string
@@ -146,12 +147,15 @@ func TestParseJWKRejects(t *testing.T) {
 		{"wrong curve", withMembers(ecJWK, map[string]any{memberCrv: crvP384})},
 		{"secp256k1", withMembers(ecJWK, map[string]any{memberCrv: "secp256k1"})},
 		{"P-224", publicJWK(t, mustECKey(t, elliptic.P224()), nil)},
-		{"coordinates split unevenly", withMembers(ecJWK, map[string]any{memberX: uneven[0], "y": uneven[1]})},
+		{"x of 31 bytes and y of 33", withMembers(ecJWK, shortX)},
+		{"x of 33 bytes and y of 31", withMembers(ecJWK, longX)},
 		{"x padded", withMembers(ecJWK, map[string]any{memberX: stringMember(ecJWK, memberX) + "="})},
 		{"y padded", withMembers(ecJWK, map[string]any{memberY: stringMember(ecJWK, memberY) + "="})},
 		{"off curve", withMembers(ecJWK, map[string]any{memberY: ecJWK[memberX]})},
 		{"Ed448", withMembers(edJWK, map[string]any{memberCrv: "Ed448"})},
+		{"Curve25519", withMembers(edJWK, map[string]any{memberCrv: "Curve25519"})},
 		{"Ed25519 31 bytes", withMembers(edJWK, map[string]any{memberX: enc.EncodeToString(make([]byte, 31))})},
+		{"Ed25519 33 bytes", withMembers(edJWK, map[string]any{memberX: enc.EncodeToString(make([]byte, 33))})},
 		{"Ed25519 padded", withMembers(edJWK, map[string]any{memberX: stringMember(edJWK, memberX) + "="})},
 		{"OKP ES256", withMembers(edJWK, map[string]any{memberAlg: algES256})},
 	}
@@ -183,6 +187,7 @@ func TestParseJWKNamesTheFault(t *testing.T) {
 			errUnusableKey},
 		{withMembers(rsaJWK, map[string]any{memberE: b64Int(1<<31 + 1)}), "unusable JWK: RSA exponent of 32 bits",
 			errUnusableKey},
+		{withMembers(ecJWK, map[string]any{memberCrv: "secp256k1"}), `unusable JWK: crv "secp256k1"`, errUnusableKey},
 		{padded(ecJWK, memberX), "unusable JWK: parameter x is not base64url", errParamX},
 		{padded(ecJWK, memberY), "unusable JWK: parameter y is not base64url", errParamY},
 		{padded(edJWK, memberX), "unusable JWK: parameter x is not base64url", errParamX},
@@ -279,6 +284,7 @@ func TestCheckOps(t *testing.T) {
 	once := map[string]error{notArray: errKeyOpsNotStrings, noVerify: errKeyOpsNoVerify}
 	for raw, reason := range map[string]string{
 		`"verify"`: notArray, `["verify",1]`: notArray, `[1,"verify"]`: notArray, jsonNull: notArray,
+		`["verify",[]]`: notArray, `["verify",{}]`: notArray,
 		`[ ]`: noVerify, `["sign"]`: noVerify, `["verif"]`: noVerify, `["verify "]`: noVerify,
 	} {
 		if err := checkOps(raw); err == nil || !errors.Is(err, once[reason]) || !errors.Is(err, errUnusableKey) ||
@@ -490,7 +496,6 @@ func TestKeyParam(t *testing.T) {
 	}
 }
 
-// stringMember returns the named member of m when it is a string.
 func stringMember(m map[string]any, name string) string {
 	if s, ok := m[name].(string); ok {
 		return s

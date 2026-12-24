@@ -194,6 +194,7 @@ func TestFacadeServeTokenRejects(t *testing.T) {
 		"no content type": {valid, "", bad},
 		"json":            {`{"grant_type":"authorization_code"}`, testTypeJSON, bad},
 		"multipart":       {valid, "multipart/form-data; boundary=x", bad},
+		"bad parameter":   {valid, form + "; charset", bad},
 		"bad escape":      {valid + "&x=%zz", form, bad},
 		"semicolon":       {valid + ";x=1", form, bad},
 		"repeated grant":  {"grant_type=refresh_token&refresh_token=r&grant_type=client_credentials", form, bad},

@@ -227,7 +227,7 @@ func TestOAuth2ErrorError(t *testing.T) {
 }
 
 func TestOAuth2ErrorTransient(t *testing.T) {
-	const lastClientError, lastServerError = 499, 599
+	const lastClientError, lastServerError, lastStatus = 499, 599, 999
 	cases := []struct {
 		err  OAuth2Error
 		want bool
@@ -240,8 +240,10 @@ func TestOAuth2ErrorTransient(t *testing.T) {
 		{OAuth2Error{Status: lastClientError}, false},
 		{OAuth2Error{Status: lastServerError}, true},
 		{OAuth2Error{Status: lastServerError + 1}, false},
+		{OAuth2Error{Status: lastStatus}, false},
 		{OAuth2Error{Status: http.StatusBadRequest, Code: "access_denied"}, false},
 		{OAuth2Error{Status: http.StatusUnauthorized, Code: "invalid_client"}, false},
+		{OAuth2Error{Status: http.StatusBadRequest, Code: "unsupported_grant_type"}, false},
 		{OAuth2Error{Status: http.StatusTemporaryRedirect}, false},
 	}
 	for _, tc := range cases {

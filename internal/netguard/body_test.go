@@ -135,6 +135,16 @@ func TestReadSizedStopsPastLimit(t *testing.T) {
 	}
 }
 
+// TestReadSizedPastLimitFailing refuses as oversized a body whose read fails with the
+// byte past the limit.
+func TestReadSizedPastLimitFailing(t *testing.T) {
+	t.Parallel()
+	src := iotest.DataErrReader(io.MultiReader(strings.NewReader(pastLimit), iotest.ErrReader(errRead)))
+	if got, err := ReadSized(src, 0, testLimit, errTooLarge); got != nil || !errors.Is(err, errTooLarge) {
+		t.Fatalf("ReadSized(6 bytes and a failure, limit 5) = %q, %v, want errTooLarge", got, err)
+	}
+}
+
 func TestReadClose(t *testing.T) {
 	t.Parallel()
 	rc := &trackedBody{Reader: strings.NewReader(atLimit)}

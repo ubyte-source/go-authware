@@ -127,7 +127,7 @@ func sendSigned(base http.RoundTripper, r *http.Request, body io.ReadCloser, s S
 // unsent closes the body of a request that is not sent and returns err joined
 // with a failed close.
 func unsent(err error, body io.ReadCloser) error {
-	if body == nil || body == http.NoBody {
+	if body == nil {
 		return err
 	}
 	if cerr := body.Close(); cerr != nil {

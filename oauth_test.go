@@ -117,6 +117,23 @@ func TestOAuthConfigValidateFacadeAudience(t *testing.T) {
 	}
 }
 
+// TestOAuthConfigValidateNoIssuer names a missing issuer once, also where keys are
+// discovered from it.
+func TestOAuthConfigValidateNoIssuer(t *testing.T) {
+	const want = "authware: invalid config: oauth issuer is required"
+	for name, edit := range map[string]func(o *OAuthConfig){
+		"discovery": func(o *OAuthConfig) { o.HMACSecret = secret.Value{} },
+		"facade":    func(o *OAuthConfig) { o.Facade.ClientID = testClientID },
+	} {
+		cfg := validOAuth()
+		cfg.OAuth.Issuer = ""
+		edit(&cfg.OAuth)
+		if err := cfg.Validate(); !errors.Is(err, ErrInvalidConfig) || err.Error() != want {
+			t.Errorf("Validate(%s without an issuer) = %v, want %q", name, err, want)
+		}
+	}
+}
+
 func TestNewOAuthAuthenticator(t *testing.T) {
 	oc := jwksOAuth(testJWKSURL)
 	oc.RequiredScopes, oc.ClockSkew, oc.RequireAccessTokenType = []string{testRead}, time.Minute, true
@@ -134,6 +151,18 @@ func keyOf(t *testing.T, k *hmacKey, mac string) bool {
 	t.Helper()
 	sig, alg := signInput(t, algHS256, []byte(mac), testInput), mustAlgorithm(t, algHS256)
 	return k.size == len(mac) && verifySignature(k, alg, []byte(testInput), sig, verifyRoom()) == nil
+}
+
+// TestOAuthConfigInUseNegative reports a negative duration, which no mode accepts,
+// as a setting in use.
+func TestOAuthConfigInUseNegative(t *testing.T) {
+	for name, o := range map[string]OAuthConfig{
+		"ClockSkew": {ClockSkew: -1}, "KeysCacheTTL": {KeysCacheTTL: -1}, "FetchTimeout": {FetchTimeout: -1},
+	} {
+		if !o.inUse() {
+			t.Errorf("inUse(%s of -1ns) = false, want true", name)
+		}
+	}
 }
 
 func TestOAuthConfigKeys(t *testing.T) {

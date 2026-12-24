@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -109,16 +109,17 @@ func File(path string) (Provider, error) {
 	case err != nil:
 		return nil, fmt.Errorf("%w: %w", ErrInvalidFile, err)
 	}
-	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
-		return nil, errors.Join(fmt.Errorf("%w: not a regular file", invalid), err, f.Close())
-	}
 	return decodeFile(f, invalid)
 }
 
-// decodeFile reads rc, refusing more than maxFileBytes, closes it and holds the
-// string members of the JSON object read; every error wraps invalid.
-func decodeFile(rc io.ReadCloser, invalid error) (Provider, error) {
-	data, err := netguard.ReadClose(rc, 0, maxFileBytes, errFileTooLarge)
+// decodeFile reads f, refusing any but a regular file of at most maxFileBytes, closes
+// it and holds the string members of the JSON object read; every error wraps invalid.
+func decodeFile(f fs.File, invalid error) (Provider, error) {
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, errors.Join(fmt.Errorf("%w: not a regular file", invalid), err, f.Close())
+	}
+	data, err := netguard.ReadClose(f, info.Size(), maxFileBytes, errFileTooLarge)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", invalid, err)
 	}

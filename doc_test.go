@@ -603,7 +603,7 @@ func publicJWK(tb testing.TB, key any, extra map[string]any) map[string]any {
 		m[testMemberKty], m[memberCrv] = "EC", k.Params().Name
 		m[memberX], m[memberY] = enc.EncodeToString(b[1:1+size]), enc.EncodeToString(b[1+size:])
 	case ed25519.PrivateKey:
-		m[testMemberKty], m[memberCrv], m[memberX] = "OKP", crvEd25519, enc.EncodeToString(k[ed25519.SeedSize:])
+		m[testMemberKty], m[memberCrv], m[memberX] = "OKP", "Ed25519", enc.EncodeToString(k[ed25519.SeedSize:])
 	}
 	maps.Copy(m, extra)
 	return m
@@ -993,7 +993,6 @@ func textMember(name, s string) []json.Token {
 	return []json.Token{name, string([]rune(s))}
 }
 
-// object returns the tokens of a JSON object of the members.
 func object(members ...[]json.Token) []json.Token {
 	return slices.Concat([]json.Token{json.Delim('{')}, slices.Concat(members...), []json.Token{json.Delim('}')})
 }

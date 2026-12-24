@@ -279,6 +279,25 @@ func TestGroupJoinJoins(t *testing.T) {
 	})
 }
 
+// TestGroupEnter gives the call in flight to a caller that found none before it took
+// the lock, and starts no other.
+func TestGroupEnter(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var g Group[int]
+		release := make(chan struct{})
+		first := g.enter(t.Context(), time.Minute, func(context.Context) (int, error) {
+			<-release
+			return sharedValue, nil
+		}, time.Time{}, nil)
+		if again := g.enter(t.Context(), time.Minute, unstarted(t), time.Time{}, nil); again != first {
+			t.Errorf("enter during a call = %p, want that call, %p", again, first)
+		}
+		close(release)
+		<-first.done
+	})
+}
+
 // TestGroupJoinLockFree joins a call in flight while the lock that starts
 // calls is held: joining takes no lock.
 func TestGroupJoinLockFree(t *testing.T) {

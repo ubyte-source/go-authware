@@ -120,9 +120,7 @@ func (s nameSet) maskedLocation(v slog.Value) slog.Value {
 	case url.URL:
 		return slog.StringValue(s.maskURL(&x))
 	case *url.Userinfo:
-		if x != nil {
-			return slog.StringValue(maskUserinfo(x))
-		}
+		return slog.StringValue(maskUserinfo(x))
 	}
 	return v
 }
@@ -146,11 +144,11 @@ func (s nameSet) response(resp *http.Response) slog.Value {
 // maskURL renders u redacted, its password as URL.Redacted writes it and the
 // value of every query or fragment parameter that maskedParam names as ***.
 func (s nameSet) maskURL(u *url.URL) string {
-	if u == nil || u.RawQuery == "" && u.Fragment == "" {
-		return u.Redacted()
+	if u == nil {
+		return ""
 	}
 	c := *u
-	c.RawQuery, c.Fragment, c.RawFragment = s.maskQuery(u.RawQuery), "", ""
+	c.RawQuery, c.Fragment = s.maskQuery(u.RawQuery), ""
 	if u.Fragment == "" {
 		return c.Redacted()
 	}
@@ -166,13 +164,16 @@ func (s nameSet) maskQuery(raw string) string {
 	for pair := range strings.SplitSeq(raw, "&") {
 		b.WriteString(sep)
 		sep = "&"
-		name, _, _ := strings.Cut(pair, "=")
-		if key, err := url.QueryUnescape(name); err == nil && s.maskedParam(key) {
-			b.WriteString(name)
-			b.WriteString("=" + redactedValue)
+		name, value, valued := strings.Cut(pair, "=")
+		b.WriteString(name)
+		if !valued {
 			continue
 		}
-		b.WriteString(pair)
+		if key, err := url.QueryUnescape(name); err == nil && s.maskedParam(key) {
+			value = redactedValue
+		}
+		b.WriteByte('=')
+		b.WriteString(value)
 	}
 	return b.String()
 }

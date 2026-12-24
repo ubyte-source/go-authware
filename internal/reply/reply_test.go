@@ -33,6 +33,22 @@ func TestError(t *testing.T) {
 	}
 }
 
+// TestErrorHeadersApart adds a value to each fixed header of an answer, which leaves
+// the value of every other header alone.
+func TestErrorHeadersApart(t *testing.T) {
+	t.Parallel()
+	const added = "added"
+	w := httptest.NewRecorder()
+	Error(w, http.StatusUnauthorized, Challenge, "Bearer")
+	w.Header().Add("Content-Type", added)
+	w.Header().Add("X-Content-Type-Options", added)
+	want := http.Header{"Content-Type": {"text/plain; charset=utf-8", added},
+		"X-Content-Type-Options": {"nosniff", added}, Challenge: {"Bearer"}}
+	if !maps.EqualFunc(w.Header(), want, slices.Equal[[]string]) {
+		t.Errorf("header = %v, want %v", w.Header(), want)
+	}
+}
+
 // stale returns a recorder whose header holds values an answer must replace.
 func stale() *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()

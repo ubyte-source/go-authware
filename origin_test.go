@@ -44,7 +44,9 @@ func TestOriginResolverOrigin(t *testing.T) {
 }
 
 func TestForwardedProto(t *testing.T) {
-	for in, want := range map[string]string{"": "", "http": "http", "Https,http": "https", "wss": ""} {
+	for in, want := range map[string]string{
+		"": "", "http": "http", "Https,http": "https", "wss": "", "ldap": "", "ldaps": "",
+	} {
 		h := http.Header{}
 		h.Set("X-Forwarded-Proto", in)
 		if got := forwardedProto(h); got != want {

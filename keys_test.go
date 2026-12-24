@@ -34,15 +34,21 @@ func TestNewKeySource(t *testing.T) {
 	}
 }
 
+// TestNewKeySourceLogsFailures fetches a JWKS without a record, then warns once
+// of the one it cannot fetch.
 func TestNewKeySourceLogsFailures(t *testing.T) {
-	srv := newJWKSServer(t, nil)
-	srv.set(http.StatusInternalServerError, nil)
+	srv := newJWKSServer(t, jwksDocument(t, publicJWK(t, mustEdKey(t), nil)))
 	var logs logCapture
 	cfg := withDefaults(&Config{ErrorLog: slog.New(&logs), HTTPClient: srv.client(), OAuth: OAuthConfig{
 		Issuer: testIssuerURL, JWKSURL: testJWKSURL,
 	}})
 	s := newKeySource(&cfg.OAuth, newIssuer(cfg))
-	if _, err := s.get(t.Context(), time.Unix(testUnix, 0)); !errors.Is(err, ErrKeysUnavailable) ||
+	now := time.Unix(testUnix, 0)
+	if _, err := s.fetch(t.Context(), now); err != nil || len(logs.logged()) != 0 {
+		t.Fatalf("fetch = %v with %+v logged, want nil and nothing logged", err, logs.logged())
+	}
+	srv.set(http.StatusInternalServerError, nil)
+	if _, err := s.get(t.Context(), now); !errors.Is(err, ErrKeysUnavailable) ||
 		!logs.warned("authware: key fetch failed", statusError(http.StatusInternalServerError)) {
 		t.Fatalf("get = %v with %+v logged, want ErrKeysUnavailable and the 500 warned once", err, logs.logged())
 	}

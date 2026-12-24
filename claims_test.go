@@ -79,9 +79,9 @@ func TestClaimPolicyValidateClaims(t *testing.T) {
 
 // claimRefusal is a payload and the refusal validateClaims answers it with.
 type claimRefusal struct {
-	name   string
-	claims map[string]any
-	want   error
+	name    string
+	payload map[string]any
+	want    error
 }
 
 // expectRefusals fails t unless testPolicy refuses each payload at testUnix with
@@ -90,7 +90,7 @@ func expectRefusals(t *testing.T, tests []claimRefusal) {
 	t.Helper()
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			c, err := testPolicy().validateClaims(mustJSON(t, tc.claims), time.Unix(testUnix, 0))
+			c, err := testPolicy().validateClaims(mustJSON(t, tc.payload), time.Unix(testUnix, 0))
 			if !reflect.ValueOf(c).IsZero() || !errors.Is(err, tc.want) {
 				t.Fatalf("validateClaims = %+v, %v; want the zero claims, %v", c, err, tc.want)
 			}
@@ -407,6 +407,8 @@ func TestHoldsString(t *testing.T) {
 		{`["b"]`, false, true},
 		{jsonEmptyArray, false, true},
 		{`["a",1]`, false, false},
+		{`["a",[]]`, false, false},
+		{`["a",{}]`, false, false},
 		{`[1,"a"]`, false, false},
 		{`{"a":"a"}`, false, false},
 		{`1`, false, false},

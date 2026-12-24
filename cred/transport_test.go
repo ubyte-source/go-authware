@@ -29,7 +29,7 @@ const bearerSeq2 = "Bearer t2"
 // and keeps the Authorization, body and answer of every request.
 type recorder struct {
 	reject     map[string]int
-	auth       []string
+	auths      []string
 	sentBodies []string
 	answers    []*closeTracker
 	mu         sync.Mutex
@@ -53,7 +53,7 @@ func (rec *recorder) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	respBody := &closeTracker{Reader: strings.NewReader("")}
 	rec.mu.Lock()
-	rec.auth = append(rec.auth, auth)
+	rec.auths = append(rec.auths, auth)
 	rec.sentBodies = append(rec.sentBodies, string(body))
 	rec.answers = append(rec.answers, respBody)
 	rec.mu.Unlock()
@@ -91,8 +91,8 @@ func TestNewTransport(t *testing.T) {
 		t.Fatalf(wantAnswer, err)
 	}
 	closeResponse(t, resp)
-	if rec.auth[0] != bearerSeq1 {
-		t.Fatalf("sent Authorization %q, want %q", rec.auth[0], bearerSeq1)
+	if rec.auths[0] != bearerSeq1 {
+		t.Fatalf("sent Authorization %q, want %q", rec.auths[0], bearerSeq1)
 	}
 	if r.Header.Get(authorization) != "" {
 		t.Fatalf("original Authorization = %q, want none: the transport signs a clone",
@@ -202,9 +202,9 @@ func TestNewTransportSignError(t *testing.T) {
 			if resp != nil {
 				closeResponse(t, resp)
 			}
-			if !errors.Is(err, ErrCredential) || !errors.Is(err, errSource) || len(rec.auth) != 0 {
+			if !errors.Is(err, ErrCredential) || !errors.Is(err, errSource) || len(rec.auths) != 0 {
 				t.Fatalf("%s %s: err = %v after %d sends, want ErrCredential wrapping errSource and none",
-					kind, r.Method, err, len(rec.auth))
+					kind, r.Method, err, len(rec.auths))
 			}
 		}
 		if !body.closed.Load() {
@@ -225,8 +225,8 @@ func TestNewTransportRetriesUnauthorized(t *testing.T) {
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("status = %d, want 204", resp.StatusCode)
 	}
-	if fmt.Sprint(rec.auth) != "[Bearer t1 Bearer t2]" || fmt.Sprint(rec.sentBodies) != "[payload payload]" {
-		t.Fatalf("sent %v with bodies %v, want both tokens, each with the payload", rec.auth, rec.sentBodies)
+	if fmt.Sprint(rec.auths) != "[Bearer t1 Bearer t2]" || fmt.Sprint(rec.sentBodies) != "[payload payload]" {
+		t.Fatalf("sent %v with bodies %v, want both tokens, each with the payload", rec.auths, rec.sentBodies)
 	}
 	if src.calls.Load() != 2 {
 		t.Fatalf("source calls = %d, want 2", src.calls.Load())
@@ -266,9 +266,9 @@ func TestNewTransportInvalidatesEachRejectedToken(t *testing.T) {
 			t.Fatalf("status = %d, want 401", resp.StatusCode)
 		}
 	}
-	if want := []string{seq1, seq3}; !slices.Equal(src.stale, want) || len(rec.auth) != sends {
+	if want := []string{seq1, seq3}; !slices.Equal(src.stale, want) || len(rec.auths) != sends {
 		t.Fatalf("invalidated %q after %d sends, want %q after 4: package cred: \"a 401 answer invalidates the "+
-			"token it carried\"", src.stale, len(rec.auth), want)
+			"token it carried\"", src.stale, len(rec.auths), want)
 	}
 }
 
@@ -332,8 +332,8 @@ func TestNewTransportRetriesOnce(t *testing.T) {
 		t.Fatalf(wantAnswer, err)
 	}
 	closeResponse(t, resp)
-	if resp.StatusCode != http.StatusUnauthorized || len(rec.auth) != 2 {
-		t.Fatalf("status %d after %d attempts, want 401 after 2", resp.StatusCode, len(rec.auth))
+	if resp.StatusCode != http.StatusUnauthorized || len(rec.auths) != 2 {
+		t.Fatalf("status %d after %d attempts, want 401 after 2", resp.StatusCode, len(rec.auths))
 	}
 }
 
@@ -380,9 +380,9 @@ func TestNewTransportNoRetry(t *testing.T) {
 			t.Errorf("%s: answer closed = true, want the answer open for the caller", tt.name)
 		}
 		closeResponse(t, resp)
-		if resp.StatusCode != tt.status || len(rec.auth) != 1 || src.calls.Load() != tt.fetches {
+		if resp.StatusCode != tt.status || len(rec.auths) != 1 || src.calls.Load() != tt.fetches {
 			t.Errorf("%s: status %d after %d attempts and %d token fetches, want %d after 1 and %d",
-				tt.name, resp.StatusCode, len(rec.auth), src.calls.Load(), tt.status, tt.fetches)
+				tt.name, resp.StatusCode, len(rec.auths), src.calls.Load(), tt.status, tt.fetches)
 		}
 		if got := sentAuth(t, rt, rec, tt.req()); got != tt.next {
 			t.Errorf("%s: next request carried %q, want %q", tt.name, got, tt.next)
@@ -399,7 +399,7 @@ func sentAuth(t *testing.T, rt http.RoundTripper, rec *recorder, r *http.Request
 		t.Fatalf(wantAnswer, err)
 	}
 	closeResponse(t, resp)
-	return rec.auth[len(rec.auth)-1]
+	return rec.auths[len(rec.auths)-1]
 }
 
 // roundTrip sends r through rt and fails the test on an error.
@@ -487,7 +487,7 @@ func TestNewTransportRefusesRedirect(t *testing.T) {
 		if err := refusedHop(t, transport, failingCloser{}); !errors.Is(err, ErrRedirect) || !errors.Is(err, errStore) {
 			t.Errorf("%s: RoundTrip of a redirect whose body fails to close = %v, want both errors", kind, err)
 		}
-		if sent, taken := len(rec.auth), tc.source.calls.Load(); sent != 0 || taken != 0 {
+		if sent, taken := len(rec.auths), tc.source.calls.Load(); sent != 0 || taken != 0 {
 			t.Errorf("%s: %d requests sent and %d tokens taken for refused redirects, want none", kind, sent, taken)
 		}
 	}
@@ -620,17 +620,17 @@ func TestNewTransportUnauthorizedPaced(t *testing.T) {
 			}
 			time.Sleep(time.Second)
 		}
-		if src.calls.Load() != 2 || len(rec.auth) != deniedRequests+1 {
+		if src.calls.Load() != 2 || len(rec.auths) != deniedRequests+1 {
 			t.Fatalf("%d token fetches and %d sends, want 2 and 6: one retry within the pause", src.calls.Load(),
-				len(rec.auth))
+				len(rec.auths))
 		}
 		time.Sleep(pause)
 		resp := roundTrip(t, rt, newReq(t, http.MethodGet, testAPIURL, nil))
 		closeResponse(t, resp)
 		if resp.StatusCode != denied || src.calls.Load() != fetchesAfterPause ||
-			fmt.Sprint(rec.auth[deniedRequests+1:]) != "[Bearer t2 Bearer t3]" {
+			fmt.Sprint(rec.auths[deniedRequests+1:]) != "[Bearer t2 Bearer t3]" {
 			t.Fatalf("after the pause: %d after %d fetches, sent %v; want 401 after 3 and a retry with t3",
-				resp.StatusCode, src.calls.Load(), rec.auth[deniedRequests+1:])
+				resp.StatusCode, src.calls.Load(), rec.auths[deniedRequests+1:])
 		}
 	})
 }
@@ -647,9 +647,9 @@ func TestNewTransportRefreshFails(t *testing.T) {
 	}
 	rt := NewTransport(roundTripFunc(failAfter), AsSigner(c))
 	resp, err := rt.RoundTrip(newReq(t, http.MethodGet, testAPIURL, nil))
-	if err != nil || resp == nil || resp.Body != rec.answers[0] || rec.answers[0].closed.Load() || len(rec.auth) != 1 {
+	if err != nil || resp == nil || resp.Body != rec.answers[0] || rec.answers[0].closed.Load() || len(rec.auths) != 1 {
 		t.Fatalf("RoundTrip = %v, %v after %d sends; want the open 401 and no error: \"RoundTrip must return "+
-			"err == nil if it obtained a response\"", resp, err, len(rec.auth))
+			"err == nil if it obtained a response\"", resp, err, len(rec.auths))
 	}
 	closeResponse(t, resp)
 }

@@ -169,8 +169,8 @@ type sigV4Case struct {
 	name         string
 	method       string
 	rawURL       string
-	headers      [][2]string
-	body         string
+	pairs        [][2]string
+	payload      string
 	service      string
 	sessionToken string
 	signed       string
@@ -206,15 +206,15 @@ func sigV4GetCases() []sigV4Case {
 		{name: "get-slashes", rawURL: exampleURL + "/example//",
 			sig: "9a624bd73a37c9a373b5312afbebe7a714a789de108f0bdfe846570885f57e84"},
 		{name: "get-header-value-trim", rawURL: exampleURL,
-			headers: [][2]string{{myHeader, " value1"}, {"My-Header2", ` "a   b   c"`}},
-			signed:  "host;my-header1;my-header2;x-amz-date",
-			sig:     "acc3ed3afb60bb290fc8d2dd0098b9911fcaa05412b367055dee359757a9c736"},
+			pairs:  [][2]string{{myHeader, " value1"}, {"My-Header2", ` "a   b   c"`}},
+			signed: "host;my-header1;my-header2;x-amz-date",
+			sig:    "acc3ed3afb60bb290fc8d2dd0098b9911fcaa05412b367055dee359757a9c736"},
 		{name: "get-header-key-duplicate", rawURL: exampleURL,
-			headers: [][2]string{{myHeader, "value2"}, {myHeader, "value2"}, {myHeader, "value1"}},
-			signed:  signedMyHeader,
-			sig:     "c9d5ea9f3f72853aea855b47ea873832890dbdd183b4468f858259531a5138ea"},
+			pairs:  [][2]string{{myHeader, "value2"}, {myHeader, "value2"}, {myHeader, "value1"}},
+			signed: signedMyHeader,
+			sig:    "c9d5ea9f3f72853aea855b47ea873832890dbdd183b4468f858259531a5138ea"},
 		{name: "get-header-value-order", rawURL: exampleURL,
-			headers: [][2]string{
+			pairs: [][2]string{
 				{myHeader, "value4"}, {myHeader, "value1"}, {myHeader, "value3"}, {myHeader, "value2"},
 			},
 			signed: signedMyHeader,
@@ -231,18 +231,18 @@ func sigV4OtherCases() []sigV4Case {
 		{name: "post-vanilla-query", method: http.MethodPost, rawURL: exampleURL + "?Param1=value1",
 			sig: "28038455d6de14eafc1f9222cf5aa6f1a96197d7deb8263271d420d138af7f11"},
 		{name: "post-header-key-sort", method: http.MethodPost, rawURL: exampleURL,
-			headers: [][2]string{{myHeader, "value1"}}, signed: signedMyHeader,
+			pairs: [][2]string{{myHeader, "value1"}}, signed: signedMyHeader,
 			sig: "c5410059b04c1ee005303aed430f6e6645f61f4dc9e1461ec8f8916fdf18852c"},
 		{name: "post-header-value-case", method: http.MethodPost, rawURL: exampleURL,
-			headers: [][2]string{{myHeader, "VALUE1"}}, signed: signedMyHeader,
+			pairs: [][2]string{{myHeader, "VALUE1"}}, signed: signedMyHeader,
 			sig: "cdbc9802e29d2942e5e10b5bccfdd67c5f22c7c4e8ae67b53629efa58b974b7d"},
 		{name: "post-x-www-form-urlencoded", method: http.MethodPost, rawURL: exampleURL,
-			headers: [][2]string{{headerContentType, "application/x-www-form-urlencoded"}}, body: "Param1=value1",
+			pairs: [][2]string{{headerContentType, "application/x-www-form-urlencoded"}}, payload: "Param1=value1",
 			signed: signedContentType,
 			sig:    "ff11897932ad3f4e8b18135d722051e5ac45fc38421b1da7b9d196a0fe09473a"},
 		{name: "post-x-www-form-urlencoded-parameters", method: http.MethodPost, rawURL: exampleURL,
-			headers: [][2]string{{headerContentType, "application/x-www-form-urlencoded; charset=utf8"}},
-			body:    "Param1=value1",
+			pairs:   [][2]string{{headerContentType, "application/x-www-form-urlencoded; charset=utf8"}},
+			payload: "Param1=value1",
 			signed:  signedContentType,
 			sig:     "1a72ec8f64bd914b0e42e42607c7fbce7fb2c7465f63e3092b3b0d39fa77a6fe"},
 		{name: "post-sts-header-before", method: http.MethodPost, rawURL: exampleURL, sessionToken: awsExampleSTS,
@@ -250,11 +250,11 @@ func sigV4OtherCases() []sigV4Case {
 			sig:    "85d96828115b5dc0cfc3bd16ad9e210dd772bbebba041836c64533a82be05ead"},
 		{name: "iam-list-users", rawURL: "https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08",
 			service: serviceIAM,
-			headers: [][2]string{{headerContentType, "application/x-www-form-urlencoded; charset=utf-8"}},
+			pairs:   [][2]string{{headerContentType, "application/x-www-form-urlencoded; charset=utf-8"}},
 			signed:  signedContentType,
 			sig:     "5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"},
 		{name: "default-port-and-ignored-headers", rawURL: "https://example.amazonaws.com:443/",
-			headers: [][2]string{
+			pairs: [][2]string{
 				{authorization, "Basic x"}, {"User-Agent", "ua"}, {"Content-Length", "0"}, {"Expect",
 					"100-continue"},
 			},
@@ -288,8 +288,8 @@ func TestSigV4Sign(t *testing.T) {
 		time.Sleep(time.Until(awsExampleTime(t)))
 		for _, tt := range slices.Concat(sigV4GetCases(), sigV4OtherCases()) {
 			service, signed := cmp.Or(tt.service, testService), cmp.Or(tt.signed, "host;x-amz-date")
-			r := newReq(t, cmp.Or(tt.method, http.MethodGet), tt.rawURL, strings.NewReader(tt.body))
-			for _, h := range tt.headers {
+			r := newReq(t, cmp.Or(tt.method, http.MethodGet), tt.rawURL, strings.NewReader(tt.payload))
+			for _, h := range tt.pairs {
 				r.Header[h[0]] = append(r.Header[h[0]], h[1])
 			}
 			if err := newTestSigV4(t, service, tt.sessionToken).Sign(t.Context(), r); err != nil {
@@ -568,6 +568,17 @@ func TestNormalizedPathMatchesClean(t *testing.T) {
 	}
 }
 
+// TestNormalizedPathAllocs returns a path in its normal form as it is.
+func TestNormalizedPathAllocs(t *testing.T) {
+	for _, p := range []string{slash, "/a/b", "/a/b/"} {
+		assertAllocs(t, 0, func() {
+			if got := normalizedPath(p); got != p {
+				t.Fatalf("normalizedPath(%q) = %q, want it as it is", p, got)
+			}
+		})
+	}
+}
+
 // referencePlainSegments reports, with two strings.Contains, whether no slash of
 // p is followed by a slash or a dot.
 func referencePlainSegments(p string) bool {
@@ -690,6 +701,7 @@ func TestSigningHost(t *testing.T) {
 		"https://a.example:80/": "a.example:80", "http://a.example:443/": "a.example:443",
 		"https://[::1]:443/": "[::1]", "https://a.example/": "a.example",
 		"https://[2001:db8:0:0:0:0:0:1]:443/": "[2001:db8:0:0:0:0:0:1]", "ftp://a.example:443/": "a.example:443",
+		"ws://a.example:443/":           "a.example:443",
 		"http://[fe80::1%25eth0]:8080/": "[fe80::1]:8080", "http://[fe80::1%25eth0]:80/": "[fe80::1]",
 		"https://[fe80::1%25en%2531]:443/": "[fe80::1]",
 	} {
@@ -887,9 +899,9 @@ func TestCanonicalQuery(t *testing.T) {
 	}
 }
 
-// TestCanonicalQueryAllocs encodes an empty query without allocating, a
-// reserved name that fills the encoding buffer into it and the query, and the
-// twelve pairs of a query that the stack cannot sort into a third allocation.
+// TestCanonicalQueryAllocs encodes an empty query without allocating, a reserved name
+// that fills the encoding buffer into it and the query, and the pairs of a query that
+// the stack cannot sort into a third allocation.
 func TestCanonicalQueryAllocs(t *testing.T) {
 	ec2 := "Action=DescribeInstances&InstanceId.1=i-1&InstanceId.2=i-2&InstanceId.3=i-3&InstanceId.4=i-4&" +
 		"InstanceId.5=i-5&InstanceId.6=i-6&InstanceId.7=i-7&InstanceId.8=i-8&InstanceId.9=i-9&InstanceId.10=i-10&" +
@@ -898,14 +910,18 @@ func TestCanonicalQueryAllocs(t *testing.T) {
 	// past the eight the stack sorts.
 	const encoded, sorted = 2, 3
 	eight := "a=1&b=2&c=3&d=4&e=5&f=6&g=7&h=8"
+	// Room asked for eighteen pairs, one short, has none to spare and grows.
+	nineteen := eight + "&i=9&j=1&k=2&l=3&m=4&n=5&o=6&p=7&q=8&r=9&s=1"
 	for _, tc := range []struct {
 		raw, want string
 		allocs    float64
 	}{
 		{"", "", 0},
 		{":", "%3A=", encoded},
+		{"::::::::", "%3A%3A%3A%3A%3A%3A%3A%3A=", encoded},
 		{eight, eight, encoded},
 		{eight + "&i=9", eight + "&i=9", sorted},
+		{nineteen, nineteen, sorted},
 		{ec2, "Action=DescribeInstances&InstanceId.1=i-1&InstanceId.10=i-10&InstanceId.2=i-2&InstanceId.3=i-3&" +
 			"InstanceId.4=i-4&InstanceId.5=i-5&InstanceId.6=i-6&InstanceId.7=i-7&InstanceId.8=i-8&InstanceId.9=i-9&" +
 			"Version=2016-11-15", sorted},
@@ -1143,7 +1159,7 @@ func TestWithoutOptions(t *testing.T) {
 // headers of every case name, and keeps a header with another name.
 func TestSignedFieldsDropsConnectionOptions(t *testing.T) {
 	h := http.Header{
-		connectionHeader: {"x-a"}, "CONNECTION": {"X-B"}, "Connectio": {"x-c"},
+		connectionHeader: {"x-a"}, "CONNECTION": {"X-B"}, "Connectio": {"x-c"}, "Connecting": {"x-d"},
 		"X-A": {"a"}, "X-B": {"b"}, "X-C": {"c"}, "X-D": {"d"},
 	}
 	kept := make([]string, 0, len(h))
@@ -1151,7 +1167,7 @@ func TestSignedFieldsDropsConnectionOptions(t *testing.T) {
 		kept = append(kept, f.lower)
 	}
 	slices.Sort(kept)
-	if want := []string{"connectio", "x-c", "x-d"}; !slices.Equal(kept, want) {
+	if want := []string{"connecting", "connectio", "x-c", "x-d"}; !slices.Equal(kept, want) {
 		t.Fatalf("signedFields kept %q, want %q", kept, want)
 	}
 }
@@ -1198,6 +1214,12 @@ func TestAWSEncodePath(t *testing.T) {
 			t.Errorf("awsEncodePath(%q) = %q, want %q", in, got, want)
 		}
 	}
+}
+
+// TestAWSEncodePathAllocs writes a path without an escape into one buffer.
+func TestAWSEncodePathAllocs(t *testing.T) {
+	plain := strings.Repeat("/plain", shortPathLen)
+	assertAllocs(t, 1, func() { awsEncodePath(plain) })
 }
 
 func TestAppendAWSEncoded(t *testing.T) {
@@ -1297,6 +1319,9 @@ func TestSigV4SigningKey(t *testing.T) {
 	}
 	if next := s.signingKey(iamNextDate); !keyedWith(next, iamNextDate) {
 		t.Fatalf("next day signingKey = %+v, want the MAC of the 20120216 key", next)
+	}
+	if back := s.signingKey(iamExampleDate); !keyedWith(back, iamExampleDate) {
+		t.Fatalf("signingKey(day before) = %+v, want the MAC of the 20120215 key", back)
 	}
 }
 
@@ -1479,6 +1504,9 @@ func TestCanonicalHeadersAllocs(t *testing.T) {
 	// short would fall into the 80- and 24-byte size classes and grow a list.
 	r.Header.Set(headerAmzDate, awsExampleStamp)
 	r.Header.Set(customHeader, strings.Repeat("k", longHeaderValue))
+	assertAllocs(t, canonicalAllocs, func() { canonicalHeaders(r) })
+	// A Connection header takes the name buffer, and nothing for its options.
+	r.Header.Set(connectionHeader, "close")
 	assertAllocs(t, canonicalAllocs, func() { canonicalHeaders(r) })
 	// The stack sorts 15 headers and host, one slice holds more: 37 headers and
 	// host fill 38 slots, where a slice sized two short holds 36 and grows.

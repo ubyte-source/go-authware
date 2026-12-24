@@ -139,7 +139,7 @@ func notPositiveSeconds(name string) error {
 func positiveSeconds(text string) (int64, bool) {
 	n, ok := jsonfast.DecodeInt64(text)
 	switch {
-	case ok && n > 0:
+	case n > 0:
 		return n, true
 	case !ok && text != "" && strings.Trim(text, "0123456789") == "":
 		return math.MaxInt64, true

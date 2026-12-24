@@ -304,6 +304,7 @@ func TestSplitList(t *testing.T) {
 		bs + " a ; b":             {bs + " a", "b"},
 		" a" + bs + bs + " ;b":    {"a" + bs + bs, "b"},
 		";":                       {"", ""},
+		"A;\tb\t":                 {"A", "\tb\t"},
 	}
 	for in, want := range tests {
 		if got := splitList(in, ';'); !slices.Equal(got, want) {
@@ -315,7 +316,9 @@ func TestSplitList(t *testing.T) {
 // FuzzSplitList checks splitList against a two-pass reference: mark the
 // escaped bytes, then cut at the unmarked separators and trim unmarked spaces.
 func FuzzSplitList(f *testing.F) {
-	for _, seed := range []string{"", "CN=a,O=b; CN=c", ` CN=a\;b ;CN=c`, `CN=a\ ; CN=b`, `a\\;b`, `x\`, " ; "} {
+	for _, seed := range []string{
+		"", "CN=a,O=b; CN=c", ` CN=a\;b ;CN=c`, `CN=a\ ; CN=b`, `a\\;b`, `x\`, " ; ", "A;\tb\t",
+	} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, s string) {

@@ -29,6 +29,8 @@ func TestClientTimeout(t *testing.T) {
 		{&http.Client{Timeout: 2 * time.Second}, 0, 2 * time.Second},
 		{&http.Client{Timeout: time.Nanosecond}, testTimeout, time.Nanosecond},
 		{&http.Client{Timeout: baseTimeout}, time.Nanosecond, time.Nanosecond},
+		{&http.Client{Timeout: -time.Second}, testTimeout, testTimeout},
+		{&http.Client{Timeout: time.Second}, -time.Second, time.Second},
 	}
 	for i, tc := range cases {
 		if got := Client(tc.base, tc.timeout).Timeout; got != tc.want {

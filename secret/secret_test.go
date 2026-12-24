@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/fstest"
 
 	"github.com/ubyte-source/go-authware/v2/internal/jsonobj"
 )
@@ -223,21 +224,32 @@ func TestFileInvalid(t *testing.T) {
 var (
 	// errInvalid is the error decodeFile wraps in the tests.
 	errInvalid = errors.New("test: invalid")
-	// errClose is the failure of closing a secrets file.
+	// errStat and errClose are the failures of a statFailure.
+	errStat  = errors.New("test: stat failed")
 	errClose = errors.New("test: close failed")
 )
 
-// closer is a secrets file that fails its close with err.
-type closer struct {
-	io.Reader
+// closeFailure is a file that fails its close, and statFailure one that fails its Stat
+// as well.
+type (
+	closeFailure struct{ fs.File }
+	statFailure  struct{ closeFailure }
+)
 
-	err error
+func (closeFailure) Close() error { return errClose }
+
+func (statFailure) Stat() (fs.FileInfo, error) { return nil, errStat }
+
+// opened opens data as a secrets file.
+func opened(t *testing.T, data string) fs.File {
+	t.Helper()
+	const name = "secrets.json"
+	f, err := fstest.MapFS{name: {Data: []byte(data)}}.Open(name)
+	if err != nil {
+		t.Fatalf("Open = %v, want a file", err)
+	}
+	return f
 }
-
-func (c closer) Close() error { return c.err }
-
-// fileBody opens data as a secrets file.
-func fileBody(data string) io.ReadCloser { return closer{Reader: strings.NewReader(data)} }
 
 func TestDecodeFile(t *testing.T) {
 	t.Parallel()
@@ -268,7 +280,7 @@ func TestDecodeFile(t *testing.T) {
 		"{\"db\":\"a\tb\"}",
 		`{"db":"\x"}`,
 	} {
-		if _, err := decodeFile(fileBody(body), errInvalid); !errors.Is(err, errInvalid) {
+		if _, err := decodeFile(opened(t, body), errInvalid); !errors.Is(err, errInvalid) {
 			t.Fatalf("decodeFile(%q) err = %v, want errInvalid", body, err)
 		}
 		if _, err := File(writeFile(t, body)); !errors.Is(err, ErrInvalidFile) {
@@ -281,7 +293,7 @@ func TestDecodeFileLimit(t *testing.T) {
 	t.Parallel()
 	const head, tail = `{"db":"`, `"}`
 	for size, want := range map[int]error{1 << mibShift: nil, 1<<mibShift + 1: errInvalid} {
-		p, err := decodeFile(fileBody(head+strings.Repeat("x", size-len(head)-len(tail))+tail), errInvalid)
+		p, err := decodeFile(opened(t, head+strings.Repeat("x", size-len(head)-len(tail))+tail), errInvalid)
 		if !errors.Is(err, want) || (want == nil) != (p != nil) {
 			t.Errorf("file of %d bytes: decodeFile = %v, %v; want %v", size, p, err, want)
 		}
@@ -290,9 +302,49 @@ func TestDecodeFileLimit(t *testing.T) {
 
 func TestDecodeFileCloseFailure(t *testing.T) {
 	t.Parallel()
-	p, err := decodeFile(closer{Reader: strings.NewReader(`{"db":"x"}`), err: errClose}, errInvalid)
+	p, err := decodeFile(closeFailure{opened(t, `{"db":"x"}`)}, errInvalid)
 	if p != nil || !errors.Is(err, errClose) || !errors.Is(err, errInvalid) {
 		t.Fatalf("decodeFile = %v, %v; want errClose behind errInvalid", p, err)
+	}
+}
+
+// roomFile reads text, and notes how many bytes the first read has room for.
+type roomFile struct {
+	fs.File
+
+	text string
+	room int
+}
+
+func (f *roomFile) Read(p []byte) (int, error) {
+	if f.room == 0 {
+		f.room = len(p)
+	}
+	n := copy(p, f.text)
+	f.text = f.text[n:]
+	if n == 0 {
+		return 0, io.EOF
+	}
+	return n, nil
+}
+
+// TestDecodeFileRoom makes room for the size of a file, and a byte more, before it
+// reads the file.
+func TestDecodeFileRoom(t *testing.T) {
+	t.Parallel()
+	const head, tail, size = `{"db":"`, `"}`, 4 << 10
+	text := head + strings.Repeat("x", size-len(head)-len(tail)) + tail
+	f := &roomFile{File: opened(t, text), text: text}
+	if _, err := decodeFile(f, errInvalid); err != nil || f.room != size+1 {
+		t.Fatalf("decodeFile of %d bytes = %v with room for %d, want nil with room for one more", size, err, f.room)
+	}
+}
+
+func TestDecodeFileStatFailure(t *testing.T) {
+	t.Parallel()
+	p, err := decodeFile(statFailure{closeFailure{opened(t, `{"db":"x"}`)}}, errInvalid)
+	if p != nil || !errors.Is(err, errStat) || !errors.Is(err, errClose) || !errors.Is(err, errInvalid) {
+		t.Fatalf("decodeFile = %v, %v; want errStat and errClose behind errInvalid", p, err)
 	}
 }
 
@@ -332,7 +384,7 @@ func FuzzDecodeFile(f *testing.F) {
 
 // checkDecodeFile fails unless decodeFile agrees with the reference on data.
 func checkDecodeFile(t *testing.T, data string) {
-	got, err := decodeFile(fileBody(data), errInvalid)
+	got, err := decodeFile(opened(t, data), errInvalid)
 	want, accept := referenceFile(data)
 	if err != nil {
 		if got != nil || !errors.Is(err, errInvalid) || accept {

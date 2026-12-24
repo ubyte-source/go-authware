@@ -331,7 +331,7 @@ func TestCacheForcePausedEndedContextGets(t *testing.T) {
 }
 
 // TestCacheForceBackingOff forces a refetch that fails: while the failure
-// backs off, force fails fast and claims no gap.
+// backs off, force fails without an allocation and claims no gap.
 func TestCacheForceBackingOff(t *testing.T) {
 	var src countingSource
 	c := newCountingCache(&src, time.Hour)
@@ -349,6 +349,11 @@ func TestCacheForceBackingOff(t *testing.T) {
 		t.Fatalf("force(backing off) = %d, %v after %d fetches, claimed %v; want errRetryBackoff after 2, unclaimed",
 			v, err, src.calls.Load(), unclaimed.Waiting(later))
 	}
+	assertAllocs(t, 0, func() {
+		if _, err := c.force(t.Context(), later, &unclaimed); !errors.Is(err, errRetryBackoff) {
+			t.Fatalf("force(backing off) = %v, want errRetryBackoff", err)
+		}
+	})
 }
 
 // TestCacheForcedFetch runs a forced refetch: the refetch, not its creation,

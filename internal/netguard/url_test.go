@@ -47,6 +47,9 @@ func TestCheckRejects(t *testing.T) {
 		"https://:443/x",
 		"https:opaque",
 		"ftp://idp.example.com/x",
+		"ftp://localhost/x",
+		"ws://localhost/x",
+		"wss://idp.example.com/x",
 		"http://idp.example.com/x",
 		"http://10.0.0.1/x",
 		"http://0.0.0.0/x",
@@ -203,7 +206,8 @@ func FuzzCheck(f *testing.F) {
 	for _, raw := range []string{
 		"https://idp.example.com/x", "http://localhost:8080/t", "http://127.0.0.2/x", "http://[::1]/x",
 		"http://[::ffff:127.0.0.1]/x", "http://[0:0:0:0:0:0:0:1]/x", "http://[::1%25lo]/x", "http://127.1/x",
-		"https://u:p@idp.example.com/x", "http://@localhost/x", "ftp://h/x", "https://:443/x", "%zz", "",
+		"https://u:p@idp.example.com/x", "http://@localhost/x", "ftp://h/x", "ftp://localhost/x", "https://:443/x",
+		"%zz", "",
 	} {
 		f.Add(raw)
 	}

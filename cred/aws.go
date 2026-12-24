@@ -259,14 +259,10 @@ func wirePath(u *url.URL) string {
 // normalizedPath returns p as path.Clean resolves it from the root, ending in a
 // slash when p does and the result is not the root; an empty p stays empty.
 func normalizedPath(p string) string {
-	rooted := strings.HasPrefix(p, slash)
-	if p == "" || rooted && plainSegments(p) {
+	if p == "" || strings.HasPrefix(p, slash) && plainSegments(p) {
 		return p
 	}
-	if !rooted {
-		p = slash + p
-	}
-	clean := path.Clean(p)
+	clean := path.Clean(slash + p)
 	if clean != slash && strings.HasSuffix(p, slash) {
 		return clean + slash
 	}

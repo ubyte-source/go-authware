@@ -151,16 +151,23 @@ func TestCapabilityAllowAllocs(t *testing.T) {
 }
 
 func TestHasMode(t *testing.T) {
-	allowed := []bool{HasMode(ModeOAuth).Allow(scoped()), HasMode(ModeBearer).Allow(scoped())}
-	if !slices.Equal(allowed, []bool{true, false}) {
-		t.Fatalf("HasMode(oauth, bearer).Allow(oauth identity) = %v, want [true false]", allowed)
+	oauth, bearer := scoped(), &Identity{mode: ModeBearer, subject: testUser}
+	allowed := []bool{
+		HasMode(ModeOAuth).Allow(oauth), HasMode(ModeBearer).Allow(oauth), HasMode(ModeOAuth).Allow(bearer),
+	}
+	if !slices.Equal(allowed, []bool{true, false, false}) {
+		t.Fatalf("HasMode = %v for an oauth identity asked for oauth and bearer and a bearer one asked for oauth, "+
+			"want [true false false]", allowed)
 	}
 }
 
 func TestHasSubject(t *testing.T) {
-	allowed := []bool{HasSubject(testUser).Allow(scoped()), HasSubject(testAdmin).Allow(scoped())}
-	if !slices.Equal(allowed, []bool{true, false}) {
-		t.Fatalf("HasSubject(user, admin).Allow(user identity) = %v, want [true false]", allowed)
+	allowed := make([]bool, 0, 3)
+	for _, subject := range []string{testUser, testAdmin, testUser + "s"} {
+		allowed = append(allowed, HasSubject(subject).Allow(scoped()))
+	}
+	if !slices.Equal(allowed, []bool{true, false, false}) {
+		t.Fatalf("HasSubject(user, admin, users).Allow(user identity) = %v, want [true false false]", allowed)
 	}
 }
 

@@ -37,6 +37,7 @@ func TestCheckMetadataURL(t *testing.T) {
 		"http://metadata.example/token",
 		"http://user:pw@169.254.169.254/token",
 		"ftp://169.254.169.254/token",
+		"ldap://169.254.169.254/token",
 		"http://10.0.0.1/token",
 		"://",
 	}

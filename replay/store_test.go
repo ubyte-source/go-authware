@@ -68,22 +68,38 @@ func TestMemoryStoreSeenKeepsLaterExpiry(t *testing.T) {
 	})
 }
 
+// TestMemoryStoreAddKeepsLaterExpiry adds a nonce that another caller recorded,
+// expiring later, after this one looked for it: the later expiry stays.
+func TestMemoryStoreAddKeepsLaterExpiry(t *testing.T) {
+	t.Parallel()
+	m := newTestStore(t, smallCapacity)
+	now := time.Unix(testUnix, 0)
+	later := now.Add(time.Minute)
+	for _, tc := range []struct {
+		expires time.Time
+		fresh   bool
+	}{{later, true}, {now.Add(shortTTL), false}} {
+		if fresh, err := m.add(testNonce, tc.expires, now); err != nil || fresh != tc.fresh {
+			t.Fatalf("add(expiring %v) = %t, %v, want %t, nil", tc.expires, fresh, err, tc.fresh)
+		}
+	}
+	if e := m.byNonce[testNonce]; e == nil || !e.expires.Equal(later) {
+		t.Fatalf("the nonce is recorded as %v, want it to expire %v", e, later)
+	}
+}
+
 func TestMemoryStoreSeenCapacity(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		m := newTestStore(t, 2)
 		long, short := time.Unix(testUnix+3600, 0), time.Unix(testUnix+1, 0)
-		for _, n := range []string{"long", "short"} {
-			expires := long
-			if n == "short" {
-				expires = short
-			}
-			if fresh, err := m.Seen(t.Context(), n, expires); err != nil || !fresh {
-				t.Fatalf("Seen(%s) = %t, %v, want true, nil", n, fresh, err)
+		for _, e := range []memoryEntry{{nonce: "long", expires: long}, {nonce: "short", expires: short}} {
+			if fresh, err := m.Seen(t.Context(), e.nonce, e.expires); err != nil || !fresh {
+				t.Fatalf("Seen(%s) = %t, %v, want true, nil", e.nonce, fresh, err)
 			}
 		}
-		if _, err := m.Seen(t.Context(), "third", long); !errors.Is(err, ErrStoreFull) {
-			t.Fatalf("full of live nonces: err = %v, want ErrStoreFull", err)
+		if fresh, err := m.Seen(t.Context(), "third", long); fresh || !errors.Is(err, ErrStoreFull) {
+			t.Fatalf("Seen(third nonce, full of live ones) = %t, %v, want false, ErrStoreFull", fresh, err)
 		}
 		if fresh, err := m.Seen(t.Context(), "long", long); err != nil || fresh {
 			t.Fatalf("Seen(known nonce, full store) = %t, %v, want false, nil", fresh, err)

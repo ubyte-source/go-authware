@@ -135,6 +135,15 @@ func TestFacadeServeAuthorizeRejects(t *testing.T) {
 	}
 }
 
+// TestFacadeServeAuthorizeMalformed tells the client why its query cannot be read.
+func TestFacadeServeAuthorizeMalformed(t *testing.T) {
+	const want = `{"error":"invalid_request","error_description":"malformed or repeated parameters"}`
+	w := requestAuthorize(t, testFacade(t, facadeConfig(newFakeIDP(t))), "state=%zz")
+	if w.Code != http.StatusBadRequest || w.Body.String() != want {
+		t.Fatalf("authorize?state=%%zz = %d %s, want 400 %s", w.Code, w.Body, want)
+	}
+}
+
 func TestFacadeServeAuthorizeUnavailable(t *testing.T) {
 	idp := newFakeIDP(t)
 	idp.doc = func() (int, string) { return http.StatusInternalServerError, "" }

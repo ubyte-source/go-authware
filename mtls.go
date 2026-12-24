@@ -230,20 +230,21 @@ func x520Types() [x520Named]x520Type {
 	}
 }
 
-// x520Arc returns n when t is the X.520 attribute type 2.5.4.n.
-func x520Arc(t asn1.ObjectIdentifier) (int, bool) {
+// x520Arc returns n when t is the X.520 attribute type 2.5.4.n, or 0, an arc that
+// x520Types does not hold, for any other type.
+func x520Arc(t asn1.ObjectIdentifier) int {
 	if len(t) != x520Arcs || t[0] != arcJointISOITUT || t[1] != arcDS || t[2] != arcAttributeType {
-		return 0, false
+		return 0
 	}
-	return t[x520Arcs-1], true
+	return t[x520Arcs-1]
 }
 
 // x520Name returns the name pkix.Name.String writes for the type t, or "" for
 // a type it writes dotted.
 func x520Name(t asn1.ObjectIdentifier) string {
-	arc, ok := x520Arc(t)
+	arc := x520Arc(t)
 	for _, x := range x520Types() {
-		if ok && x.arc == arc {
+		if x.arc == arc {
 			return x.name
 		}
 	}
@@ -431,11 +432,7 @@ func (a *mtlsAuthenticator) pinOf(cert *x509.Certificate) (string, bool) {
 func repeatsSingleValued(names []pkix.AttributeTypeAndValue) bool {
 	cns, serials := 0, 0
 	for _, atv := range names {
-		arc, ok := x520Arc(atv.Type)
-		if !ok {
-			continue
-		}
-		switch arc {
+		switch x520Arc(atv.Type) {
 		case arcCommonName:
 			cns++
 		case arcSerialNumber:

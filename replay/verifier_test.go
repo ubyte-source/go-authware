@@ -569,8 +569,8 @@ func TestParseTimestamp(t *testing.T) {
 		"", "+1", "-1", "-0", "00", "01700000000", " 1", "1 ", "1e3", "0x10",
 		"9223372036854775808", "-9223372036854775808",
 	} {
-		if _, ok := parseTimestamp(s); ok {
-			t.Errorf("parseTimestamp(%q) ok = true, want false", s)
+		if got, ok := parseTimestamp(s); ok || got != 0 {
+			t.Errorf("parseTimestamp(%q) = %d, %t, want 0, false", s, got, ok)
 		}
 	}
 }

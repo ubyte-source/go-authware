@@ -483,8 +483,11 @@ func TestX520Name(t *testing.T) {
 	}{
 		{x520(arcCommonName), "CN"}, {x520(arcPostalCode), "POSTALCODE"}, {x520(arcSurname), ""},
 		{x520(-1), ""}, {x520(arcPostalCode + 1), ""}, {append(x520(arcCommonName), 1), ""},
+		{asn1.ObjectIdentifier{arcJointISOITUT, arcDS, arcAttributeType}, ""},
 		{asn1.ObjectIdentifier{1, arcDS, arcAttributeType, arcCommonName}, ""},
+		{asn1.ObjectIdentifier{3, arcDS, arcAttributeType, arcCommonName}, ""},
 		{asn1.ObjectIdentifier{arcJointISOITUT, 1, arcAttributeType, arcCommonName}, ""},
+		{asn1.ObjectIdentifier{arcJointISOITUT, 16, arcAttributeType, arcCommonName}, ""},
 		{asn1.ObjectIdentifier{arcJointISOITUT, arcDS, 1, arcCommonName}, ""},
 	} {
 		if got := x520Name(tc.t); got != tc.want {
