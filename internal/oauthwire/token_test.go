@@ -215,28 +215,20 @@ func referenceNumber(raw json.RawMessage) (string, bool) {
 }
 
 // referenceExpiresIn reads expires_in with math/big as a lifetime from a
-// nanosecond to 1 year; false when it is not a positive number.
+// nanosecond to 1 year; false when it is not a positive number, which its
+// digits tell, since math/big rounds the smallest ones to zero.
 func referenceExpiresIn(raw json.RawMessage) (time.Duration, bool) {
 	const year = 365 * 24 * time.Hour
 	text, ok := referenceNumber(raw)
-	if !ok {
+	mantissa, exponent, _ := strings.Cut(strings.ToLower(text), "e")
+	if !ok || mantissa[0] == '-' || strings.Trim(mantissa, "0.") == "" {
 		return 0, false
 	}
 	secs, _, err := big.ParseFloat(text, decimalBase, floatPrecision, big.ToNearestEven)
-	if err != nil {
-		mantissa, exponent, _ := strings.Cut(strings.ToLower(text), "e")
-		if strings.Trim(mantissa, "-0.") == "" || mantissa[0] == '-' {
-			return 0, false
-		}
-		if strings.HasPrefix(exponent, "-") {
-			return time.Nanosecond, true
-		}
-		return year, true
-	}
 	switch {
-	case secs.Sign() <= 0:
-		return 0, false
-	case secs.Cmp(big.NewFloat(year.Seconds())) >= 0:
+	case err != nil && strings.HasPrefix(exponent, "-"):
+		return time.Nanosecond, true
+	case err != nil || secs.Cmp(big.NewFloat(year.Seconds())) >= 0:
 		return year, true
 	}
 	ns, _ := secs.Mul(secs, big.NewFloat(float64(time.Second))).Int64()
@@ -273,6 +265,7 @@ func FuzzParseTokenResponse(f *testing.F) {
 		`{"access_token":"at","token_type":"Bearer","expires_in":3600,"scope":"a b"}`,
 		`{"access_token":"at","expires_in":"1e3"}`, `{"access_token":"at","expires_in":-1e400}`,
 		`{"access_token":"at","expires_in":1e999999999999}`, `{"access_token":"at","expires_in":0.1}`,
+		`{"access_token":"at","expires_in":1e-700000000}`, `{"access_token":"at","expires_in":1e-999999999999}`,
 		`{"access_token":"at","expires_in":"86400.000244140625"}`,
 		`{"access_token":"at","expires_in":" 5"}`, `{"access_token":"a\u0074","id_token":null}`,
 		`{"access_token":""}`, `{"access_token":"a","access_token":"b"}`, `{"scope":7}`, `[]`,

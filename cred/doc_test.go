@@ -143,20 +143,19 @@ func strictMembers(body string) (map[string]json.RawMessage, bool) {
 }
 
 // referenceLifetime reads raw, a JSON number or a string holding one, with
-// math/big as seconds clamped to 1ns..1 year; false unless it is positive.
+// math/big as seconds clamped to 1ns..1 year; false unless it is positive, which
+// its digits tell, since math/big rounds the smallest numbers to zero.
 func referenceLifetime(raw json.RawMessage) (time.Duration, bool) {
 	text, ok := referenceNumber(raw)
-	if !ok {
+	mantissa, exponent, _ := strings.Cut(strings.ToLower(text), "e")
+	if !ok || mantissa[0] == '-' || strings.Trim(mantissa, "0.") == "" {
 		return 0, false
 	}
 	secs, _, err := big.ParseFloat(text, decimalBase, floatPrecision, big.ToNearestEven)
-	if err != nil {
-		return overflowLifetime(text)
-	}
 	switch {
-	case secs.Sign() <= 0:
-		return 0, false
-	case secs.Cmp(big.NewFloat(maxLifetime.Seconds())) >= 0:
+	case err != nil && strings.HasPrefix(exponent, "-"):
+		return time.Nanosecond, true
+	case err != nil || secs.Cmp(big.NewFloat(maxLifetime.Seconds())) >= 0:
 		return maxLifetime, true
 	}
 	ns, _ := secs.Mul(secs, big.NewFloat(float64(time.Second))).Int64()
@@ -172,19 +171,6 @@ func referenceNumber(raw json.RawMessage) (string, bool) {
 	}
 	return text, text != "" && strings.TrimSpace(text) == text && json.Valid([]byte(text)) &&
 		strings.ContainsRune("-0123456789", rune(text[0]))
-}
-
-// overflowLifetime reads the JSON number text whose exponent math/big cannot
-// hold: a positive one lives 1ns below 1 and 1 year above.
-func overflowLifetime(text string) (time.Duration, bool) {
-	mantissa, exponent, _ := strings.Cut(strings.ToLower(text), "e")
-	switch {
-	case strings.Trim(mantissa, "-0.") == "" || mantissa[0] == '-':
-		return 0, false
-	case strings.HasPrefix(exponent, "-"):
-		return time.Nanosecond, true
-	}
-	return maxLifetime, true
 }
 
 // checkToken fails unless tok, accepted from body, is the token that want,

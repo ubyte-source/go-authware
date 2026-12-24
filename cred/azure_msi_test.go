@@ -181,7 +181,7 @@ func TestParseMSIResponseExpiresOn(t *testing.T) {
 func FuzzParseMSIResponse(f *testing.F) {
 	for _, seed := range []string{
 		`{"access_token":"at","expires_in":"3600","expires_on":"1700000000"}`,
-		`{"access_token":"at","expires_on":null}`,
+		`{"access_token":"at","expires_on":null}`, `{"access_token":"at","expires_in":1e-700000000}`,
 		`{"access_token":"a\nb"}`, `{"access_token":"at","token_type":"Be arer"}`, `{"access_token":"at"} x`, `[]`,
 		`{"access_token":"at","ACCESS_TOKEN":"zz"}`, `{"access_token":"at","expires_on":"99999999999999999999"}`,
 	} {
