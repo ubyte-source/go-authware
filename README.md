@@ -801,107 +801,108 @@ client := &http.Client{Transport: cred.NewTransport(nil, signer)}
 
 ## Benchmarks
 
-Medians of six samples of `go test -run '^$' -bench . -benchmem -count=6 ./...`
-with Go 1.27.3 on linux/amd64, an Intel Xeon Gold 6442Y pinned to 11 cores with
-GOMAXPROCS 11 on a shared host. Tokens carry `"typ":"JWT"`, and cached tokens
-expire.
+Two runs of `go test -run '^$' -bench . -benchmem -count=6 ./...` with Go
+1.27.5 on linux/amd64, an Intel Xeon Gold 6442Y pinned to 11 cores with
+GOMAXPROCS 11. The host is shared and its other load only slows a benchmark,
+so each row holds the medians of the six samples of the run that timed it
+fastest. Tokens carry `"typ":"JWT"`, and cached tokens expire.
 
 | Package    | Benchmark                                        | Time [ns/op] | Allocated [B/op] | Allocations [allocs/op] |
 |------------|--------------------------------------------------|-------------:|-----------------:|------------------------:|
-| root       | `StaticAuthenticator` shared token (43 bytes)    |     154 |     0 |         0 |
-| root       | `StaticAuthenticator` shared key (64 bytes)      |     147 |     0 |         0 |
-| root       | `MTLSAuthenticator` common name                  |      40 |    80 |         1 |
-| root       | `MTLSAuthenticator` subject DN                   |     421 |   304 |         9 |
-| root       | `MTLSAuthenticator` SPKI pin                     |     132 |    80 |         1 |
-| root       | `OAuthAuthenticatorValidateToken` RS256          |   31163 |  1633 |        12 |
-| root       | `OAuthAuthenticatorValidateToken` RS384          |   30998 |  1633 |        12 |
-| root       | `OAuthAuthenticatorValidateToken` RS512          |   31418 |  1632 |        12 |
-| root       | `OAuthAuthenticatorValidateToken` PS256          |   32014 |  1584 |        16 |
-| root       | `OAuthAuthenticatorValidateToken` PS384          |   32842 |  1713 |        16 |
-| root       | `OAuthAuthenticatorValidateToken` PS512          |   32844 |  1745 |        16 |
-| root       | `OAuthAuthenticatorValidateToken` ES256          |   75848 |   816 |        12 |
-| root       | `OAuthAuthenticatorValidateToken` ES384          |  582750 |  1080 |        20 |
-| root       | `OAuthAuthenticatorValidateToken` ES512          | 1536340 |  1496 |        20 |
-| root       | `OAuthAuthenticatorValidateToken` EdDSA          |   49394 |   256 |         3 |
-| root       | `OAuthAuthenticatorValidateToken` HS256          |    1730 |   256 |         3 |
-| root       | `OAuthAuthenticatorValidateToken` HS384          |    2226 |   256 |         3 |
-| root       | `OAuthAuthenticatorValidateToken` HS512          |    2148 |   256 |         3 |
-| root       | `GateAuthenticate` static token                  |     141 |     0 |         0 |
-| root       | `GateAuthenticate` OAuth token                   |    1808 |   224 |         3 |
-| root       | `GateAuthenticate` malformed token               |     322 |     0 |         0 |
-| root       | `GateMiddleware` accept                          |    1967 |   592 |         5 |
-| root       | `GateMiddleware` deny                            |     900 |   288 |         3 |
-| root       | `GateMiddleware` static deny                     |     254 |    48 |         1 |
-| root       | `GateCheckHandler` bearer                        |     250 |    64 |         1 |
-| root       | `GateCheckHandler` OAuth                         |    2344 |   336 |         5 |
-| root       | `GateCheckHandler` bearer deny                   |     332 |   112 |         2 |
-| root       | `GateCheckHandler` OAuth deny                    |    1103 |   352 |         4 |
-| root       | `GateRequire` any scope                          |      26 |     0 |         0 |
-| root       | `GateRequire` all scopes                         |      20 |     0 |         0 |
-| root       | `GateRequire` deny                               |      88 |    48 |         1 |
-| root       | `GateRequire` no identity                        |     388 |   224 |         3 |
-| root       | `KeySourceKey` known kid                         |      44 |     0 |         0 |
-| root       | `KeySourceKey` unknown kid                       |      92 |     0 |         0 |
-| root       | `KeySourceKeyParallel` unknown kid               |      19 |     0 |         0 |
-| root       | `KeySourceGet` (parallel)                        |     3.6 |     0 |         0 |
+| root       | `StaticAuthenticator` shared token (43 bytes)    |     162 |     0 |         0 |
+| root       | `StaticAuthenticator` shared key (64 bytes)      |     151 |     0 |         0 |
+| root       | `MTLSAuthenticator` common name                  |      45 |    80 |         1 |
+| root       | `MTLSAuthenticator` subject DN                   |     451 |   304 |         9 |
+| root       | `MTLSAuthenticator` SPKI pin                     |     135 |    80 |         1 |
+| root       | `OAuthAuthenticatorValidateToken` RS256          |   31991 |  1633 |        12 |
+| root       | `OAuthAuthenticatorValidateToken` RS384          |   32471 |  1633 |        12 |
+| root       | `OAuthAuthenticatorValidateToken` RS512          |   32124 |  1633 |        12 |
+| root       | `OAuthAuthenticatorValidateToken` PS256          |   33992 |  1584 |        16 |
+| root       | `OAuthAuthenticatorValidateToken` PS384          |   34712 |  1713 |        16 |
+| root       | `OAuthAuthenticatorValidateToken` PS512          |   33938 |  1745 |        16 |
+| root       | `OAuthAuthenticatorValidateToken` ES256          |   78554 |   816 |        12 |
+| root       | `OAuthAuthenticatorValidateToken` ES384          |  627176 |  1080 |        20 |
+| root       | `OAuthAuthenticatorValidateToken` ES512          | 1612419 |  1496 |        20 |
+| root       | `OAuthAuthenticatorValidateToken` EdDSA          |   52144 |   256 |         3 |
+| root       | `OAuthAuthenticatorValidateToken` HS256          |    1966 |   256 |         3 |
+| root       | `OAuthAuthenticatorValidateToken` HS384          |    2638 |   256 |         3 |
+| root       | `OAuthAuthenticatorValidateToken` HS512          |    2508 |   256 |         3 |
+| root       | `GateAuthenticate` static token                  |     154 |     0 |         0 |
+| root       | `GateAuthenticate` OAuth token                   |    2014 |   224 |         3 |
+| root       | `GateAuthenticate` malformed token               |     406 |     0 |         0 |
+| root       | `GateMiddleware` accept                          |    2250 |   592 |         5 |
+| root       | `GateMiddleware` deny                            |     985 |   288 |         3 |
+| root       | `GateMiddleware` static deny                     |     279 |    48 |         1 |
+| root       | `GateCheckHandler` bearer                        |     265 |    64 |         1 |
+| root       | `GateCheckHandler` OAuth                         |    2380 |   336 |         5 |
+| root       | `GateCheckHandler` bearer deny                   |     348 |   112 |         2 |
+| root       | `GateCheckHandler` OAuth deny                    |    1193 |   352 |         4 |
+| root       | `GateRequire` any scope                          |      27 |     0 |         0 |
+| root       | `GateRequire` all scopes                         |      21 |     0 |         0 |
+| root       | `GateRequire` deny                               |      97 |    48 |         1 |
+| root       | `GateRequire` no identity                        |     429 |   224 |         3 |
+| root       | `KeySourceKey` known kid                         |      39 |     0 |         0 |
+| root       | `KeySourceKey` unknown kid                       |      84 |     0 |         0 |
+| root       | `KeySourceKeyParallel` unknown kid               |      18 |     0 |         0 |
+| root       | `KeySourceGet` (parallel)                        |     2.7 |     0 |         0 |
 | root       | `LookupAlgorithm`                                |      11 |     0 |         0 |
 | root       | `Identity` Subject                               |     1.9 |     0 |         0 |
-| root       | `Identity` Mode                                  |     1.8 |     0 |         0 |
-| root       | `Identity` Scopes (one scope)                    |      24 |    16 |         1 |
-| root       | `Identity` HasScope                              |     2.9 |     0 |         0 |
+| root       | `Identity` Mode                                  |     1.9 |     0 |         0 |
+| root       | `Identity` Scopes (one scope)                    |      27 |    16 |         1 |
+| root       | `Identity` HasScope                              |     2.7 |     0 |         0 |
 | root       | `Identity` PeerCertificate                       |     1.9 |     0 |         0 |
-| root       | `Identity` Claim (20-byte value)                 |     136 |    16 |         1 |
-| root       | `Identity` ClaimString (20-byte value)           |     105 |     0 |         0 |
-| root       | `Identity` ClaimInt64                            |      44 |     0 |         0 |
-| root       | `Identity` ClaimFloat64                          |     123 |     0 |         0 |
-| root       | `Identity` ClaimBool                             |     108 |     0 |         0 |
-| root       | `Identity` Claims (four claims)                  |     484 |   360 |         4 |
-| root       | `HasClaim` string                                |     114 |     0 |         0 |
-| root       | `HasClaim` int64                                 |      49 |     0 |         0 |
-| root       | `FacadeEndpoints`                                |      71 |     0 |         0 |
-| root       | `SecurityHeaders`                                |      72 |    48 |         1 |
-| root       | `NewRedactor` (log record)                       |     761 |     0 |         0 |
-| root       | `RedactHeader` (default names)                   |     103 |     0 |         0 |
-| `cred`     | `CachedSourceToken` (hit, expiring token)        |     7.3 |     0 |         0 |
-| `cred`     | `TokenApply` (1.5 KiB token)                     |     685 |  1808 |         2 |
-| `cred`     | `AsSigner` (cached token)                        |      24 |    16 |         1 |
-| `cred`     | `NewLogin` (open session of a tenant)            |     238 |    16 |         1 |
-| `cred`     | `NewTransport` plain (1.5 KiB token)             |     384 |  1024 |         6 |
-| `cred`     | `NewTransport` renewing (1.5 KiB expiring token) |     400 |  1024 |         6 |
-| `cred`     | `SigV4Sign`                                      |     650 |   728 |        13 |
-| `cred`     | `SigV4SignBody` (4 KiB s3 PUT, STS)              |    4118 |  1934 |        18 |
-| `cred`     | `WriteLowerName/writeLowerName` (4 names)        |     156 |   128 |         2 |
-| `cred`     | `WriteLowerName/strings.ToLower` (4 names)       |     279 |   144 |         5 |
-| `cred`     | `AppendQueryComponent/appendQueryComponent`      |     122 |     0 |         0 |
-| `cred`     | `AppendQueryComponent/url` (QueryUnescape+QueryEscape) |     290 |   128 |         3 |
-| `cred`     | `PlainSegments/plainSegments` (Lambda invoke path) |      25 |     0 |         0 |
-| `cred`     | `PlainSegments/strings.Contains` (Lambda invoke path) |      49 |     0 |         0 |
-| `cred`     | `HexString/hexString` (SHA-256 sum)              |      56 |    64 |         1 |
-| `cred`     | `HexString/hex.EncodeToString` (SHA-256 sum)     |      74 |   128 |         2 |
-| `cred`     | `JoinLines/joinLines` (IAM canonical request)    |      96 |   256 |         1 |
-| `cred`     | `JoinLines/strings.Join` (IAM canonical request) |     185 |   512 |         2 |
-| `jsonobj`  | `Iterate`                                        |     244 |     0 |         0 |
-| `syntax`   | `AppendSegment`                                  |     176 |     0 |         0 |
-| `keyedmac` | `MACSum` (43-byte message)                       |     174 |     0 |         0 |
-| `replay`   | `SignerSign` no body                             |    1032 |   160 |         2 |
-| `replay`   | `SignerSign` 4 KiB body                          |    3813 |   208 |         4 |
-| `replay`   | `SignerSignParallel`                             |     208 |   160 |         2 |
-| `replay`   | `VerifierVerify` no body                         |     692 |     0 |         0 |
-| `replay`   | `VerifierVerify` 4 KiB body                      |    4248 |  4934 |         3 |
-| `replay`   | `VerifierVerifyReplayedParallel`                 |     138 |     0 |         0 |
-| `replay`   | `VerifierMiddleware` no body                     |     683 |     0 |         0 |
-| `replay`   | `VerifierMiddleware` no body parallel            |     140 |     0 |         0 |
-| `replay`   | `MemoryStoreSeen`                                |     346 |    48 |         1 |
-| `replay`   | `MemoryStoreSeenFreshParallel`                   |     302 |    48 |         1 |
-| `replay`   | `MemoryStoreSeenReplayedParallel`                |      77 |     0 |         0 |
-| `replay`   | `AppendRequestURI` appendRequestURI              |      18 |     0 |         0 |
-| `replay`   | `AppendRequestURI` URL.RequestURI                |      47 |    16 |         1 |
+| root       | `Identity` Claim (20-byte value)                 |     144 |    16 |         1 |
+| root       | `Identity` ClaimString (20-byte value)           |     115 |     0 |         0 |
+| root       | `Identity` ClaimInt64                            |      43 |     0 |         0 |
+| root       | `Identity` ClaimFloat64                          |     121 |     0 |         0 |
+| root       | `Identity` ClaimBool                             |     122 |     0 |         0 |
+| root       | `Identity` Claims (four claims)                  |     581 |   360 |         4 |
+| root       | `HasClaim` string                                |     127 |     0 |         0 |
+| root       | `HasClaim` int64                                 |      51 |     0 |         0 |
+| root       | `FacadeEndpoints`                                |      74 |     0 |         0 |
+| root       | `SecurityHeaders`                                |      88 |    48 |         1 |
+| root       | `NewRedactor` (log record)                       |     808 |     0 |         0 |
+| root       | `RedactHeader` (default names)                   |     110 |     0 |         0 |
+| `cred`     | `CachedSourceToken` (hit, expiring token)        |     6.1 |     0 |         0 |
+| `cred`     | `TokenApply` (1.5 KiB token)                     |     420 |  1808 |         2 |
+| `cred`     | `AsSigner` (cached token)                        |      14 |    16 |         1 |
+| `cred`     | `NewLogin` (open session of a tenant)            |     226 |    16 |         1 |
+| `cred`     | `NewTransport` plain (1.5 KiB token)             |     450 |  1024 |         6 |
+| `cred`     | `NewTransport` renewing (1.5 KiB expiring token) |     460 |  1024 |         6 |
+| `cred`     | `SigV4Sign`                                      |     424 |   728 |        13 |
+| `cred`     | `SigV4SignBody` (4 KiB s3 PUT, STS)              |    1271 |  1944 |        18 |
+| `cred`     | `WriteLowerName/writeLowerName` (4 names)        |     168 |   128 |         2 |
+| `cred`     | `WriteLowerName/strings.ToLower` (4 names)       |     285 |   144 |         5 |
+| `cred`     | `AppendQueryComponent/appendQueryComponent`      |     130 |     0 |         0 |
+| `cred`     | `AppendQueryComponent/url` (QueryUnescape+QueryEscape) |     308 |   128 |         3 |
+| `cred`     | `PlainSegments/plainSegments` (Lambda invoke path) |      27 |     0 |         0 |
+| `cred`     | `PlainSegments/strings.Contains` (Lambda invoke path) |      52 |     0 |         0 |
+| `cred`     | `HexString/hexString` (SHA-256 sum)              |      57 |    64 |         1 |
+| `cred`     | `HexString/hex.EncodeToString` (SHA-256 sum)     |      75 |   128 |         2 |
+| `cred`     | `JoinLines/joinLines` (IAM canonical request)    |     100 |   256 |         1 |
+| `cred`     | `JoinLines/strings.Join` (IAM canonical request) |     188 |   512 |         2 |
+| `jsonobj`  | `Iterate`                                        |     259 |     0 |         0 |
+| `syntax`   | `AppendSegment`                                  |     187 |     0 |         0 |
+| `keyedmac` | `MACSum` (43-byte message)                       |     178 |     0 |         0 |
+| `replay`   | `SignerSign` no body                             |     968 |   160 |         2 |
+| `replay`   | `SignerSign` 4 KiB body                          |    3863 |   208 |         4 |
+| `replay`   | `SignerSignParallel`                             |     177 |   160 |         2 |
+| `replay`   | `VerifierVerify` no body                         |     717 |     0 |         0 |
+| `replay`   | `VerifierVerify` 4 KiB body                      |    4398 |  4934 |         3 |
+| `replay`   | `VerifierVerifyReplayedParallel`                 |      90 |     0 |         0 |
+| `replay`   | `VerifierMiddleware` no body                     |     713 |     0 |         0 |
+| `replay`   | `VerifierMiddleware` no body parallel            |     142 |     0 |         0 |
+| `replay`   | `MemoryStoreSeen`                                |     258 |    48 |         1 |
+| `replay`   | `MemoryStoreSeenFreshParallel`                   |     318 |    48 |         1 |
+| `replay`   | `MemoryStoreSeenReplayedParallel`                |      82 |     0 |         0 |
+| `replay`   | `AppendRequestURI` appendRequestURI              |      19 |     0 |         0 |
+| `replay`   | `AppendRequestURI` URL.RequestURI                |      46 |    16 |         1 |
 | `replay`   | `AppendLower` appendLower                        |      16 |     0 |         0 |
-| `replay`   | `AppendLower` strings.ToLower                    |      62 |    16 |         1 |
-| `replay`   | `ExpiryHeap` expiryHeap (1024 entries)           |  120193 |     0 |         0 |
-| `replay`   | `ExpiryHeap` container/heap (1024 entries)       |  165760 |     0 |         0 |
+| `replay`   | `AppendLower` strings.ToLower                    |      65 |    16 |         1 |
+| `replay`   | `ExpiryHeap` expiryHeap (1024 entries)           |  132672 |     0 |         0 |
+| `replay`   | `ExpiryHeap` container/heap (1024 entries)       |  170079 |     0 |         0 |
 | `secret`   | `Value` Reveal (1 KiB secret)                    |     1.8 |     0 |         0 |
-| `secret`   | `Value` Equal (1 KiB secret)                     |     644 |     0 |         0 |
+| `secret`   | `Value` Equal (1 KiB secret)                     |     368 |     0 |         0 |
 
 `KeySourceGet` and `KeySourceKeyParallel` call from 11 goroutines at once
 and divide the wall time among them; where they land on the cores moves each
