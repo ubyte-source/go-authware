@@ -173,12 +173,10 @@ func appendHost(b []byte, host string) []byte {
 	return appendLower(appendLower(b, head), tail)
 }
 
-// appendRequestURI appends u.RequestURI() to b, joining the query itself
-// instead of through the string RequestURI allocates for it.
+// appendRequestURI appends to b the request URI that a server reads in a request to u:
+// the path, "/" for an empty one, and the raw query.
 func appendRequestURI(b []byte, u *url.URL) []byte {
-	path := *u
-	path.RawQuery, path.ForceQuery = "", false
-	b = append(b, path.RequestURI()...)
+	b = append(b, cmp.Or(netguard.WirePath(u), "/")...)
 	if u.ForceQuery || u.RawQuery != "" {
 		b = append(append(b, '?'), u.RawQuery...)
 	}

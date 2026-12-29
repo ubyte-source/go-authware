@@ -228,32 +228,15 @@ func (s *sigV4) canonicalRequest(r *http.Request, payload string) (canonical []b
 	uri := r.URL.Path
 	switch {
 	case !s.s3Paths:
-		uri = normalizedPath(wirePath(r.URL))
+		uri = normalizedPath(netguard.WirePath(r.URL))
 	case r.URL.Opaque != "":
-		uri = unescapedPath(wirePath(r.URL))
+		uri = unescapedPath(netguard.WirePath(r.URL))
 	}
 	headers, signed := canonicalHeaders(r)
 	canonical = joinLines(
 		cmp.Or(r.Method, http.MethodGet), cmp.Or(awsEncodePath(uri), slash), r.URL.RawQuery, headers, signed, payload,
 	)
 	return canonical, signed
-}
-
-// wirePath returns the escaped path of u: when Opaque is set, the one net/http
-// sends, from the slash after the authority of an Opaque that starts with //, or
-// all of Opaque; otherwise EscapedPath.
-func wirePath(u *url.URL) string {
-	if u.Opaque == "" {
-		return u.EscapedPath()
-	}
-	rest, ok := strings.CutPrefix(u.Opaque, "//")
-	if !ok {
-		return u.Opaque
-	}
-	if i := strings.Index(rest, slash); i >= 0 {
-		return rest[i:]
-	}
-	return ""
 }
 
 // normalizedPath returns p as path.Clean resolves it from the root, ending in a

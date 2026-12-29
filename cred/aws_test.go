@@ -491,28 +491,6 @@ func TestSigV4CanonicalRequestURI(t *testing.T) {
 	}
 }
 
-// TestWirePath checks wirePath against EscapedPath, and for an Opaque URL against
-// the path of the request target that url.URL.RequestURI returns.
-func TestWirePath(t *testing.T) {
-	for _, u := range []*url.URL{
-		{Path: ""}, {Path: "/a b/./c"}, {Path: "/a/b", RawPath: "/a%2Fb"},
-		{Opaque: "//h"}, {Opaque: "//h/a%2Fb/../c"}, {Opaque: "///p"}, {Opaque: "//u@h:443/x"},
-		{Opaque: "/a%2Fb//"}, {Opaque: "a/./b"},
-	} {
-		u.Scheme = "https"
-		want := u.EscapedPath()
-		if u.Opaque != "" {
-			want = u.RequestURI()
-			if target, err := url.Parse(want); err == nil && target.IsAbs() {
-				want = target.EscapedPath()
-			}
-		}
-		if got := wirePath(u); got != want {
-			t.Errorf("wirePath(%s) = %q, want %q", u, got, want)
-		}
-	}
-}
-
 // TestNormalizedPath resolves paths from the root, at the edges: no segment
 // left, a trailing /. and .. past the root.
 func TestNormalizedPath(t *testing.T) {
