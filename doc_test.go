@@ -1618,7 +1618,7 @@ func referenceUpstreamScope(first, requested []string) (string, bool) {
 		case !scopeToken(s):
 			return "", false
 		case slices.Contains(oidcScopes(), s) || strings.HasPrefix(s, testScopePrefix+"/"):
-		case strings.Contains(s, "://") || strings.HasPrefix(s, "urn:"):
+		case strings.Contains(s, "://") || strings.HasPrefix(strings.ToLower(s), "urn:"):
 			return "", false
 		default:
 			s = testScopePrefix + "/" + s

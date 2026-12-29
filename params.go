@@ -144,9 +144,10 @@ func (p *paramPolicy) qualifyScope(s string) (string, bool) {
 	return p.qualifier + s, true
 }
 
-// uriScope reports whether s names its resource as a URI.
+// uriScope reports whether s names its resource as a URI, a URN in any letter case.
 func uriScope(s string) bool {
-	return strings.Contains(s, "://") || strings.HasPrefix(s, "urn:")
+	const urn = "urn:"
+	return strings.Contains(s, "://") || len(s) >= len(urn) && strings.EqualFold(s[:len(urn)], urn)
 }
 
 // oidcScope reports whether s is a standard OpenID Connect scope.
