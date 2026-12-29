@@ -280,18 +280,18 @@ the upstream client authenticates in the form body with `ClientSecret`
 (none for a public client). `scope` is qualified with `ScopePrefix`: bare
 scopes, colon names such as `memory:read` included, get the prefix;
 `openid`, `offline_access`, `profile`, `email` and scopes already under the
-prefix pass unchanged; URI scopes (`://` or `urn:`) outside the prefix and
-any token that is not an OAuth scope-token (visible ASCII but `"` and `\`)
-are refused with `invalid_scope`. `/authorize` always asks for `openid
-offline_access` plus the requested scopes, or `RequiredScopes` when none
-are requested, so `New` refuses a facade whose `RequiredScopes` holds a URI
-scope outside `ScopePrefix`. The issuer answers `openid` with an ID token
-whose `aud` is `ClientID`, so `New` also refuses a facade whose `ClientID`
-is the `Audience` unless `RequiredScopes` or `RequireAccessTokenType` is
-set. `/token` qualifies `scope` only when present. `resource` is
-`UpstreamResource`, or absent when that is empty. `New` refuses a
-`ScopePrefix` that is not a scope token and an `UpstreamResource` that is
-not an absolute URI without a fragment.
+prefix pass unchanged; URI scopes (`://`, or `urn:` in any letter case)
+outside the prefix and any token that is not an OAuth scope-token (visible
+ASCII but `"` and `\`) are refused with `invalid_scope`. `/authorize` always
+asks for `openid offline_access` plus the requested scopes, or
+`RequiredScopes` when none are requested, so `New` refuses a facade whose
+`RequiredScopes` holds a URI scope outside `ScopePrefix`. The issuer answers
+`openid` with an ID token whose `aud` is `ClientID`, so `New` also refuses a
+facade whose `ClientID` is the `Audience` unless `RequiredScopes` or
+`RequireAccessTokenType` is set. `/token` qualifies `scope` only when
+present. `resource` is `UpstreamResource`, or absent when that is empty.
+`New` refuses a `ScopePrefix` that is not a scope token and an
+`UpstreamResource` that is not an absolute URI without a fragment.
 
 The upstream endpoints come from the issuer metadata the keys use,
 refreshed after `KeysCacheTTL` and served for up to 24h while discovery
