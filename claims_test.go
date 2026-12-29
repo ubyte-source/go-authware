@@ -1,6 +1,7 @@
 package authware
 
 import (
+	"encoding/json"
 	"errors"
 	"maps"
 	"reflect"
@@ -251,6 +252,7 @@ func TestNumericDate(t *testing.T) {
 		{"1.5", time.Unix(1, 0).Add(time.Second / 2), nil},
 		{"1.25", time.Unix(1, 0).Add(quarter), nil},
 		{"9007199254740992", time.Unix(1<<53, 0), nil},
+		{longDate(), time.Unix(testUnix+hourSeconds, 0), nil},
 		{"9007199254740994", time.Time{}, errMalformedClaims},
 		{"-0.5", time.Time{}, errMalformedClaims},
 		{`"1"`, time.Time{}, errMalformedClaims},
@@ -285,6 +287,7 @@ func FuzzClaimPolicyValidateClaims(f *testing.F) {
 		claimsWith(map[string]any{claimScope: nil, claimScp: []string{`a"`, scopeA}}),
 		claimsWith(map[string]any{claimScope: nil, claimScp: []string{"x y", "z"}}),
 		claimsWith(map[string]any{claimExp: testUnix - policySkew - 1, claimAud: []any{testMCPServer, 1}}),
+		claimsWith(map[string]any{claimExp: json.Number(longDate())}),
 	} {
 		f.Add(mustJSON(f, c))
 	}

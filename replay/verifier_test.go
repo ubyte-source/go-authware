@@ -900,21 +900,19 @@ const (
 // refuses, so that Verify meets that body behind a valid envelope.
 const overLimitNonce = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a"
 
-// sentAsSigned reports whether host is empty, which net/http never writes, or a server
-// reads it, written by net/http, as a host equal to it once referenceHost maps both.
-func sentAsSigned(host string) bool {
-	if host == "" {
-		return true
-	}
-	sent, ok := wireHost(host)
-	return ok && sent != "" && referenceHost(sent) == referenceHost(host)
+// sentAsIs reports whether a server reads host as it is, written by net/http behind a
+// letter, so that net/http cuts no IPv6 zone and writes an empty host too.
+func sentAsIs(host string) bool {
+	behind := "a" + host
+	sent, ok := wireHost(behind)
+	return ok && sent == behind
 }
 
 // signsHost reports whether host reaches a verifier: Sign must refuse with
-// ErrInvalidHost, setting no header, each host that sentAsSigned refuses.
+// ErrInvalidHost, setting no header, each host that is not sentAsIs.
 func signsHost(t *testing.T, host string) bool {
 	t.Helper()
-	if sentAsSigned(host) {
+	if sentAsIs(host) {
 		return true
 	}
 	r := &http.Request{Method: http.MethodGet, Host: host, URL: &url.URL{Path: "/"}}
@@ -959,8 +957,8 @@ func FuzzVerifierVerify(f *testing.F) {
 }
 
 // addVerifierSeeds adds the seeds of FuzzVerifierVerify: valid and skewed requests,
-// a body over the limit, one of each mutation, the edge envelope values and a host
-// that net/http sends empty.
+// a body over the limit, one of each mutation, the edge envelope values and two hosts
+// that Sign refuses: net/http sends one empty and cuts the punycode of the other.
 func addVerifierSeeds(f *testing.F) {
 	f.Helper()
 	f.Add(http.MethodGet, "api.example", "/v1/items", "a=1", []byte(nil),
@@ -980,7 +978,9 @@ func addVerifierSeeds(f *testing.F) {
 	} {
 		f.Add("", "", "", "", []byte(nil), int32(0), uint8(setEnvelope), uint16(0), byte(0), raw)
 	}
-	f.Add("0", " ", "0", "0", []byte("0"), int32(seedSkew), uint8(0), uint16(seedPos), byte(caseBit), "0")
+	for _, host := range []string{" ", "[%.\u06a6.]"} {
+		f.Add("0", host, "0", "0", []byte("0"), int32(seedSkew), uint8(0), uint16(seedPos), byte(caseBit), "0")
+	}
 }
 
 func BenchmarkVerifierVerify(b *testing.B) {

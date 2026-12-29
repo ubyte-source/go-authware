@@ -2,6 +2,7 @@ package authware
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -512,6 +513,12 @@ func claimsWith(members map[string]any) map[string]any {
 		c[k] = v
 	}
 	return c
+}
+
+// longDate is the exp of testClaims and half the last bit of its float64 more, in
+// 801 digits: strconv misplaces the point.
+func longDate() string {
+	return "180000360000000011920928955078125" + strings.Repeat("0", 768) + "e-791"
 }
 
 // signToken signs claims with key under alg as a JWT, naming kid when it is
@@ -1095,7 +1102,7 @@ func claimValues() map[string]any {
 		`"s"`: "s", `"\ufffd"`: "\ufffd", "\"\ufffd\"": "\ufffd", `"\ud83d\ude00"`: "\U0001F600",
 		jsonNull: nil, "true": true, "false": false, "-0": int64(0), "-0.0": math.Copysign(0, -1),
 		"12": int64(claimSmall), "1e3": claimKilo, "1.0": 1.0, "99999999999999999999": claimHuge, "1e400": "1e400",
-		"[1]": "[1]", `{"a":1}`: `{"a":1}`,
+		"[1]": "[1]", `{"a":1}`: `{"a":1}`, longDate(): float64(testUnix + hourSeconds),
 	}
 }
 
@@ -1516,13 +1523,30 @@ func referenceTimes(m map[string]json.RawMessage) error {
 // maxDate is the largest time claim accepted, 2^53 seconds.
 const maxDate = 1 << 53
 
-// referenceDate decodes raw when it is a JSON number from 0 to maxDate.
+// referenceDate reads raw as the nearest float64, false unless it is a JSON number
+// from 0 to maxDate.
 func referenceDate(raw json.RawMessage) (float64, bool) {
-	var v float64
-	if string(raw) == jsonNull || json.Unmarshal(raw, &v) != nil {
+	v, ok := nearestFloat(string(raw))
+	return v, ok && v >= 0 && v <= maxDate
+}
+
+// nearestFloat returns the float64 nearest to raw, a JSON value, false when raw is
+// no number or lies past float64. math/big reads every digit, in four bits each;
+// strconv misplaces the point of a number with more than 800 before it.
+func nearestFloat(raw string) (float64, bool) {
+	mantissa, exponent, _ := strings.Cut(strings.ToLower(raw), "e")
+	// Past the 31 bits that math/big takes, ParseInt gives their bound, which leaves
+	// zero or infinity all the same.
+	shift, err := strconv.ParseInt(cmp.Or(exponent, "0"), 10, 31)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
 		return 0, false
 	}
-	return v, v >= 0 && v <= maxDate
+	exact, ok := new(big.Float).SetPrec(uint(64 + 4*len(raw))).SetString(fmt.Sprintf("%se%d", mantissa, shift))
+	if !ok {
+		return 0, false
+	}
+	v, _ := exact.Float64()
+	return v, !math.IsInf(v, 0)
 }
 
 // referenceSubject returns the first non-empty of sub, client_id and azp, each

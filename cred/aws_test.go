@@ -1050,6 +1050,7 @@ func FuzzCanonicalHeaders(f *testing.F) {
 	f.Add("h.example", "X-B: 1  2 \nx-b:4\nZ:z\nAuthorization:secret\nHost:other\nuser-agent:u")
 	f.Add(" ", "a:\n:b\nA:c\nB: \t x  y \u00a0")
 	f.Add("", "connect\u0130on:x-a\nX-A:a\nConnectiox:x-b\nX-B:b\nconnection:x-c\nX-C:c")
+	f.Add("", "ho\u017ft:")
 	f.Fuzz(func(t *testing.T, host, block string) {
 		r := &http.Request{Host: host, Header: http.Header{}}
 		for line := range strings.SplitSeq(block, "\n") {
@@ -1064,9 +1065,9 @@ func FuzzCanonicalHeaders(f *testing.F) {
 	})
 }
 
-// referenceCanonicalHeaders builds the canonical headers of a request to
-// host carrying h, one name at a time in byte order: host and every header
-// but those of hopByHop and those a Connection header names.
+// referenceCanonicalHeaders builds the canonical headers of a request to host carrying
+// h, one name at a time in byte order: host and every header but those that lower-case
+// to a name of hopByHop or to host, and those a Connection header names in any case.
 func referenceCanonicalHeaders(host string, h http.Header) (canonical, signed string) {
 	values := map[string][]string{}
 	add := func(lower, v string) {
@@ -1074,13 +1075,12 @@ func referenceCanonicalHeaders(host string, h http.Header) (canonical, signed st
 		values[lower] = append(values[lower], strings.Join(words, " "))
 	}
 	add("host", host)
-	unsigned := connectionOptions(h)
-	for _, hop := range append(hopByHop(), "Host") {
-		unsigned = append(unsigned, strings.ToLower(hop))
-	}
+	options := connectionOptions(h)
+	unsigned := strings.Split("host,"+strings.ToLower(strings.Join(hopByHop(), ",")), ",")
 	for _, name := range slices.Sorted(maps.Keys(h)) {
 		lower := strings.ToLower(name)
-		if slices.ContainsFunc(unsigned, func(u string) bool { return strings.EqualFold(u, lower) }) {
+		if slices.Contains(unsigned, lower) ||
+			slices.ContainsFunc(options, func(o string) bool { return strings.EqualFold(o, lower) }) {
 			continue
 		}
 		for _, v := range h[name] {
@@ -1114,14 +1114,18 @@ func connectionOptions(h http.Header) []string {
 	return options
 }
 
+// TestSignableHeader signs under its name every header but host and those of hopByHop,
+// one whose name folds to host without lower-casing to it included.
 func TestSignableHeader(t *testing.T) {
 	for _, h := range append(hopByHop(), "Host") {
 		if signableHeader(strings.ToLower(h)) {
 			t.Errorf("signableHeader(%s) = true, want false", strings.ToLower(h))
 		}
 	}
-	if !signableHeader("content-type") || !signableHeader("x-amz-date") || !signableHeader("x-amz-security-token") {
-		t.Fatal("signableHeader(content-type, x-amz-date or x-amz-security-token) = false, want true")
+	for _, lower := range []string{"content-type", "x-amz-date", "x-amz-security-token", "ho\u017ft"} {
+		if !signableHeader(lower) {
+			t.Errorf("signableHeader(%q) = false, want true", lower)
+		}
 	}
 }
 

@@ -348,24 +348,23 @@ func TestDecodeFileStatFailure(t *testing.T) {
 	}
 }
 
-// referenceFile decodes data with encoding/json when the strict walker
-// accepts it; false when data must be refused.
+// referenceFile decodes data with encoding/json when it is within the limit and the
+// strict walker accepts it; false when data must be refused, a null member included.
 func referenceFile(data string) (map[string]string, bool) {
-	if jsonobj.Iterate(data, errInvalid, func(_, _ string) error { return nil }) != nil {
+	if len(data) > 1<<mibShift || jsonobj.Iterate(data, errInvalid, func(_, _ string) error { return nil }) != nil {
 		return nil, false
 	}
-	var raws map[string]json.RawMessage
-	if json.Unmarshal([]byte(data), &raws) != nil {
+	var members map[string]*string
+	if json.Unmarshal([]byte(data), &members) != nil {
 		return nil, false
 	}
-	want := make(map[string]string, len(raws))
-	for name, raw := range raws {
-		var v string
-		if json.Unmarshal(raw, &v) != nil {
+	want := make(map[string]string, len(members))
+	for name, v := range members {
+		if v == nil {
 			return nil, false
 		}
-		if v != "" {
-			want[name] = v
+		if *v != "" {
+			want[name] = *v
 		}
 	}
 	return want, true
@@ -375,7 +374,7 @@ func FuzzDecodeFile(f *testing.F) {
 	for _, s := range []string{
 		`{"db":"p4ss","api":"k\u00e9y"}`, `{"db":""}`, `{"db":42}`, `{"db":"a","db":"b"}`, `{"\ud800":"x"}`,
 		`{"db":"\ud800"}`, `{"db":"\udc00\ud800"}`, `{"db":"\ud83d\ude00"}`, `{"db":"\\ud800"}`,
-		`{"db":{"n":"x"}}`, `{}`, `[]`, `{"db":"x"} {}`,
+		`{"db":{"n":"x"}}`, `{}`, `[]`, `{"db":"x"} {}`, `{"db":null}`,
 	} {
 		f.Add(s)
 	}

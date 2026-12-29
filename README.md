@@ -176,7 +176,8 @@ accepted only when all of these hold:
   strings, is required and contains `Audience`.
 - `exp` is required and the token is expired once now is past
   `exp + ClockSkew` (default 30s); `nbf` and `iat` may not lie beyond
-  now plus the skew. Time claims are JSON numbers from 0 to 2^53.
+  now plus the skew. Time claims are JSON numbers from 0 to 2^53, read
+  as the nearest float64.
 - `sub`, `client_id` or `azp` holds a non-empty string: the first that does
   names the subject and is a header value, with no control byte but an
   inner tab and no space or tab at either end.
@@ -676,12 +677,11 @@ that opened at the start. The outcome says which logins wait and how long:
 AWS SigV4, verified against the AWS test suite vectors. The signature covers
 the hash of a body of at most 1 MiB unless `UnsignedPayload` is set, which
 only an S3 `Service` accepts. Before it changes the request, `Sign` refuses
-one without a host with `ErrMissingHost`, and one whose host net/http would
-not send as it is with `ErrInvalidHost`: a host with a byte outside ASCII,
-which net/http converts to punycode, or with another byte its Host header
-check refuses. A body it hashes that fails to read or close fails with an
-error wrapping `ErrInvalidBody`; the refusal of a body over 1 MiB wraps
-`ErrBodyTooLarge` too.
+one without a host with `ErrMissingHost`, and with `ErrInvalidHost` one whose
+host holds, its IPv6 zone aside, a byte outside ASCII, which net/http converts
+to punycode, or another its Host header check refuses. A body it hashes that
+fails to read or close fails with an error wrapping `ErrInvalidBody`; the
+refusal of a body over 1 MiB wraps `ErrBodyTooLarge` too.
 
 ```go
 signer, err := cred.NewSigV4(&cred.SigV4Config{
@@ -779,9 +779,10 @@ client := &http.Client{Transport: cred.NewTransport(nil, signer)}
 - `NewSigner`, `NewVerifier` and `NewMemoryStore` refuse a short key, a
   window out of range, a nil store or a capacity below 1 with an error
   wrapping `ErrInvalidConfig`.
-- `Signer.Sign` refuses, before it changes the request, a host net/http would
-  not send as it is, with a byte outside ASCII or another its Host header
-  check refuses, with `ErrInvalidHost`, as no signature over it could verify.
+- `Signer.Sign` refuses, before it changes the request, a host with a byte
+  outside ASCII, which net/http converts to punycode, or another its Host
+  header check refuses, in the IPv6 zone too, with `ErrInvalidHost`: a
+  signature over it might not verify.
 - `Verify` requires each header exactly once in canonical form, checks the
   timestamp window, accepts a body of at most 1 MiB (and restores it),
   compares the MAC in constant time and only then records the nonce,
