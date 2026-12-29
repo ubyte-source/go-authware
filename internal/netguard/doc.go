@@ -7,7 +7,7 @@
 // body of a server request and [ReadSized] any other, which [ReadClose] also
 // closes; [Exchange] sends a request and closes the body of its answer, a
 // [Digester] hashes the body of a client request within a bound and leaves it
-// replayable, and [SplitZone] and [SentAsIs] model how net/http sends a request
-// host. No argument may be nil unless its godoc says what nil means, and no
-// byte limit is math.MaxInt64.
+// replayable, and [SplitZone], [SentAsIs] and [WirePath] model how net/http sends
+// the host and the path of a request. No argument may be nil unless its godoc says
+// what nil means, and no byte limit is math.MaxInt64.
 package netguard

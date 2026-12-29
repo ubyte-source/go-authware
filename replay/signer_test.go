@@ -125,19 +125,45 @@ func TestSignerSignZoneHost(t *testing.T) {
 		"http://[::1]:8080/p",
 	} {
 		r := signedRequest(t, s, http.MethodGet, target, "")
-		var wire bytes.Buffer
-		if err := r.Write(&wire); err != nil {
-			t.Fatalf("Write = %v, want nil", err)
-		}
-		got, err := http.ReadRequest(bufio.NewReader(&wire))
-		if err != nil {
-			t.Fatalf("ReadRequest = %v, want a request", err)
-		}
+		got := received(t, r)
 		if err := v.Verify(t.Context(), got); err != nil {
 			t.Errorf("Signer godoc: \"signing a valid ASCII host with its letters lowercased and without an "+
 				"IPv6 zone\": signed %q, received %q: Verify = %v, want nil", r.URL.Host, got.Host, err)
 		}
 	}
+}
+
+// TestSignerSignOpaqueURL signs requests whose URL holds the path in Opaque, behind an
+// authority or alone, sends them through net/http's wire form and verifies what a
+// server reads.
+func TestSignerSignOpaqueURL(t *testing.T) {
+	t.Parallel()
+	s, v := newTestSigner(t), newTestVerifier(t)
+	for _, opaque := range []string{"//api.example/a%2Fb", "//api.example", "/a%2Fb"} {
+		r := newRequest(t, http.MethodGet, "https://api.example/?a=1", "")
+		r.URL.Opaque = opaque
+		if err := s.Sign(t.Context(), r); err != nil {
+			t.Fatalf("Sign = %v, want nil", err)
+		}
+		got := received(t, r)
+		if err := v.Verify(t.Context(), got); err != nil {
+			t.Errorf("signed Opaque %q, received %q: Verify = %v, want nil", opaque, got.URL, err)
+		}
+	}
+}
+
+// received returns the request a server reads from what net/http writes for r.
+func received(t *testing.T, r *http.Request) *http.Request {
+	t.Helper()
+	var wire bytes.Buffer
+	if err := r.Write(&wire); err != nil {
+		t.Fatalf("Write = %v, want nil", err)
+	}
+	got, err := http.ReadRequest(bufio.NewReader(&wire))
+	if err != nil {
+		t.Fatalf("ReadRequest = %v, want a request", err)
+	}
+	return got
 }
 
 func TestSignerSignNilHeader(t *testing.T) {

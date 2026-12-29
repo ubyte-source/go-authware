@@ -68,3 +68,20 @@ func DefaultPort(scheme string) string {
 	}
 	return "443"
 }
+
+// WirePath returns the escaped path that net/http sends in a request to u, empty where
+// it sends "/" for want of one: EscapedPath, or when Opaque is set, what follows the
+// authority of one that starts with "//", or all of it.
+func WirePath(u *url.URL) string {
+	if u.Opaque == "" {
+		return u.EscapedPath()
+	}
+	rest, ok := strings.CutPrefix(u.Opaque, "//")
+	if !ok {
+		return u.Opaque
+	}
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		return rest[i:]
+	}
+	return ""
+}

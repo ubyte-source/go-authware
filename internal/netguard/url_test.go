@@ -222,3 +222,26 @@ func FuzzCheck(f *testing.F) {
 		}
 	})
 }
+
+// TestWirePath checks WirePath against EscapedPath, and for an Opaque URL against
+// the path of the request target that url.URL.RequestURI returns.
+func TestWirePath(t *testing.T) {
+	t.Parallel()
+	for _, u := range []*url.URL{
+		{Path: ""}, {Path: "/a b/./c"}, {Path: "/a/b", RawPath: "/a%2Fb"},
+		{Opaque: "//h"}, {Opaque: "//h/a%2Fb/../c"}, {Opaque: "///p"}, {Opaque: "//u@h:443/x"},
+		{Opaque: "/a%2Fb//"}, {Opaque: "a/./b"},
+	} {
+		u.Scheme = SchemeHTTPS
+		want := u.EscapedPath()
+		if u.Opaque != "" {
+			want = u.RequestURI()
+			if target, err := url.Parse(want); err == nil && target.IsAbs() {
+				want = target.EscapedPath()
+			}
+		}
+		if got := WirePath(u); got != want {
+			t.Errorf("WirePath(%s) = %q, want %q", u, got, want)
+		}
+	}
+}

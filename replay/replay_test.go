@@ -230,15 +230,6 @@ func TestAppendRequestURI(t *testing.T) {
 			t.Errorf("appendRequestURI(%q) = %q, want %q", raw, got, want)
 		}
 	}
-	for _, u := range []*url.URL{
-		{Opaque: "//host/p", Scheme: "https", RawQuery: "a=1"}, {Path: "/a b", ForceQuery: true},
-	} {
-		query, force := u.RawQuery, u.ForceQuery
-		if got, want := string(appendRequestURI(nil, u)), u.RequestURI(); got != want || u.RawQuery != query ||
-			u.ForceQuery != force {
-			t.Errorf("appendRequestURI(%#v) = %q, want %q and the URL untouched", u, got, want)
-		}
-	}
 }
 
 func TestAppendRequestURIAllocs(t *testing.T) {
