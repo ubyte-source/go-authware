@@ -32,9 +32,9 @@ func NewSigner(key secret.Value) (*Signer, error) {
 	return &Signer{mac: mac, bodies: new(netguard.Digester)}, nil
 }
 
-// Sign refuses with [ErrInvalidHost] a host net/http would not send as it is, then
-// sets a timestamp, a crypto/rand nonce and the signature headers on r once it hashes
-// the body as the package comment states, failing with [ErrInvalidBody] on a bad one.
+// Sign refuses an invalid host with [ErrInvalidHost], then sets a timestamp, a
+// crypto/rand nonce and the signature headers on r once it hashes the body as the
+// package comment states, failing with [ErrInvalidBody] on a bad one.
 func (s *Signer) Sign(_ context.Context, r *http.Request) error {
 	if !netguard.SentAsIs(cmp.Or(r.Host, r.URL.Host)) {
 		return ErrInvalidHost

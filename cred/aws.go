@@ -136,7 +136,7 @@ func NewSigV4(cfg *SigV4Config) (Signer, error) {
 	return &sigV4{cfg: *cfg, s3Paths: s3Service(cfg.Service)}, nil
 }
 
-// Sign signs r at the current time. A missing host, or one net/http alters, fails with
+// Sign signs r at the current time. A missing or an invalid host fails with
 // ErrMissingHost or ErrInvalidHost before r changes; a body it hashes that fails to
 // read or close with ErrInvalidBody, and one over 1 MiB with it and ErrBodyTooLarge.
 func (s *sigV4) Sign(_ context.Context, r *http.Request) error {

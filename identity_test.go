@@ -294,7 +294,7 @@ func TestIdentityFromContext(t *testing.T) {
 // decode alike, an int64 wins over a float64, and anything else is JSON text.
 func FuzzDecodeClaimValue(f *testing.F) {
 	seeds := []string{`"hello"`, `"\ud800"`, `"\ufffd"`, "\"\ufffd\"", `123`, `-9.9`, `1e400`, `true`, jsonNull,
-		`{"a":1}`}
+		`{"a":1}`, longDate()}
 	for _, seed := range seeds {
 		f.Add(seed)
 	}
@@ -324,7 +324,7 @@ func referenceClaimValue(t *testing.T, raw string) any {
 		if n, err := v.Int64(); err == nil {
 			return n
 		}
-		if f, err := v.Float64(); err == nil {
+		if f, ok := nearestFloat(raw); ok {
 			return f
 		}
 		return raw

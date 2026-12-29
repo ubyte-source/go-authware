@@ -224,13 +224,13 @@ func wireAnswer(t *testing.T, h http.Handler, token string) checkAnswer {
 	}
 }
 
-// FuzzGateCheckHandler answers the check of a token of any subject and scope
-// at testUnix: an identity referenceClaims accepts arrives unchanged, and a
-// token it refuses is challenged and names nobody.
+// FuzzGateCheckHandler answers the check of a token of any subject and scope at
+// testUnix: the identity of one within tokenLimit that referenceClaims accepts
+// arrives unchanged, and any other token is challenged and names nobody.
 func FuzzGateCheckHandler(f *testing.F) {
 	for _, seed := range [][2]string{
 		{testUser, testReadW}, {" user", testRead}, {"a\tb", "a\tb"}, {testUser, "x\r\nadmin"}, {"caf\u00e9", ""},
-		{"", testRead}, {"user ", `a"b`}, {"a\nb", " "}, {"a\tb", testRead},
+		{"", testRead}, {"user ", `a"b`}, {"a\nb", " "}, {"a\tb", testRead}, {strings.Repeat("<", 2025), ""},
 	} {
 		f.Add(seed[0], seed[1])
 	}
@@ -239,9 +239,10 @@ func FuzzGateCheckHandler(f *testing.F) {
 		synctest.Test(t, func(t *testing.T) {
 			time.Sleep(time.Until(time.Unix(testUnix, 0)))
 			payload := mustJSON(t, claimsWith(map[string]any{claimSub: subject, claimScope: scope}))
-			got := wireAnswer(t, h, signRaw(t, algHS256, []byte(testLongSecret), `{"alg":"HS256"}`, payload))
+			token := signRaw(t, algHS256, []byte(testLongSecret), `{"alg":"HS256"}`, payload)
+			got := wireAnswer(t, h, token)
 			want := checkAnswer{status: http.StatusUnauthorized}
-			if c, err := referenceClaims(payload); err == nil {
+			if c, err := referenceClaims(payload); err == nil && len(token) <= tokenLimit {
 				want = checkAnswer{
 					subject: c.subject, scopeLine: strings.Join(c.scopes, " "), status: http.StatusOK,
 					subjectSent: true, scopesSent: len(c.scopes) > 0,

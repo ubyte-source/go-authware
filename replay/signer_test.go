@@ -10,6 +10,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -94,17 +95,21 @@ func TestSignerSignHeaderSlices(t *testing.T) {
 	}
 }
 
-// TestSignerSignRefusesAHostNetHTTPAlters pins that Sign refuses, before it sets a
-// header, a host net/http would send as punycode or as an empty Host.
+// TestSignerSignRefusesAHostNetHTTPAlters pins that Sign refuses, before it changes the
+// request, a host, or else a URL host, that net/http would send empty or convert to
+// punycode, even where it then cuts the punycode with the zone.
 func TestSignerSignRefusesAHostNetHTTPAlters(t *testing.T) {
 	t.Parallel()
 	s := newTestSigner(t)
-	for _, host := range []string{"b\u00fccher.example", " ", "[fe80::1%a b]", "[fe80::1%\u00e9]:80"} {
-		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://example.com/p", http.NoBody)
-		r.Host = host
-		if err := s.Sign(t.Context(), r); !errors.Is(err, ErrInvalidHost) || !errors.Is(err, ErrRejected) ||
-			len(r.Header) != 0 {
-			t.Errorf("Sign(host %q) = %v, header %v; want ErrInvalidHost and no header", host, err, r.Header)
+	for _, host := range []string{
+		"b\u00fccher.example", " ", "[fe80::1%a b]", "[fe80::1%en.\u00e9.]:80", "h.example:\u00e9",
+	} {
+		for _, r := range []*http.Request{{Host: host, URL: &url.URL{}}, {URL: &url.URL{Host: host}}} {
+			if err := s.Sign(t.Context(), r); !errors.Is(err, ErrInvalidHost) || !errors.Is(err, ErrRejected) ||
+				r.Header != nil {
+				t.Errorf("Sign(host %q, URL host %q) = %v, header %v; want ErrInvalidHost and no header",
+					r.Host, r.URL.Host, err, r.Header)
+			}
 		}
 	}
 }

@@ -234,8 +234,8 @@ func notAfter(raw string, malformed error, limit time.Time, fail error) error {
 	return nil
 }
 
-// numericDate decodes raw, a time claim, a JSON number from 0 to 2^53
-// seconds; any other value fails with malformed.
+// numericDate decodes raw, a time claim, a JSON number whose nearest float64 is
+// from 0 to 2^53 seconds; any other value fails with malformed.
 func numericDate(raw string, malformed error) (time.Time, error) {
 	v, ok := jsonfast.DecodeFloat64(raw)
 	if !ok || v < 0 || v > maxNumericDate {
