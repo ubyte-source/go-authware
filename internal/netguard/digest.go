@@ -28,8 +28,8 @@ type digestState struct {
 }
 
 // Digest returns the SHA-256 of the body of r, which has one: it streams a GetBody
-// copy, or reads r.Body into a replayable one, setting ContentLength, or http.NoBody on
-// failure. It fails with tooLarge past limit bytes or when a copy, read or close fails.
+// copy, or reads r.Body and holds the data in its place, or http.NoBody on failure. It
+// fails with tooLarge past limit bytes or when a copy, read or close fails.
 func (d *Digester) Digest(r *http.Request, limit int64, tooLarge error) ([sha256.Size]byte, error) {
 	st, ok := d.pool.Get().(*digestState)
 	if !ok {
@@ -52,9 +52,7 @@ func (st *digestState) write(r *http.Request, limit int64, tooLarge error) error
 			r.Body = http.NoBody
 			return err
 		}
-		r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil }
-		r.Body = io.NopCloser(bytes.NewReader(data))
-		r.ContentLength = int64(len(data))
+		hold(r, data)
 		_, _ = st.h.Write(data)
 		return nil
 	}
@@ -63,6 +61,20 @@ func (st *digestState) write(r *http.Request, limit int64, tooLarge error) error
 		return fmt.Errorf("copy body: %w", err)
 	}
 	return joinClose(st.stream(rc, limit, tooLarge), rc.Close())
+}
+
+// hold gives r data, all of its body, to send any number of times, and its length.
+// net/http sends a Trailer only after a body of unknown length, so with one r keeps the
+// ContentLength it has; 0 with a Body other than http.NoBody is unknown to it too.
+func hold(r *http.Request, data []byte) {
+	body := func() io.ReadCloser { return io.NopCloser(bytes.NewReader(data)) }
+	if len(r.Trailer) == 0 {
+		r.ContentLength = int64(len(data))
+		if len(data) == 0 {
+			body = func() io.ReadCloser { return http.NoBody }
+		}
+	}
+	r.Body, r.GetBody = body(), func() (io.ReadCloser, error) { return body(), nil }
 }
 
 // stream hashes src to the end through the chunk, failing with tooLarge once
