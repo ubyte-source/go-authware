@@ -110,8 +110,8 @@ func (g *Gate) Authenticate(r *http.Request) (*Identity, error) {
 }
 
 // Middleware passes authenticated requests to next, not nil, their Identity in the
-// context; others get the challenge of the mode, resource_metadata in an OAuth one, 403
-// in a mode without one, or 503 with Retry-After while the keys are unavailable.
+// context; others get the challenge of the mode, in an OAuth one with the metadata of
+// the path it receives, or 403 without one, or 503 with Retry-After without the keys.
 func (g *Gate) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		id, e := g.auth.authenticate(r)
@@ -284,13 +284,13 @@ func (g *Gate) deny(w http.ResponseWriter, r *http.Request, e *authError) {
 }
 
 // denyAt writes the challenge for e; OAuth challenges point at the metadata
-// of the escaped path pathOf reads from r, the bare metadata path for "" or
-// "/", read only for an OAuth challenge.
+// of the escaped path pathOf reads from r, the bare metadata path for "/" or
+// a path that does not start with it, read only for an OAuth challenge.
 func (g *Gate) denyAt(w http.ResponseWriter, r *http.Request, e *authError, pathOf func(*http.Request) string) {
 	metadataURL := ""
 	if g.auth.mode() == ModeOAuth && e.challenged() {
 		path := pathOf(r)
-		if path == pathRoot {
+		if path == pathRoot || !strings.HasPrefix(path, pathRoot) {
 			path = ""
 		}
 		metadataURL = g.origin.url(r, pathResourceMetadata, path)
@@ -309,7 +309,7 @@ func originalPath(r *http.Request) string {
 		return ""
 	}
 	u, err := url.ParseRequestURI(raw)
-	if err != nil || !strings.HasPrefix(u.Path, pathRoot) {
+	if err != nil {
 		return ""
 	}
 	return u.EscapedPath()
