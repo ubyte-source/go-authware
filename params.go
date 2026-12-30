@@ -62,7 +62,7 @@ func newParamPolicy(f *FacadeConfig, defaults []string) paramPolicy {
 
 // authorize returns the relayed parameters of an authorization request asking
 // for openid, offline_access and the requested scopes or, naming none, the
-// defaults; it reports false when a scope names another resource.
+// defaults; it reports false when a scope is malformed or names another resource.
 func (p *paramPolicy) authorize(vals url.Values) (url.Values, bool) {
 	requested := scopeTokens(vals.Get(oauthwire.ParamScope))
 	if len(requested) == 0 {
@@ -80,7 +80,7 @@ func (p *paramPolicy) authorize(vals url.Values) (url.Values, bool) {
 
 // token returns the upstream parameters of a token request: the relayed ones,
 // pinned, with the scope in upstream terms when there is one. It reports false
-// when a scope names another resource.
+// when a scope is malformed or names another resource.
 func (p *paramPolicy) token(vals url.Values) (url.Values, bool) {
 	up := p.allowlisted(vals, oauthwire.ParamGrantType, paramCode, paramRedirectURI, paramCodeVerifier,
 		oauthwire.ParamRefreshToken)
