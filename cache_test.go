@@ -3,6 +3,7 @@ package authware
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -18,6 +19,7 @@ type countingSource struct {
 	calls         atomic.Int32
 	markedFetches atomic.Int32
 	failing       atomic.Bool
+	takes         time.Duration
 }
 
 // The value of the third fetch, and the last value a stale cache serves.
@@ -32,6 +34,7 @@ func (s *countingSource) fetch(ctx context.Context, _ time.Time) (int32, error) 
 	}
 	n := s.calls.Add(1)
 	if s.failing.Load() {
+		time.Sleep(s.takes)
 		return 0, errUpstream
 	}
 	return n, nil
@@ -71,42 +74,48 @@ func TestCacheGet(t *testing.T) {
 	})
 }
 
+// TestCacheGetStale serves the last value for 24 h while refetches fail: each starts
+// 30s after the failure of the one before, however long that took.
 func TestCacheGetStale(t *testing.T) {
-	var src countingSource
-	c := newCountingCache(&src, defaultKeysCacheTTL)
-	runCacheSteps(t, c, &src, []cacheStep{{at: 0, result: 1, fetches: 1}})
-	src.failing.Store(true)
-	ttl, backoff := defaultKeysCacheTTL, fetchPause
-	runCacheSteps(t, c, &src, []cacheStep{
-		{at: ttl, result: 1, fetches: 2},
-		{at: ttl + backoff - time.Nanosecond, result: 1, fetches: 2},
-		{at: ttl + backoff, result: 1, fetches: 3},
-		{at: staleLimit - time.Nanosecond, result: 1, fetches: 4},
-		{at: staleLimit, want: errRetryBackoff, fetches: 4},
-		{at: staleLimit + backoff, want: errUpstream, fetches: 5},
-		{at: staleLimit + backoff + time.Second, want: errRetryBackoff, fetches: 5},
+	synctest.Test(t, func(t *testing.T) {
+		src := &countingSource{takes: 2 * fetchPause}
+		c := newCountingCache(src, defaultKeysCacheTTL)
+		runCacheSteps(t, c, src, []cacheStep{{at: 0, result: 1, fetches: 1}})
+		src.failing.Store(true)
+		ttl, backoff := defaultKeysCacheTTL, src.takes+fetchPause
+		runCacheSteps(t, c, src, []cacheStep{
+			{at: ttl, result: 1, fetches: 2},
+			{at: ttl + backoff - time.Nanosecond, result: 1, fetches: 2},
+			{at: ttl + backoff, result: 1, fetches: 3},
+			{at: staleLimit - time.Nanosecond, result: 1, fetches: 4},
+			{at: staleLimit, want: errRetryBackoff, fetches: 4},
+			{at: staleLimit + backoff, want: errUpstream, fetches: 5},
+			{at: staleLimit + backoff + time.Second, want: errRetryBackoff, fetches: 5},
+		})
+		src.failing.Store(false)
+		runCacheSteps(t, c, src, []cacheStep{{at: staleLimit + 2*backoff, result: 6, fetches: 6}})
 	})
-	src.failing.Store(false)
-	runCacheSteps(t, c, &src, []cacheStep{{at: staleLimit + 2*backoff, result: 6, fetches: 6}})
 }
 
 // TestCacheGetLongTTL serves a value younger than its TTL, though older than
 // staleLimit, while a failed forced refetch backs off, and nothing once expired.
 func TestCacheGetLongTTL(t *testing.T) {
-	var src countingSource
-	const ttl = 2 * staleLimit
-	c := newCountingCache(&src, ttl)
-	runCacheSteps(t, c, &src, []cacheStep{{at: 0, result: 1, fetches: 1}})
-	src.failing.Store(true)
-	var gap retry.Backoff
-	failed := time.Unix(testUnix, 0).Add(staleLimit + time.Second)
-	if v, err := c.force(t.Context(), failed, &gap); !errors.Is(err, errUpstream) || v != 0 {
-		t.Fatalf("force(failing) = %d, %v, want 0, errUpstream", v, err)
-	}
-	runCacheSteps(t, c, &src, []cacheStep{
-		{at: staleLimit + 2*time.Second, result: 1, fetches: 2},
-		{at: ttl - time.Nanosecond, result: 1, fetches: 2},
-		{at: ttl, want: errUpstream, fetches: 3},
+	synctest.Test(t, func(t *testing.T) {
+		var src countingSource
+		const ttl = 2 * staleLimit
+		c := newCountingCache(&src, ttl)
+		runCacheSteps(t, c, &src, []cacheStep{{at: 0, result: 1, fetches: 1}})
+		src.failing.Store(true)
+		var gap retry.Backoff
+		failed := time.Unix(testUnix, 0).Add(staleLimit + time.Second)
+		if v, err := c.force(t.Context(), failed, &gap); !errors.Is(err, errUpstream) || v != 0 {
+			t.Fatalf("force(failing) = %d, %v, want 0, errUpstream", v, err)
+		}
+		runCacheSteps(t, c, &src, []cacheStep{
+			{at: staleLimit + 2*time.Second, result: 1, fetches: 2},
+			{at: ttl - time.Nanosecond, result: 1, fetches: 2},
+			{at: ttl, want: errUpstream, fetches: 3},
+		})
 	})
 }
 
@@ -354,6 +363,30 @@ func TestCacheForceBackingOff(t *testing.T) {
 			t.Fatalf("force(backing off) = %v, want errRetryBackoff", err)
 		}
 	})
+}
+
+// TestCacheForcePausedFetch forces a refetch at now that a pause of the fetch itself
+// refuses: that is neither a failure nor a refetch, so the next force fetches at once.
+func TestCacheForcePausedFetch(t *testing.T) {
+	now := time.Unix(testUnix, 0)
+	var calls int32
+	c := &cache[int32]{ttl: time.Hour, timeout: time.Second}
+	c.fetch = func(_ context.Context, at time.Time) (int32, error) {
+		calls++
+		if !at.Equal(now) {
+			t.Errorf("fetch at %v, want %v", at, now)
+		}
+		if calls == 1 {
+			return 0, fmt.Errorf("test: %w", errRetryBackoff)
+		}
+		return calls, nil
+	}
+	c.snap.Store(&snapshot[int32]{fetched: now, value: 1})
+	var gap retry.Backoff
+	_, refused := c.force(t.Context(), now, &gap)
+	if v, err := c.force(t.Context(), now, &gap); !errors.Is(refused, errRetryBackoff) || err != nil || v != 2 {
+		t.Fatalf("force twice = %v, then %d, %v, want errRetryBackoff, then 2", refused, v, err)
+	}
 }
 
 // TestCacheForcedFetch runs a forced refetch: the refetch, not its creation,

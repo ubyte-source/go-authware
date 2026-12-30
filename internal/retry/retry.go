@@ -30,7 +30,7 @@ func (b *Backoff) Hold(until time.Time) {
 	b.until.Store(&until)
 }
 
-// Reset ends the pause after a call that succeeded.
+// Reset ends the pause.
 func (b *Backoff) Reset() {
 	b.until.Store(nil)
 }
