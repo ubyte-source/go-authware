@@ -61,8 +61,9 @@ func (c *AzureMSIConfig) target() (*url.URL, error) {
 	return &u, nil
 }
 
-// NewAzureMSI returns a TokenSource backed by the Azure instance metadata
-// service of a managed identity, or an error wrapping ErrInvalidConfig.
+// NewAzureMSI returns a TokenSource backed by the Azure instance metadata service of a
+// managed identity, or an error wrapping ErrInvalidConfig. Where HTTP_PROXY is set,
+// NO_PROXY must name the host of the service.
 func NewAzureMSI(cfg *AzureMSIConfig) (TokenSource, error) {
 	if cfg == nil {
 		return nil, errNilConfig

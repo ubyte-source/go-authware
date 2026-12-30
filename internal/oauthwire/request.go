@@ -8,8 +8,7 @@ import (
 	"strings"
 )
 
-// NewGetRequest builds a GET of a copy of u, which passed the outbound URL
-// policy.
+// NewGetRequest builds a GET of a copy of u, which its caller checked.
 func NewGetRequest(ctx context.Context, u *url.URL) *http.Request {
 	return newRequest(ctx, http.MethodGet, u)
 }

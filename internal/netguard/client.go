@@ -6,8 +6,8 @@ import (
 	"time"
 )
 
-// unlocated takes the Location off every answer that is not 2xx: http.Client would
-// follow that of a redirect, or fail with its text when it is no URL.
+// unlocated takes the Location off every answer from 300 on: http.Client would follow
+// that of a redirect, or fail with its text when it is no URL.
 type unlocated struct{ next http.RoundTripper }
 
 // RoundTrip returns the answer of next, a redirect without its Location.

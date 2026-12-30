@@ -1,5 +1,5 @@
-// Package netguard holds the outbound URL policy shared by every fetch the
-// module makes: [Check] accepts https URLs and plain http only toward a
+// Package netguard holds the outbound URL policy, which cred widens for cloud
+// metadata services: [Check] accepts https URLs and plain http only toward a
 // loopback host, and refuses userinfo in any form; [Client] derives a
 // [net/http.Client] that never follows redirects, so the policy checked on
 // the first URL is the policy of every request. Each caller passes the error

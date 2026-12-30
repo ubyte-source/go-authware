@@ -51,14 +51,15 @@ cloud metadata services. It defends against:
 
 ## Implemented Defenses
 
-- **Outbound URL policy.** Issuer, JWKS, discovered endpoints, facade
-  upstream and `cred` token and login URLs must be `https`, or `http` to
+- **Outbound URL policy.** An issuer that is fetched, JWKS, discovered endpoints,
+  facade upstream and `cred` token and login URLs must be `https`, or `http` to
   `localhost`, `127.0.0.0/8` or `::1`, and must not carry userinfo. Only
   `cred` cloud metadata endpoints may also be plain `http` to a link-local
   address or `metadata.google.internal`. Every outbound client is a copy of
   the configured one that refuses redirects, so the checked URL is the one
-  contacted. Error texts never echo a URL with its userinfo.
-  `CheckOutboundURL` applies the same policy to a service's own URLs.
+  contacted; where `HTTP_PROXY` is set, `NO_PROXY` must name the host of a
+  cloud metadata service. An error of the policy never echoes the URL it
+  refuses. `CheckOutboundURL` applies the same policy to a service's own URLs.
 - **Outbound signing.** `cred.NewTransport` sends no request that follows a
   redirect: the client that follows one gets `cred.ErrRedirect`, so neither the
   credential nor the body reaches the redirect's target.
