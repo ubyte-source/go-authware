@@ -143,10 +143,11 @@ func appendDERInteger(b, v []byte) []byte {
 
 type ecKey struct {
 	ecPub *ecdsa.PublicKey
-	crv   string
 }
 
-func (k *ecKey) fits(alg algorithm) bool { return alg.kind == kindEC && alg.curve == k.crv }
+func (k *ecKey) fits(alg algorithm) bool {
+	return alg.kind == kindEC && alg.curve == k.ecPub.Params().Name
+}
 
 // verify checks a fixed-length R||S signature.
 func (k *ecKey) verify(alg algorithm, input, sig, scratch []byte) bool {

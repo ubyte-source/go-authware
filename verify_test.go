@@ -38,9 +38,9 @@ func verifyCases(tb testing.TB) []verifyCase {
 	ed := mustEdKey(tb)
 	rsaPub, hmacPub := &rsaKey{rsaPub: &priv.PublicKey}, newHMACKey(mac)
 	return []verifyCase{
-		{algES256, ec256, &ecKey{ecPub: &ec256.PublicKey, crv: crvP256}},
-		{algES384, ec384, &ecKey{ecPub: &ec384.PublicKey, crv: crvP384}},
-		{algES512, ec521, &ecKey{ecPub: &ec521.PublicKey, crv: crvP521}},
+		{algES256, ec256, &ecKey{ecPub: &ec256.PublicKey}},
+		{algES384, ec384, &ecKey{ecPub: &ec384.PublicKey}},
+		{algES512, ec521, &ecKey{ecPub: &ec521.PublicKey}},
 		{algEdDSA, ed, &edKey{edPub: ed25519.PublicKey(ed[ed25519.SeedSize:])}},
 		{algHS256, mac, hmacPub}, {algHS384, mac, hmacPub}, {algHS512, mac, hmacPub},
 		{algRS256, priv, rsaPub}, {algRS384, priv, rsaPub}, {algRS512, priv, rsaPub},
@@ -114,7 +114,7 @@ func TestVerifySignatureUnfitKey(t *testing.T) {
 	}{
 		{newHMACKey(mac), algRS256, signInput(t, algHS256, mac, testInput)},
 		{&rsaKey{rsaPub: &priv.PublicKey}, algHS256, signInput(t, algRS256, priv, testInput)},
-		{&ecKey{ecPub: &p256.PublicKey, crv: crvP256}, algES384, onP256},
+		{&ecKey{ecPub: &p256.PublicKey}, algES384, onP256},
 		{&edKey{edPub: ed25519.PublicKey(ed[ed25519.SeedSize:])}, algHS256, signInput(t, algEdDSA, ed, testInput)},
 	}
 	for _, tc := range tests {
@@ -141,7 +141,7 @@ func TestVerificationKeyFits(t *testing.T) {
 			}
 		}
 	}
-	if (&ecKey{crv: crvEd25519}).fits(mustAlgorithm(t, algEdDSA)) {
+	if (&ecKey{ecPub: &ecdsa.PublicKey{Curve: elliptic.P256()}}).fits(mustAlgorithm(t, algEdDSA)) {
 		t.Error("fits(EC key on Ed25519, EdDSA) = true, want false")
 	}
 }
@@ -256,7 +256,7 @@ func TestRSAKeyVerifyScratch(t *testing.T) {
 
 func TestECKeyVerify(t *testing.T) {
 	k256, k521 := mustECKey(t, elliptic.P256()), mustECKey(t, elliptic.P521())
-	key256, key521 := &ecKey{ecPub: &k256.PublicKey, crv: crvP256}, &ecKey{ecPub: &k521.PublicKey, crv: crvP521}
+	key256, key521 := &ecKey{ecPub: &k256.PublicKey}, &ecKey{ecPub: &k521.PublicKey}
 	es256, es512 := mustAlgorithm(t, algES256), mustAlgorithm(t, algES512)
 	sum := sha256.Sum256([]byte(testInput))
 	der, err := ecdsa.SignASN1(rand.Reader, k256, sum[:])
@@ -294,7 +294,7 @@ func TestECKeyVerify(t *testing.T) {
 // in the caller's room and the DER signature of R||S after it.
 func TestECKeyVerifyScratch(t *testing.T) {
 	priv := mustECKey(t, elliptic.P256())
-	k, alg := &ecKey{ecPub: &priv.PublicKey, crv: crvP256}, mustAlgorithm(t, algES256)
+	k, alg := &ecKey{ecPub: &priv.PublicKey}, mustAlgorithm(t, algES256)
 	input, sig, room := []byte(testInput), signInput(t, algES256, priv, testInput), verifyRoom()
 	if len(sig) != 2*sizeP256 || !k.verify(alg, input, sig, room) {
 		t.Fatalf("verify(ES256 signature of %d bytes) = false, want true", len(sig))
