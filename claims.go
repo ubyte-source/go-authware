@@ -1,6 +1,7 @@
 package authware
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"time"
@@ -183,17 +184,14 @@ func (p *claimPolicy) checkIdentity(c *rawClaims) error {
 	return nil
 }
 
-// holdsString reports whether raw, a string or an array of strings, holds s,
-// compared without decoding; ok is false when raw is neither.
+// holdsString reports whether raw, a string or an array of strings, holds s; ok is
+// false when raw is neither.
 func holdsString(raw, s string) (found, ok bool) {
 	if jsonfast.KindOf(raw) == jsonfast.KindString {
 		return jsonfast.EqualString(raw, s), true
 	}
-	err := jsonfast.IterateArray(raw, func(elem string) error {
-		if jsonfast.KindOf(elem) != jsonfast.KindString {
-			return errMalformedClaims
-		}
-		found = found || jsonfast.EqualString(elem, s)
+	err := jsonfast.IterateStringArray(raw, func(elem string) error {
+		found = found || elem == s
 		return nil
 	})
 	return found && err == nil, err == nil
@@ -277,26 +275,36 @@ func (c *rawClaims) scopes() ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !scopeList(s) {
-			return nil, errScopeToken
-		}
-		return scopeTokens(s), nil
+		return listedScopes(s)
 	}
 	if c.scp == "" {
 		return nil, nil
 	}
+	if s, ok := jsonfast.DecodeString(c.scp); ok {
+		return listedScopes(s)
+	}
 	var tokens []string
-	err := scpStrings(c.scp, func(s string) error {
-		if !scopeList(s) {
-			return errScopeToken
-		}
-		tokens = append(tokens, scopeTokens(s)...)
-		return nil
+	err := jsonfast.IterateStringArray(c.scp, func(s string) error {
+		listed, err := listedScopes(s)
+		tokens = append(tokens, listed...)
+		return err
 	})
-	if err != nil {
-		return nil, err
+	switch {
+	case errors.Is(err, errScopeToken):
+		return nil, errScopeToken
+	case err != nil:
+		return nil, errScopeType
 	}
 	return tokens, nil
+}
+
+// listedScopes returns the tokens of s, or errScopeToken when s holds a field that is
+// no scope token.
+func listedScopes(s string) ([]string, error) {
+	if !scopeList(s) {
+		return nil, errScopeToken
+	}
+	return scopeTokens(s), nil
 }
 
 // claimString decodes raw, a claim that must be a string when present, or
@@ -310,25 +318,4 @@ func claimString(raw string, notString error) (string, error) {
 		return "", notString
 	}
 	return s, nil
-}
-
-// scpStrings calls fn with raw when it is a string, or with each element of
-// raw, an array of strings, each decoded, until fn fails, and returns that
-// failure; a raw or an element that is neither fails with errScopeType.
-func scpStrings(raw string, fn func(s string) error) error {
-	if s, ok := jsonfast.DecodeString(raw); ok {
-		return fn(s)
-	}
-	var failed error
-	walked := jsonfast.IterateArray(raw, func(elem string) error {
-		failed = errScopeType
-		if s, ok := jsonfast.DecodeString(elem); ok {
-			failed = fn(s)
-		}
-		return failed
-	})
-	if walked != nil && failed == nil {
-		return errScopeType
-	}
-	return failed
 }
