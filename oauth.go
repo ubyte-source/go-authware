@@ -292,14 +292,9 @@ func (a *oauthAuthenticator) tokenFailure(err error) *authError {
 
 // tokenText returns the client-safe text of the tokenError that err wraps.
 func tokenText(err error) string {
-	for _, class := range [...]tokenError{
-		errMalformedToken, errUnsupportedAlg, errTokenType, errMalformedClaims, errTokenTooLarge, errCriticalHeader,
-		errNoKey, errAmbiguousKey, errSignature, errIDToken, errIssuer, errAudience, errMissingExpiry,
-		errMissingSubject, errNotYetValid, errIssuedInFuture,
-	} {
-		if errors.Is(err, class) {
-			return string(class)
-		}
+	var class tokenError
+	if errors.As(err, &class) {
+		return string(class)
 	}
 	return "invalid token"
 }

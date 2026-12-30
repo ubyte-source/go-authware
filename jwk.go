@@ -241,15 +241,11 @@ func checkUse(value string) error {
 	return nil
 }
 
-// checkOps requires key_ops to be an array of strings holding verify,
-// compared without decoding.
+// checkOps requires key_ops to be an array of strings holding verify.
 func checkOps(value string) error {
 	verify := false
-	err := jsonfast.IterateArray(value, func(op string) error {
-		if jsonfast.KindOf(op) != jsonfast.KindString {
-			return errUnusableKey
-		}
-		verify = verify || jsonfast.EqualString(op, opVerify)
+	err := jsonfast.IterateStringArray(value, func(op string) error {
+		verify = verify || op == opVerify
 		return nil
 	})
 	switch {
