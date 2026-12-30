@@ -4,60 +4,26 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"math/big"
 	"net/http"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 )
 
-// escUnderscore is the JSON escape of '_'.
-const escUnderscore = `\` + "u005f"
-
-const jsonNull = "null"
-
 // errInvalid is the error the token tests pass for an invalid response.
 var errInvalid = errors.New("test: invalid token response")
 
-func TestParseTokenResponse(t *testing.T) {
-	t.Parallel()
-	body := ` {"access_token":"at` + escUnderscore + `1","token_type":"Bearer","refresh_token":"rt",
-		"id_token":"idt","scope":"a b","expires_in":3600,"ext":{"n":[1,{"x":null}]}}` + "\n"
-	var extra []string
-	got, err := ParseTokenResponse(body, errInvalid, func(name, _ string) error {
-		extra = append(extra, name)
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("ParseTokenResponse = %v, want a response", err)
-	}
-	want := TokenResponse{AccessToken: "at_1", TokenType: "Bearer", RefreshToken: "rt", ExpiresIn: time.Hour}
-	if got != want || strings.Join(extra, "|") != "id_token|scope|ext" {
-		t.Fatalf("got %+v with extra %q, want %+v with id_token, scope and ext", got, extra, want)
-	}
-}
-
-func TestParseTokenResponseEscapedKey(t *testing.T) {
-	t.Parallel()
-	got, err := ParseTokenResponse(`{"access`+escUnderscore+`token":"at","expires`+
-		escUnderscore+`in":"60"}`, errInvalid, nil)
-	if err != nil || got.AccessToken != "at" || got.ExpiresIn != time.Minute {
-		t.Fatalf("ParseTokenResponse = %+v, %v, want at expiring in 60s", got, err)
-	}
-}
-
 // Durations and sizes of the token tests: a day, the nanoseconds nearest to
-// 2^-12 s, a thousand, a nesting past the parser's bound, the base and
-// precision of the reference parse and the drift float64 seconds allow.
+// 2^-12 s, the base and precision of the reference parse and the drift float64
+// seconds allow.
 const (
 	day            = 24 * time.Hour
 	nearestNanos   = 244140
-	kilo           = 1000
-	jsonDepth      = 64
 	decimalBase    = 10
 	floatPrecision = 128
 	driftNanos     = 8
@@ -67,25 +33,19 @@ func TestParseExpiresIn(t *testing.T) {
 	t.Parallel()
 	const year = 365 * 24 * time.Hour
 	cases := map[string]time.Duration{
-		`3600`:               time.Hour,
 		`"3600"`:             time.Hour,
-		`3600.5`:             time.Hour + time.Second/2,
 		`86400.000244140625`: day + nearestNanos*time.Nanosecond,
 		jsonNull:             0,
-		`"1e3"`:              kilo * time.Second,
-		`1`:                  time.Second,
-		`0.5`:                time.Second / 2,
+		`0.05`:               time.Second / 20,
 		`1e-300`:             time.Nanosecond,
-		`1e-400`:             time.Nanosecond,
 		`"1E-400"`:           time.Nanosecond,
-		`1e-999999999999`:    time.Nanosecond,
 		`0.00001e-400`:       time.Nanosecond,
 		`31536000`:           year,
 		`31536001`:           year,
 		`1e300`:              year,
-		`"1e300"`:            year,
-		`1e400`:              year,
 		`"1e400"`:            year,
+
+		"36" + strings.Repeat("0", 62) + "e-60": time.Hour,
 	}
 	for raw, want := range cases {
 		got, err := parseExpiresIn(raw, errInvalid)
@@ -93,63 +53,52 @@ func TestParseExpiresIn(t *testing.T) {
 			t.Fatalf("parseExpiresIn(%s) = %v, %v; want %v", raw, got, err, want)
 		}
 	}
-	for _, raw := range []string{`"3600s"`, `" 3600"`, `""`, `true`, `[3600]`, `{}`, `"0x10"`,
-		`"+5"`, `"01"`, `"1."`, `"-"`, `"5 "`, `"Inf"`, `"NaN"`, `0`, `-0`, `"0"`, `-5`, `"-5"`, `-1e-300`,
-		`-1e400`, `"-1e400"`, `-1e-400`, `0.0`, `0e5`, `0E5`, `"0.000e-3"`, `0e999999999999`} {
+	const refused = "test: invalid token response: expires_in is not a positive number"
+	for _, raw := range []string{
+		`true`, `[3600]`, `{}`, `""`, `0`, `"0"`, `-0`, `0.0`, `0e5`, `0.0E5`, `"0.000e-3"`, `-5`, `"-5"`,
+		`-1e-400`, `"-1e400"`,
+	} {
 		got, err := parseExpiresIn(raw, errInvalid)
-		if !errors.Is(err, errInvalid) || got != 0 {
-			t.Fatalf("parseExpiresIn(%s) = %v, %v; want 0 and errInvalid", raw, got, err)
+		if !errors.Is(err, errInvalid) || err.Error() != refused || got != 0 {
+			t.Fatalf("parseExpiresIn(%s) = %v, %v; want 0 and %q", raw, got, err, refused)
 		}
 	}
 }
 
-func TestParseTokenResponseNullIsAbsent(t *testing.T) {
-	t.Parallel()
-	got, err := ParseTokenResponse(`{"access_token":"at","refresh_token":null,"expires_in":null}`, errInvalid, nil)
-	if err != nil || got.RefreshToken != "" || got.ExpiresIn != 0 {
-		t.Fatalf("ParseTokenResponse = %+v, %v, want the null members absent", got, err)
-	}
-}
-
+// TestParseTokenResponseRejects names the token that a response lacks, or gives as
+// null, and refuses a repeated member, though a nil extra ignores the others.
 func TestParseTokenResponseRejects(t *testing.T) {
 	t.Parallel()
-	for _, body := range []string{
-		``,
-		`   `,
-		`null`,
-		`"at"`,
-		`[{"access_token":"at"}]`,
-		`{"access_token":"at"`,
-		`{"access_token":"at",`,
-		`{"access_token":"at"} x`,
-		`{"access_token":"at"}{"access_token":"b"}`,
-		`{"access_token":"at",}`,
-		`{"access_token":"at" "scope":"a"}`,
-		`{"access_token":"at","ext":[1,,2]}`,
-		`{"access_token":"at","ext":tru}`,
-		`{"access_token":"a","access_token":"b"}`,
-		`{"access_token":"a","access` + escUnderscore + `token":"b"}`,
-		`{"access_token":"a","x":1,"x":2}`,
-		`{"access_token":"a","x":{"k":1,"k":2}}`,
-		`{"access_token":"a","x":[{"k_":1,"k` + escUnderscore + `":2}]}`,
-		`{"access_token":""}`,
-		`{"access_token":null}`,
-		`{"token_type":"Bearer"}`,
-		`{"access_token":42}`,
-		`{"access_token":"at","token_type":1}`,
-		`{"access_token":"at","refresh_token":{}}`,
-		`{"access_token":"at","expires_in":"soon"}`,
-		`{"access_token":"at","ext":` + strings.Repeat("[", jsonDepth) + strings.Repeat("]", jsonDepth) + `}`,
+	const shape, missing = "test: invalid token response", "test: invalid token response: missing access_token"
+	for body, want := range map[string]string{
+		`{"scope":"a"}`: missing, `{"access_token":null}`: missing,
+		`{"access_token":"a","x":1,"x":2}`: shape, `{"access_token":"a","scope":"b","scope":"c"}`: shape,
 	} {
-		got, err := ParseTokenResponse(body, errInvalid, nil)
-		if !errors.Is(err, errInvalid) || got != (TokenResponse{}) {
-			t.Fatalf("ParseTokenResponse(%q) = %+v, %v, want errInvalid", body, got, err)
+		if _, err := ParseTokenResponse(body, errInvalid, nil); err == nil || err.Error() != want {
+			t.Errorf("ParseTokenResponse(%s) = %v, want %q", body, err, want)
 		}
 	}
-	const want = "test: invalid token response: missing access_token"
-	_, err := ParseTokenResponse(`{"token_type":"Bearer"}`, errInvalid, nil)
-	if err == nil || !errors.Is(err, errInvalid) || err.Error() != want {
-		t.Fatalf("ParseTokenResponse without access_token = %v, want %q", err, want)
+}
+
+// TestParseTokenResponseCopies names the member that is no string, and copies the
+// others, so that no token holds the answer it came in.
+func TestParseTokenResponseCopies(t *testing.T) {
+	t.Parallel()
+	const want = "test: invalid token response: token_type is not a string"
+	if _, err := ParseTokenResponse(`{"access_token":"at","token_type":1}`, errInvalid, nil); err == nil ||
+		err.Error() != want {
+		t.Fatalf("ParseTokenResponse with a number as token_type = %v, want %q", err, want)
+	}
+	body := `{"access_token":"at","token_type":"Bearer","refresh_token":"rt"}`
+	got, err := ParseTokenResponse(body, errInvalid, nil)
+	if err != nil {
+		t.Fatalf("ParseTokenResponse = %v, want its members", err)
+	}
+	start := reflect.ValueOf(body).Pointer()
+	for _, s := range []string{got.AccessToken, got.TokenType, got.RefreshToken} {
+		if reflect.ValueOf(s).Pointer()-start < uintptr(len(body)) {
+			t.Errorf("member %q is a view of the answer, want a copy", s)
+		}
 	}
 }
 
@@ -167,34 +116,17 @@ func TestParseTokenResponseExtra(t *testing.T) {
 	}
 	got, err = ParseTokenResponse(`{"access_token":"at","ext":1}`, errInvalid,
 		func(_, _ string) error { return errNotOAuth })
-	if !errors.Is(err, errNotOAuth) || got != (TokenResponse{}) {
-		t.Fatalf("ParseTokenResponse with a failing extra = %+v, %v; want errNotOAuth", got, err)
-	}
-}
-
-func TestTokenResponseSet(t *testing.T) {
-	t.Parallel()
-	var r TokenResponse
-	if err := r.set("unknown", `{"any":1}`, errInvalid, nil); err != nil {
-		t.Fatalf("set(unknown) = %v, want nil", err)
-	}
-	if r != (TokenResponse{}) {
-		t.Fatalf("response after set(unknown) = %+v, want it unchanged", r)
-	}
-	unused := func(name, _ string) error { return fmt.Errorf("%w: extra got %s", errNotOAuth, name) }
-	if err := r.set(ParamRefreshToken, `"rt"`, errInvalid, unused); err != nil || r.RefreshToken != "rt" {
-		t.Fatalf("refresh_token = %q, %v; want rt without extra", r.RefreshToken, err)
-	}
-	if err := r.set(ParamScope, `"s"`, errInvalid, unused); !errors.Is(err, errNotOAuth) {
-		t.Fatalf("set(scope) = %v, want the scope handed to extra", err)
+	if !errors.Is(err, errNotOAuth) || err.Error() != errNotOAuth.Error() || got != (TokenResponse{}) {
+		t.Fatalf("ParseTokenResponse with a failing extra = %+v, %v; want errNotOAuth as it is", got, err)
 	}
 }
 
 func TestNumberText(t *testing.T) {
 	t.Parallel()
 	for raw, want := range map[string]string{
-		`"3600"`: "3600", `3600`: "3600", `"36\u0030\u0030"`: "3600", `"-1.5e3"`: "-1.5e3", `-0`: "-0",
+		`"3600"`: "3600", `3600`: "3600", `"36\u0030\u0030"`: "3600", `"-1.5E3"`: "-1.5E3", `1e3`: "1e3", `-0`: "-0",
 		`""`: "", jsonNull: "", `"\ud800"`: "", `" 5"`: "", `"5 "`: "", `"0x10"`: "", `true`: "", `"\"5\""`: "",
+		`"+5"`: "", `"01"`: "", `"1."`: "", `"5s"`: "", `"Inf"`: "", `"NaN"`: "", `"-"`: "",
 	} {
 		if got := NumberText(raw); got != want {
 			t.Errorf("NumberText(%s) = %q, want %q", raw, got, want)
@@ -261,6 +193,7 @@ func referenceTokenResponse(body string) (TokenResponse, bool) {
 }
 
 func FuzzParseTokenResponse(f *testing.F) {
+	const nesting = 32
 	for _, s := range []string{
 		`{"access_token":"at","token_type":"Bearer","expires_in":3600,"scope":"a b"}`,
 		`{"access_token":"at","expires_in":"1e3"}`, `{"access_token":"at","expires_in":-1e400}`,
@@ -269,9 +202,24 @@ func FuzzParseTokenResponse(f *testing.F) {
 		`{"access_token":"at","expires_in":"86400.000244140625"}`,
 		`{"access_token":"at","expires_in":" 5"}`, `{"access_token":"a\u0074","id_token":null}`,
 		`{"access_token":""}`, `{"access_token":"a","access_token":"b"}`, `{"scope":7}`, `[]`,
+		"{\n\"access_token\": \"at\",\n\"expires_in\": \"soon\"}", `{"access_token":"at","expires_in":"soon"}`,
+		"{\n\"access_token\": \"at\",\n\"x\": tru\n}\n", "{\n\"access_token\": \"at\",\n\"scope\": \"a\"\n}\n",
+		`{"access_token":"at","x":1,"x":2}`, `{"access_token":"at"}{"access_token":"b"}`, `"at"`,
+		`{"access_token":"at","x":tru}`, `{"access_token":"at","x":[1,,2]}`, `{"access_token":"at",`,
 		`{"access_token":"at","x":{"k":1,"k":2}}`, `{"access_token":"at","x":[{"k":{}},{"k":{"k":1}}]}`,
+		` {"access\u005ftoken":"at","refresh_token":"rt"} `, `{"access_token":"at","token_type":1}`,
+		`{"access_token":"at","refresh_token":null,"expires_in":null}`, `{"token_type":"Bearer"}`,
+		`{"access_token":"at","refresh_token":{}}`, `{"access_token":42}`, `{"access_token":null}`, "",
+		`{"access_token":"at"`, `{"access_token":"at",}`, `{"access_token":"at"} x`, `[{"access_token":"at"}]`,
+		`{"access_token":"at","x":` + strings.Repeat("[", nesting) + strings.Repeat("]", nesting) + `}`,
+		`{"access_token":` + oddJSON + `/","token_type":` + oddJSON + `=","refresh_token":` + oddJSON + `/"}`,
+		`{"access_token":` + oddJSON + `=","token_type":` + oddJSON + `/","refresh_token":` + oddJSON + `="}`,
 	} {
 		f.Add(s)
+	}
+	const full = `{"access_token":"at","token_type":"Bearer","expires_in":60,"refresh_token":"rt"}`
+	for _, body := range variations(f, full) {
+		f.Add(body)
 	}
 	f.Fuzz(checkParseTokenResponse)
 }
@@ -332,63 +280,33 @@ func referenceExtra(body string) []string {
 	return names
 }
 
+// TestNewTokenRequest builds a POST of the form, sent whole each time it is sent, and
+// leaves the endpoint and the form of the caller as they are.
 func TestNewTokenRequest(t *testing.T) {
 	t.Parallel()
-	endpoint := tokenURL()
+	const payload = "client_id=A+b&client_id=c&grant_type=refresh_token&scope=api%3A%2F%2Fapp%2F"
+	endpoint, form := tokenURL(), url.Values{ParamGrantType: {GrantRefreshToken}, ParamClientID: {"A b", "c"},
+		ParamScope: {"api://app/"}}
+	endpoint.RawQuery = "p=1"
+	target := *endpoint
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	req := NewTokenRequest(ctx, endpoint, url.Values{})
-	if req.Method != http.MethodPost || req.URL.String() != endpoint.String() || req.Context() != ctx ||
-		req.Header.Get("Authorization") != "" ||
-		req.Header.Get(headerContentType) != "application/x-www-form-urlencoded" ||
-		req.Header.Get("Accept") != "application/json" {
-		t.Fatalf("NewTokenRequest = %s %v %+v, want a form POST to %v without credentials", req.Method, req.URL,
-			req.Header, endpoint)
+	req := NewTokenRequest(ctx, endpoint, form)
+	want := &http.Request{Method: http.MethodPost, URL: &target, ContentLength: int64(len(payload)),
+		Header: http.Header{"Content-Type": {"application/x-www-form-urlencoded"}, "Accept": {"application/json"}}}
+	got := &http.Request{Method: req.Method, URL: req.URL, ContentLength: req.ContentLength, Header: req.Header,
+		Host: req.Host}
+	if !reflect.DeepEqual(got, want) || req.URL == endpoint || *endpoint != target || req.Context() != ctx ||
+		len(form) != 3 {
+		t.Fatalf("NewTokenRequest = %+v, want %+v to a copy of the endpoint", got, want)
 	}
-	req.URL.Path = "/elsewhere"
-	if endpoint.Path != tokenPath {
-		t.Fatalf("endpoint path after request rewrite = %q, want %s", endpoint.Path, tokenPath)
+	first, errFirst := req.GetBody()
+	second, errSecond := req.GetBody()
+	if errFirst != nil || errSecond != nil {
+		t.Fatalf("GetBody = %v, then %v, want the body again", errFirst, errSecond)
 	}
-}
-
-func TestNewTokenRequestReplayableBody(t *testing.T) {
-	t.Parallel()
-	endpoint := tokenURL()
-	form := url.Values{ParamGrantType: {GrantRefreshToken}, ParamClientID: {"app"}}
-	req := NewTokenRequest(t.Context(), endpoint, form)
-	first, err := io.ReadAll(req.Body)
-	if err != nil {
-		t.Fatalf("ReadAll = %v, want the body", err)
-	}
-	again, err := req.GetBody()
-	if err != nil {
-		t.Fatalf("GetBody = %v, want a copy", err)
-	}
-	second, err := io.ReadAll(again)
-	if err != nil {
-		t.Fatalf("ReadAll = %v, want the copy", err)
-	}
-	want := "client_id=app&grant_type=refresh_token"
-	if string(first) != want || string(second) != want || req.ContentLength != int64(len(want)) {
-		t.Fatalf("bodies %q and %q with length %d, want %q twice with its length", first, second, req.ContentLength,
-			want)
-	}
-}
-
-// TestNewTokenRequestEncodesForm sends the form as it is and leaves the
-// caller's form unchanged.
-func TestNewTokenRequestEncodesForm(t *testing.T) {
-	t.Parallel()
-	form := url.Values{ParamGrantType: {"client_credentials"}, ParamScope: {"a b"}}
-	req := NewTokenRequest(t.Context(), tokenURL(), form)
-	got, err := io.ReadAll(req.Body)
-	if err != nil {
-		t.Fatalf("ReadAll = %v, want the body", err)
-	}
-	if want := "grant_type=client_credentials&scope=a+b"; string(got) != want {
-		t.Fatalf("body = %q, want %q", got, want)
-	}
-	if len(form) != 2 {
-		t.Fatalf("caller form = %v, want it unchanged", form)
+	sent, err := io.ReadAll(io.MultiReader(req.Body, first, second))
+	if err != nil || string(sent) != strings.Repeat(payload, 3) {
+		t.Fatalf("body and its two copies = %q, %v, want %s each", sent, err, payload)
 	}
 }

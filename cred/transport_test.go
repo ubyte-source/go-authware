@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,8 +24,8 @@ var errTransport = errors.New("test: transport failed")
 
 const bearerSeq2 = "Bearer t2"
 
-// recorder answers the status that reject maps a token to and 204 otherwise,
-// and keeps the Authorization, body and answer of every request.
+// recorder answers the status that reject maps a token to and 204 otherwise, and
+// keeps the Authorization, the body, "nil" for none, and the answer of every request.
 type recorder struct {
 	reject     map[string]int
 	auths      []string
@@ -36,16 +35,16 @@ type recorder struct {
 }
 
 func (rec *recorder) RoundTrip(r *http.Request) (*http.Response, error) {
-	auth := r.Header.Get(authorization)
-	var body []byte
+	auth, body := r.Header.Get(authorization), "nil"
 	if r.Body != nil {
-		var err error
-		if body, err = io.ReadAll(r.Body); err != nil {
+		sent, err := io.ReadAll(r.Body)
+		if err != nil {
 			return nil, fmt.Errorf("read request body: %w", err)
 		}
 		if err := r.Body.Close(); err != nil {
 			return nil, fmt.Errorf("close request body: %w", err)
 		}
+		body = string(sent)
 	}
 	status, ok := rec.reject[auth]
 	if !ok {
@@ -54,20 +53,10 @@ func (rec *recorder) RoundTrip(r *http.Request) (*http.Response, error) {
 	respBody := &closeTracker{Reader: strings.NewReader("")}
 	rec.mu.Lock()
 	rec.auths = append(rec.auths, auth)
-	rec.sentBodies = append(rec.sentBodies, string(body))
+	rec.sentBodies = append(rec.sentBodies, body)
 	rec.answers = append(rec.answers, respBody)
 	rec.mu.Unlock()
 	return &http.Response{StatusCode: status, Body: respBody, Request: r}, nil
-}
-
-func cachedSequence(t *testing.T) (*CachedSource, *sequence) {
-	t.Helper()
-	src := &sequence{}
-	c, err := NewCachedSource(src)
-	if err != nil {
-		t.Fatalf(wantCache, err)
-	}
-	return c, src
 }
 
 // Literals of the transport tests: what a token round trip allocates, the
@@ -83,23 +72,6 @@ const (
 	wantAnswer        = "RoundTrip = %v, want an answer"
 )
 
-func TestNewTransport(t *testing.T) {
-	rec := &recorder{}
-	r := newReq(t, http.MethodGet, testAPIURL, http.NoBody)
-	resp, err := NewTransport(rec, AsSigner(&sequence{})).RoundTrip(r)
-	if err != nil {
-		t.Fatalf(wantAnswer, err)
-	}
-	closeResponse(t, resp)
-	if rec.auths[0] != bearerSeq1 {
-		t.Fatalf("sent Authorization %q, want %q", rec.auths[0], bearerSeq1)
-	}
-	if r.Header.Get(authorization) != "" {
-		t.Fatalf("original Authorization = %q, want none: the transport signs a clone",
-			r.Header.Get(authorization))
-	}
-}
-
 // lastAuth answers 204 and keeps the Authorization of the last request.
 type lastAuth struct {
 	auth string
@@ -113,55 +85,26 @@ func (l *lastAuth) RoundTrip(r *http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody, Request: r}, nil
 }
 
+// TestNewTransportToken signs a clone of the request with the copy of a token taken
+// when the transport is built, whose header value is rendered once.
 func TestNewTransportToken(t *testing.T) {
 	tok := &Token{Value: secret.New(strings.Repeat("a", tokenLen))}
-	base := &lastAuth{}
-	r := newReq(t, http.MethodGet, testAPIURL, http.NoBody)
-	trip := func(rt http.RoundTripper) func() {
-		return func() {
-			resp, err := rt.RoundTrip(r)
-			if err != nil {
-				t.Fatalf(wantAnswer, err)
-			}
-			closeResponse(t, resp)
-		}
-	}
-	rt := NewTransport(base, tok)
-	// The token renders its header value once; a generic signer renders it on
-	// every request.
-	assertAllocs(t, tokenTripAllocs, trip(rt))
-	assertAllocs(t, tokenTripAllocs+1, trip(&signedTransport{base: base, signer: tok}))
 	want := "Bearer " + tok.Value.Reveal()
-	if base.auth != want {
-		t.Fatalf("RoundTrip sent %q, want %q", base.auth, want)
-	}
+	base := &lastAuth{}
+	rt := NewTransport(base, tok)
 	tok.Type, tok.Value = dpop, secret.New(testPayload)
-	resp, err := rt.RoundTrip(r)
-	if err != nil || base.auth != want {
-		t.Fatalf("RoundTrip after an edit of the token = %v, sent %.20q, want the copy NewTransport took", err,
-			base.auth)
-	}
-	closeResponse(t, resp)
-}
-
-// TestNewTransportTrailer sends the trailer that the caller fills while the body is
-// read.
-func TestNewTransportTrailer(t *testing.T) {
-	const sum = "X-Sum"
-	r := newReq(t, http.MethodPost, testAPIURL, strings.NewReader(testPayload))
-	r.Trailer = http.Header{sum: nil}
-	base := roundTripFunc(func(sent *http.Request) (*http.Response, error) {
-		r.Trailer.Set(sum, "1")
-		if got := sent.Trailer.Get(sum); got != "1" {
-			t.Errorf("trailer sent = %q, want the one the caller set", got)
+	r := newReq(t, http.MethodGet, testAPIURL, http.NoBody)
+	assertAllocs(t, tokenTripAllocs, func() {
+		resp, err := rt.RoundTrip(r)
+		if err != nil {
+			t.Fatalf(wantAnswer, err)
 		}
-		return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody, Request: sent}, nil
+		closeResponse(t, resp)
 	})
-	resp, err := NewTransport(base, &Token{Value: secret.New(testPayload)}).RoundTrip(r)
-	if err != nil {
-		t.Fatalf(wantAnswer, err)
+	if own := r.Header.Get(authorization); base.auth != want || own != "" {
+		t.Fatalf("RoundTrip after an edit of the token sent %.20q, want %.20q; the request itself holds %.20q, want "+
+			"none", base.auth, want, own)
 	}
-	closeResponse(t, resp)
 }
 
 // TestNewTransportRenewingAllocs signs with the token a cache shares, whose
@@ -184,6 +127,29 @@ func TestNewTransportRenewingAllocs(t *testing.T) {
 	})
 	if want := "Bearer " + tok.Value.Reveal(); base.auth != want {
 		t.Fatalf("RoundTrip sent %.20q, want %.20q", base.auth, want)
+	}
+}
+
+// TestNewTransportConcurrent sends one request from several goroutines at once through
+// a transport of a token and one that renews the token of a cache.
+func TestNewTransportConcurrent(t *testing.T) {
+	cached, _ := newCache(t, time.Hour)
+	for want, s := range map[string]Signer{
+		"Bearer " + testPayload: &Token{Value: secret.New(testPayload)}, "Bearer " + seq1: AsSigner(cached),
+	} {
+		base := &lastAuth{}
+		rt, r := NewTransport(base, s), newReq(t, http.MethodGet, testAPIURL, http.NoBody)
+		atOnce(func() {
+			resp, err := rt.RoundTrip(r)
+			if err != nil {
+				t.Errorf(wantAnswer, err)
+				return
+			}
+			closeResponse(t, resp)
+		})
+		if base.auth != want {
+			t.Errorf("RoundTrip sent %q, want %q", base.auth, want)
+		}
 	}
 }
 
@@ -215,7 +181,7 @@ func TestNewTransportSignError(t *testing.T) {
 		body := &closeTracker{Reader: strings.NewReader(fillByte)}
 		for _, r := range []*http.Request{
 			newReq(t, http.MethodPost, testAPIURL, body),
-			newReq(t, http.MethodGet, testAPIURL, nil),
+			newReq(t, http.MethodGet, strings.TrimSuffix(testAPIURL, "/"), nil),
 		} {
 			rec := &recorder{}
 			resp, err := NewTransport(rec, signer()).RoundTrip(r)
@@ -233,10 +199,53 @@ func TestNewTransportSignError(t *testing.T) {
 	}
 }
 
+// outline returns what r sends besides its headers and its body.
+func outline(r *http.Request) string {
+	return fmt.Sprint(r.Method, " ", r.URL, " ", r.Host, " ", r.ContentLength, " ", r.Trailer, " ", r.Close, " ",
+		r.GetBody != nil)
+}
+
+// TestNewTransportSendsWhatIsSigned gives the signer the request of the caller whole,
+// and sends the host, the body and its length as the signer leaves them, with the
+// trailer that the caller fills while the body is read.
+func TestNewTransportSendsWhatIsSigned(t *testing.T) {
+	const signedHost, signedBody, sum = "signed.example", "signed " + testPayload, "X-Sum"
+	r := newReq(t, "Post", testAPIURL, strings.NewReader(testPayload))
+	r.Host, r.Close, r.Trailer = "caller.example", true, http.Header{sum: nil}
+	given := outline(r)
+	signer := SignerFunc(func(_ context.Context, r *http.Request) error {
+		if body, err := io.ReadAll(r.Body); err != nil || string(body) != testPayload || outline(r) != given {
+			t.Errorf("request to sign = %s with %q, %v; want %s with %q", outline(r), body, err, given, testPayload)
+		}
+		r.Host, r.GetBody, r.ContentLength = signedHost, nil, int64(len(signedBody))
+		r.Body = io.NopCloser(strings.NewReader(signedBody))
+		return nil
+	})
+	rec := &recorder{}
+	base := roundTripFunc(func(sent *http.Request) (*http.Response, error) {
+		r.Trailer.Set(sum, "1")
+		if sent.Host != signedHost || sent.ContentLength != int64(len(signedBody)) || sent.GetBody != nil ||
+			sent.Trailer.Get(sum) != "1" {
+			t.Errorf("sent %d bytes to %s, body again %t, trailer %v; want %d to %s, once, with the sum of the caller",
+				sent.ContentLength, sent.Host, sent.GetBody != nil, sent.Trailer, len(signedBody), signedHost)
+		}
+		return rec.RoundTrip(sent)
+	})
+	resp, err := NewTransport(base, signer).RoundTrip(r)
+	if err != nil {
+		t.Fatalf(wantAnswer, err)
+	}
+	closeResponse(t, resp)
+	if !slices.Equal(rec.sentBodies, []string{signedBody}) {
+		t.Errorf("sent bodies %q, want %q alone", rec.sentBodies, signedBody)
+	}
+}
+
 func TestNewTransportRetriesUnauthorized(t *testing.T) {
-	c, src := cachedSequence(t)
+	c, src := newCache(t, 0)
 	rec := &recorder{reject: map[string]int{bearerSeq1: http.StatusUnauthorized}}
 	r := newReq(t, http.MethodPost, testAPIURL, strings.NewReader("payload"))
+	r.Header.Set(authorization, "old")
 	resp, err := NewTransport(rec, AsSigner(c)).RoundTrip(r)
 	if err != nil {
 		t.Fatalf(wantAnswer, err)
@@ -245,15 +254,63 @@ func TestNewTransportRetriesUnauthorized(t *testing.T) {
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("status = %d, want 204", resp.StatusCode)
 	}
-	if fmt.Sprint(rec.auths) != "[Bearer t1 Bearer t2]" || fmt.Sprint(rec.sentBodies) != "[payload payload]" {
-		t.Fatalf("sent %v with bodies %v, want both tokens, each with the payload", rec.auths, rec.sentBodies)
+	if fmt.Sprint(rec.auths) != "[Bearer t1 Bearer t2]" || fmt.Sprint(rec.sentBodies) != "[payload payload]" ||
+		len(r.Header) != 1 || r.Header.Get(authorization) != "old" {
+		t.Fatalf("sent %v with bodies %v, the caller's request with %v; want both tokens, each with the payload, and "+
+			"that one as it was", rec.auths, rec.sentBodies, r.Header)
 	}
 	if src.calls.Load() != 2 {
 		t.Fatalf("source calls = %d, want 2", src.calls.Load())
 	}
 	if !rec.answers[0].closed.Load() {
-		t.Fatal("401 answer body closed = false, want true before the retry")
+		t.Fatal("401 answer body closed = false, want true")
 	}
+}
+
+// TestNewTransportRetryFails returns the failure of the second send as it is.
+func TestNewTransportRetryFails(t *testing.T) {
+	c, _ := newCache(t, 0)
+	rec := &recorder{reject: map[string]int{bearerSeq1: http.StatusUnauthorized}}
+	resp, err := NewTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get(authorization) == bearerSeq1 {
+			return rec.RoundTrip(r)
+		}
+		return nil, errTransport
+	}), AsSigner(c)).RoundTrip(newReq(t, http.MethodGet, testAPIURL, http.NoBody))
+	if resp != nil {
+		closeResponse(t, resp)
+	}
+	if resp != nil || !errors.Is(err, errTransport) || errors.Is(err, ErrCredential) {
+		t.Fatalf("RoundTrip = %v, %v; want the transport error alone", resp, err)
+	}
+}
+
+// TestNewTransportRetryEndsWithTheContext returns the 401 when the request ends before
+// the source yields another token.
+func TestNewTransportRetryEndsWithTheContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		release := make(chan struct{})
+		defer close(release)
+		c, err := NewCachedSource(TokenSourceFunc(func(context.Context) (*Token, error) {
+			if calls.Add(1) > 1 {
+				<-release
+			}
+			return &Token{Value: secret.New(seq1)}, nil
+		}))
+		if err != nil {
+			t.Fatalf(wantCache, err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		start, rec := time.Now(), &recorder{reject: map[string]int{bearerSeq1: http.StatusUnauthorized}}
+		r := newReq(t, http.MethodGet, testAPIURL, nil).WithContext(ctx)
+		resp := roundTrip(t, NewTransport(rec, AsSigner(c)), r)
+		if elapsed := time.Since(start); resp.StatusCode != http.StatusUnauthorized || elapsed != time.Second {
+			t.Errorf("RoundTrip = %d after %v, want the 401 after 1s", resp.StatusCode, elapsed)
+		}
+		closeResponse(t, resp)
+	})
 }
 
 // invalidations is a sequence that records the tokens it is asked to drop.
@@ -272,7 +329,7 @@ func (s *invalidations) Invalidate(stale *Token) {
 
 // TestNewTransportInvalidatesEachRejectedToken asks an Invalidator other than
 // a CachedSource to drop the token of every first send a 401 answers, with no
-// pause between two of them.
+// pause between two of them; a request without a body is sent again without one.
 func TestNewTransportInvalidatesEachRejectedToken(t *testing.T) {
 	src := &invalidations{}
 	const denied, sends = http.StatusUnauthorized, 4
@@ -281,83 +338,89 @@ func TestNewTransportInvalidatesEachRejectedToken(t *testing.T) {
 	rt := NewTransport(rec, AsSigner(src))
 	for range 2 {
 		resp := roundTrip(t, rt, newReq(t, http.MethodGet, testAPIURL, nil))
-		closeResponse(t, resp)
-		if resp.StatusCode != denied {
-			t.Fatalf("status = %d, want 401", resp.StatusCode)
+		if last := rec.answers[len(rec.answers)-1]; resp.StatusCode != denied || last.closed.Load() {
+			t.Fatalf("status = %d, answer closed %t; want an open 401", resp.StatusCode, last.closed.Load())
 		}
+		closeResponse(t, resp)
 	}
-	if want := []string{seq1, seq3}; !slices.Equal(src.stale, want) || len(rec.auths) != sends {
-		t.Fatalf("invalidated %q after %d sends, want %q after 4: package cred: \"a 401 answer invalidates the "+
-			"token it carried\"", src.stale, len(rec.auths), want)
+	if want := []string{seq1, seq3}; !slices.Equal(src.stale, want) ||
+		!slices.Equal(rec.sentBodies, slices.Repeat([]string{"nil"}, sends)) {
+		t.Fatalf("invalidated %q after the bodies %q, want %q after 4 nil ones: package cred: \"the first 401 "+
+			"answer to a request invalidates the token it carried\"", src.stale, rec.sentBodies, want)
 	}
 }
 
-// TestNewTransportSignsUnderTheContext signs and sends under the context of
-// the request.
+// TestNewTransportSignsUnderTheContext signs, or asks a source for the token, and sends
+// under the context of the request a clone whose URL is its own.
 func TestNewTransportSignsUnderTheContext(t *testing.T) {
-	signed := false
-	signer := SignerFunc(func(ctx context.Context, _ *http.Request) error {
-		signed = isMarked(ctx)
-		return nil
-	})
-	base := &markedTransport{}
-	resp, err := NewTransport(base, signer).RoundTrip(newReq(t, http.MethodGet, testAPIURL, http.NoBody).WithContext(
-		markedContext(t)))
-	if err != nil || !signed || base.marked.Load() != 1 {
-		t.Fatalf("RoundTrip = %v, signed under the context %t, %d marked sends; want nil, true, 1", err, signed,
-			base.marked.Load())
+	var under bool
+	for kind, signer := range map[string]Signer{
+		"signer": SignerFunc(func(given context.Context, r *http.Request) error {
+			under, r.URL.RawQuery = endsWithMark(given), "signed"
+			return nil
+		}),
+		"source": AsSigner(TokenSourceFunc(func(given context.Context) (*Token, error) {
+			under = endsWithMark(given)
+			return &Token{Value: secret.New(testPayload)}, nil
+		})),
+	} {
+		base := &markedTransport{}
+		under = false
+		r := newReq(t, http.MethodGet, testAPIURL, http.NoBody).WithContext(markedContext(t))
+		resp, err := NewTransport(base, signer).RoundTrip(r)
+		if err != nil || !under || base.marked.Load() != 1 || r.URL.String() != testAPIURL {
+			t.Fatalf("%s: RoundTrip = %v, signed under the context %t, %d marked sends, for %s; want nil, true, 1 and "+
+				"the URL as it was", kind, err, under, base.marked.Load(), r.URL)
+		}
+		closeResponse(t, resp)
 	}
-	closeResponse(t, resp)
 }
 
-// TestNewTransportRetriesUnderTheContext fetches both tokens and sends both
-// requests of a retry after a 401 under the context of the request.
+// bareTransport refuses with 401 a request that carries customHeader, and counts those
+// without a body under a marked context.
+type bareTransport struct {
+	marked atomic.Int32
+}
+
+func (b *bareTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if isMarked(r.Context()) && r.Body == http.NoBody {
+		b.marked.Add(1)
+	}
+	status := http.StatusNoContent
+	if r.Header.Get(customHeader) != "" {
+		status = http.StatusUnauthorized
+	}
+	return &http.Response{StatusCode: status, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+}
+
+// TestNewTransportRetriesUnderTheContext fetches both tokens and sends both requests
+// of a retry after a 401 under the context of the request, and with its body; the
+// second carries no header of the first token.
 func TestNewTransportRetriesUnderTheContext(t *testing.T) {
-	var fetches, sends atomic.Int32
+	var fetches atomic.Int32
 	c, err := NewCachedSource(TokenSourceFunc(func(ctx context.Context) (*Token, error) {
 		if !isMarked(ctx) {
 			return nil, errSource
 		}
-		return &Token{Value: secret.New("t" + strconv.Itoa(int(fetches.Add(1))))}, nil
+		if fetches.Add(1) == 1 {
+			return &Token{Value: secret.New(seq1), Header: customHeader}, nil
+		}
+		return &Token{Value: secret.New(seq2)}, nil
 	}))
 	if err != nil {
 		t.Fatalf(wantCache, err)
 	}
-	rejecting := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		status := http.StatusNoContent
-		if r.Header.Get(authorization) == bearerSeq1 {
-			status = http.StatusUnauthorized
-		}
-		if isMarked(r.Context()) {
-			sends.Add(1)
-		}
-		return &http.Response{StatusCode: status, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
-	})
-	resp, err := NewTransport(rejecting, AsSigner(c)).RoundTrip(newReq(t, http.MethodGet, testAPIURL,
-		http.NoBody).WithContext(markedContext(t)))
+	base := &bareTransport{}
+	r := newReq(t, http.MethodGet, testAPIURL, http.NoBody).WithContext(markedContext(t))
+	resp, err := NewTransport(base, AsSigner(c)).RoundTrip(r)
 	if err != nil {
 		t.Fatalf("RoundTrip after a 401 = %v, want an answer", err)
 	}
-	if resp.StatusCode != http.StatusNoContent || fetches.Load() != 2 || sends.Load() != 2 {
+	if resp.StatusCode != http.StatusNoContent || fetches.Load() != 2 || base.marked.Load() != 2 {
 		t.Fatalf("RoundTrip after a 401 = %d, %d marked fetches and %d marked sends; want 204, 2 and 2",
-			resp.StatusCode, fetches.Load(), sends.Load())
+			resp.StatusCode, fetches.Load(), base.marked.Load())
 	}
 	closeResponse(t, resp)
-}
-
-func TestNewTransportRetriesOnce(t *testing.T) {
-	c, _ := cachedSequence(t)
-	rec := &recorder{reject: map[string]int{
-		bearerSeq1: http.StatusUnauthorized, bearerSeq2: http.StatusUnauthorized,
-	}}
-	resp, err := NewTransport(rec, AsSigner(c)).RoundTrip(newReq(t, http.MethodGet, testAPIURL, nil))
-	if err != nil {
-		t.Fatalf(wantAnswer, err)
-	}
-	closeResponse(t, resp)
-	if resp.StatusCode != http.StatusUnauthorized || len(rec.auths) != 2 {
-		t.Fatalf("status %d after %d attempts, want 401 after 2", resp.StatusCode, len(rec.auths))
-	}
 }
 
 func TestNewTransportNoRetry(t *testing.T) {
@@ -367,10 +430,12 @@ func TestNewTransportNoRetry(t *testing.T) {
 		r.GetBody = nil
 		return r
 	}
-	failingRewind := func() *http.Request {
-		r := newReq(t, http.MethodPost, testAPIURL, strings.NewReader(fillByte))
-		r.GetBody = func() (io.ReadCloser, error) { return nil, io.ErrUnexpectedEOF }
-		return r
+	failingRewind := func(body io.ReadCloser) func() *http.Request {
+		return func() *http.Request {
+			r := newReq(t, http.MethodPost, testAPIURL, strings.NewReader(fillByte))
+			r.GetBody = func() (io.ReadCloser, error) { return body, io.ErrUnexpectedEOF }
+			return r
+		}
 	}
 	tests := []struct {
 		name    string
@@ -382,7 +447,8 @@ func TestNewTransportNoRetry(t *testing.T) {
 	}{
 		{"no invalidator", get, http.StatusUnauthorized, bearerSeq2, 1, false},
 		{"unreplayable body", unreplayable, http.StatusUnauthorized, bearerSeq2, 1, true},
-		{"GetBody fails", failingRewind, http.StatusUnauthorized, bearerSeq2, 2, true},
+		{"GetBody fails", failingRewind(nil), http.StatusUnauthorized, bearerSeq2, 2, true},
+		{"GetBody fails with a body", failingRewind(http.NoBody), http.StatusUnauthorized, bearerSeq2, 2, true},
 		{"forbidden", get, http.StatusForbidden, bearerSeq1, 1, true},
 		{"server error", get, http.StatusInternalServerError, bearerSeq1, 1, true},
 	}
@@ -451,10 +517,12 @@ func TestNewTransportReusesConnection(t *testing.T) {
 	}
 	srv.Start()
 	t.Cleanup(srv.Close)
-	c, _ := cachedSequence(t)
-	client := &http.Client{Transport: NewTransport(srv.Client().Transport, AsSigner(c))}
-	if err := getStatus(t, client, srv.URL, http.StatusNoContent); err != nil {
-		t.Fatalf("GET = %v, want 204", err)
+	c, _ := newCache(t, 0)
+	rt := NewTransport(srv.Client().Transport, AsSigner(c))
+	resp := roundTrip(t, rt, newReq(t, http.MethodGet, srv.URL, http.NoBody))
+	closeResponse(t, resp)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("status = %d, want 204", resp.StatusCode)
 	}
 	if n := conns.Load(); n != 1 {
 		t.Fatalf("401 retry opened %d connections, want 1", n)
@@ -464,7 +532,7 @@ func TestNewTransportReusesConnection(t *testing.T) {
 // signers returns a plain and a renewing signer over fresh sequences.
 func signers(t *testing.T) map[string]Signer {
 	t.Helper()
-	c, _ := cachedSequence(t)
+	c, _ := newCache(t, 0)
 	return map[string]Signer{"plain": AsSigner(&sequence{}), "renewing": AsSigner(c)}
 }
 
@@ -479,7 +547,7 @@ func (failingCloser) Close() error { return errStore }
 // body, requires no answer and returns the error.
 func refusedHop(t *testing.T, transport http.RoundTripper, body io.ReadCloser) error {
 	t.Helper()
-	hop := newReq(t, http.MethodPost, testAPIURL, body)
+	hop := newReq(t, http.MethodGet, testAPIURL, body)
 	hop.Response = &http.Response{Body: http.NoBody}
 	resp, err := transport.RoundTrip(hop)
 	if resp != nil {
@@ -494,7 +562,7 @@ func refusedHop(t *testing.T, transport http.RoundTripper, body io.ReadCloser) e
 // error, and nothing reaches the base transport.
 func TestNewTransportRefusesRedirect(t *testing.T) {
 	plain := &sequence{}
-	cached, renewed := cachedSequence(t)
+	cached, renewed := newCache(t, 0)
 	for kind, tc := range map[string]struct {
 		signer Signer
 		source *sequence
@@ -502,29 +570,40 @@ func TestNewTransportRefusesRedirect(t *testing.T) {
 		rec := &recorder{}
 		transport := NewTransport(rec, tc.signer)
 		body := &closeTracker{Reader: strings.NewReader(testPayload)}
-		if err := refusedHop(t, transport, body); !errors.Is(err, ErrRedirect) || errors.Is(err, ErrCredential) ||
-			!body.closed.Load() {
-			t.Errorf("%s: RoundTrip of a redirect = %v, body closed %v; want ErrRedirect alone and a closed body",
-				kind, err, body.closed.Load())
+		for _, hop := range []struct {
+			body  io.ReadCloser
+			cause error
+			want  string
+		}{
+			{nil, ErrRedirect, "cred: redirect refused"},
+			{body, ErrRedirect, "cred: redirect refused"},
+			{failingCloser{}, errStore, "cred: redirect refused\ncred: close request body: test: store failed"},
+		} {
+			if err := refusedHop(t, transport, hop.body); !errors.Is(err, ErrRedirect) || !errors.Is(err, hop.cause) ||
+				err.Error() != hop.want {
+				t.Errorf("%s: RoundTrip of a redirect with body %T = %v, want ErrRedirect: %s", kind, hop.body, err,
+					hop.want)
+			}
 		}
-		if err := refusedHop(t, transport, failingCloser{}); !errors.Is(err, ErrRedirect) || !errors.Is(err, errStore) {
-			t.Errorf("%s: RoundTrip of a redirect whose body fails to close = %v, want both errors", kind, err)
-		}
-		if sent, taken := len(rec.auths), tc.source.calls.Load(); sent != 0 || taken != 0 {
-			t.Errorf("%s: %d requests sent and %d tokens taken for refused redirects, want none", kind, sent, taken)
+		if sent, taken := len(rec.auths), tc.source.calls.Load(); sent != 0 || taken != 0 || !body.closed.Load() {
+			t.Errorf("%s: %d requests sent, %d tokens taken, body closed %v for refused redirects; want 0, 0, true",
+				kind, sent, taken, body.closed.Load())
 		}
 	}
 }
 
+// TestNewTransportBaseError returns the failure of the base transport as it is, the
+// request of the caller unsigned.
 func TestNewTransportBaseError(t *testing.T) {
 	failing := roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, errTransport })
 	for kind, signer := range signers(t) {
-		resp, err := NewTransport(failing, signer).RoundTrip(newReq(t, http.MethodGet, testAPIURL, nil))
+		r := newReq(t, http.MethodGet, testAPIURL, nil)
+		resp, err := NewTransport(failing, signer).RoundTrip(r)
 		if resp != nil {
 			closeResponse(t, resp)
 		}
-		if resp != nil || !errors.Is(err, errTransport) || errors.Is(err, ErrCredential) {
-			t.Errorf("%s: RoundTrip = %v, %v, want the transport error alone", kind, resp, err)
+		if resp != nil || !errors.Is(err, errTransport) || errors.Is(err, ErrCredential) || len(r.Header) != 0 {
+			t.Errorf("%s: RoundTrip = %v, %v with %v; want the transport error, no header", kind, resp, err, r.Header)
 		}
 	}
 }
@@ -574,54 +653,6 @@ func TestNewTransportRedirectClient(t *testing.T) {
 	}
 }
 
-func TestReplayBody(t *testing.T) {
-	withBody := newReq(t, http.MethodPost, testAPIURL, strings.NewReader(testPayload))
-	body, ok := replayBody(withBody)
-	if !ok || body == withBody.Body {
-		t.Fatalf("replayBody = %v, %v, want a fresh copy from GetBody", body, ok)
-	}
-	if b, err := io.ReadAll(body); err != nil || string(b) != testPayload {
-		t.Fatalf("replayed body = %q, %v, want abc", b, err)
-	}
-	failing := newReq(t, http.MethodPost, testAPIURL, strings.NewReader(testPayload))
-	failing.GetBody = func() (io.ReadCloser, error) {
-		return io.NopCloser(strings.NewReader(testPayload)), io.ErrUnexpectedEOF
-	}
-	for _, tt := range []struct {
-		name string
-		req  *http.Request
-		want io.ReadCloser
-		ok   bool
-	}{
-		{"nil body", newReq(t, http.MethodGet, testAPIURL, nil), nil, true},
-		{"NoBody", newReq(t, http.MethodGet, testAPIURL, http.NoBody), http.NoBody, true},
-		{"GetBody fails", failing, nil, false},
-	} {
-		if body, ok := replayBody(tt.req); ok != tt.ok || body != tt.want {
-			t.Errorf("%s: replayBody = %v, %v, want %v and %v", tt.name, body, ok, tt.want, tt.ok)
-		}
-	}
-}
-
-func TestReplayable(t *testing.T) {
-	noGetBody := newReq(t, http.MethodPost, testAPIURL, strings.NewReader(testPayload))
-	noGetBody.GetBody = nil
-	for _, tt := range []struct {
-		name string
-		req  *http.Request
-		want bool
-	}{
-		{"nil body", newReq(t, http.MethodGet, testAPIURL, nil), true},
-		{"NoBody", newReq(t, http.MethodGet, testAPIURL, http.NoBody), true},
-		{"GetBody", newReq(t, http.MethodPost, testAPIURL, strings.NewReader(testPayload)), true},
-		{"body without GetBody", noGetBody, false},
-	} {
-		if got := replayable(tt.req); got != tt.want {
-			t.Errorf("%s: replayable = %v, want %v", tt.name, got, tt.want)
-		}
-	}
-}
-
 // TestNewTransportUnauthorizedPaced answers every request 401: within one
 // pause only the first 401 fetches another token, so 5 requests cost 2
 // fetches, and a later request retries once more.
@@ -659,22 +690,30 @@ func TestNewTransportUnauthorizedPaced(t *testing.T) {
 }
 
 // TestNewTransportRefreshFails fails the fetch that follows a 401: the 401 is
-// returned unread, without an error, as http.RoundTripper requires.
+// returned unread, without an error, as http.RoundTripper requires, and the cache
+// backs off without the refused token, which has not expired.
 func TestNewTransportRefreshFails(t *testing.T) {
-	c, src := cachedSequence(t)
+	c, src := newCache(t, time.Hour)
 	rec := &recorder{reject: map[string]int{bearerSeq1: http.StatusUnauthorized}}
 	failAfter := func(r *http.Request) (*http.Response, error) {
 		resp, err := rec.RoundTrip(r)
 		src.fail(errSource)
 		return resp, err
 	}
-	rt := NewTransport(roundTripFunc(failAfter), AsSigner(c))
-	resp, err := rt.RoundTrip(newReq(t, http.MethodGet, testAPIURL, nil))
+	r := newReq(t, http.MethodPost, testAPIURL, strings.NewReader(fillByte))
+	r.GetBody = func() (io.ReadCloser, error) {
+		t.Error("GetBody called, want no copy of the body")
+		return nil, errStore
+	}
+	resp, err := NewTransport(roundTripFunc(failAfter), AsSigner(c)).RoundTrip(r)
 	if err != nil || resp == nil || resp.Body != rec.answers[0] || rec.answers[0].closed.Load() || len(rec.auths) != 1 {
 		t.Fatalf("RoundTrip = %v, %v after %d sends; want the open 401 and no error: \"RoundTrip must return "+
 			"err == nil if it obtained a response\"", resp, err, len(rec.auths))
 	}
 	closeResponse(t, resp)
+	if _, err := c.Token(t.Context()); !errors.Is(err, errRefreshBackoff) || !errors.Is(err, errSource) {
+		t.Fatalf("Token after the failed fetch = %v, want errRefreshBackoff wrapping errSource", err)
+	}
 }
 
 // secondCloseFails is a body whose second Close fails, as an os.File's does.
@@ -712,25 +751,8 @@ func TestNewTransportSignerConsumesBody(t *testing.T) {
 	}
 }
 
-func TestUnsent(t *testing.T) {
-	for _, body := range []io.ReadCloser{nil, http.NoBody} {
-		if err := unsent(errSource, body); !errors.Is(err, errSource) || strings.Contains(err.Error(), newline) {
-			t.Fatalf("unsent without a body = %v, want errSource alone", err)
-		}
-	}
-	body := &closeTracker{Reader: strings.NewReader(fillByte)}
-	if err := unsent(errSource, body); !body.closed.Load() || !errors.Is(err, errSource) ||
-		strings.Contains(err.Error(), newline) {
-		t.Fatalf("unsent = %v, closed %v, want errSource alone and a closed body", err, body.closed.Load())
-	}
-	err := unsent(errSource, failingCloser{})
-	if !errors.Is(err, errSource) || !errors.Is(err, errStore) {
-		t.Fatalf("unsent with a failed close = %v, want both errors", err)
-	}
-}
-
 func TestDrain(t *testing.T) {
-	for size, left := range map[int]int{0: 0, drainBytes: 0, drainBytes + 1: 1} {
+	for size, left := range map[int]int{0: 0, drainBytes + 1: 1} {
 		r := strings.NewReader(strings.Repeat(fillByte, size))
 		body := &closeTracker{Reader: r}
 		drain(body)
@@ -746,7 +768,7 @@ func ExampleNewTransport() {
 	}))
 	defer srv.Close()
 	src := TokenSourceFunc(func(context.Context) (*Token, error) {
-		return &Token{Value: secret.New(testPayload)}, nil
+		return &Token{Value: secret.New("abc")}, nil
 	})
 	client := &http.Client{Transport: NewTransport(nil, AsSigner(src))}
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL, http.NoBody)

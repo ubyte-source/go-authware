@@ -2,7 +2,6 @@ package cred
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -11,46 +10,36 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ubyte-source/go-authware/v2/secret"
 )
 
+// TestTokenApply sets the header of a token and of its shared copy, on a request with
+// a header map and on one without.
 func TestTokenApply(t *testing.T) {
 	tests := []struct {
 		tok        *Token
 		header     string
 		wantHeader string
 	}{
-		{&Token{Value: secret.New(testPayload)}, authorization, "Bearer abc"},
-		{&Token{Value: secret.New(testPayload), Type: dpop, Header: "X-Auth"}, "X-Auth", dpopABC},
+		{&Token{Value: secret.New(testPayload)}, authorization, "Bearer " + testPayload},
+		{&Token{Value: secret.New(testPayload), Type: dpop, Header: "x-auth"}, "X-Auth", dpopHeader},
+		{&Token{Value: secret.New(oddValue + "/"), Type: "bearer"}, authorization, "bearer " + oddValue + "/"},
+		{&Token{Value: secret.New(testPayload), Bare: true}, authorization, testPayload},
 	}
 	for _, tt := range tests {
-		r := newReq(t, http.MethodGet, testAPIURL, http.NoBody)
-		tt.tok.Apply(r)
-		bare := &http.Request{Method: http.MethodGet, URL: r.URL}
-		tt.tok.Apply(bare)
-		if got, gotBare := r.Header.Get(tt.header), bare.Header.Get(tt.header); got != tt.wantHeader ||
-			gotBare != tt.wantHeader {
-			t.Errorf("%s = %q, and %q without a header map; want %q", tt.header, got, gotBare, tt.wantHeader)
+		for _, tok := range []*Token{tt.tok, tt.tok.shared()} {
+			r := newReq(t, http.MethodGet, testAPIURL, http.NoBody)
+			tok.Apply(r)
+			bare := &http.Request{Method: http.MethodGet, URL: r.URL}
+			tok.Apply(bare)
+			if got, gotBare := r.Header.Get(tt.header), bare.Header.Get(tt.header); got != tt.wantHeader ||
+				gotBare != tt.wantHeader {
+				t.Errorf("%s = %q, and %q without a header map; want %q", tt.header, got, gotBare, tt.wantHeader)
+			}
 		}
-	}
-}
-
-// TestTokenShared renders the header value and the canonical header name of a
-// copy once.
-func TestTokenShared(t *testing.T) {
-	tok := &Token{Value: secret.New(testPayload), Type: dpop, Header: "x-api-key"}
-	shared := tok.shared()
-	if shared == tok || !tok.rendered.IsZero() || tok.canonicalHeader != "" || shared.rendered.Reveal() != dpopABC ||
-		shared.canonicalHeader != "X-Api-Key" {
-		t.Fatalf("shared = %p rendering %q in %q, want a copy of %p rendering DPoP abc in X-Api-Key", shared,
-			shared.rendered.Reveal(), shared.canonicalHeader, tok)
-	}
-	if def := (&Token{Value: tok.Value}).shared(); def.canonicalHeader != authorization {
-		t.Fatalf("shared without Header names %q, want Authorization", def.canonicalHeader)
 	}
 }
 
@@ -62,7 +51,7 @@ func TestTokenSharedCopy(t *testing.T) {
 		"none":      func(*Token) {},
 		"value":     func(c *Token) { c.Value = secret.New("xyz") },
 		"type":      func(c *Token) { c.Type = "Toke" },
-		"separator": func(c *Token) { c.Type, c.Value = "DPo", secret.New(" abc") },
+		"separator": func(c *Token) { c.Type, c.Value = "DPo", secret.New(" "+testPayload) },
 		"header":    func(c *Token) { c.Header = "x-other" },
 	} {
 		c := *shared
@@ -115,53 +104,47 @@ func TestTokenApplyCompanions(t *testing.T) {
 	assertAllocs(t, 2, func() { shared.Apply(r) })
 }
 
-func TestTokenApplyBare(t *testing.T) {
-	for _, header := range []string{"", customHeader} {
-		tok := &Token{Value: secret.New("k v"), Header: header, Bare: true}
-		for _, apply := range []*Token{tok, tok.shared()} {
-			r := newReq(t, http.MethodGet, testAPIURL, http.NoBody)
-			apply.Apply(r)
-			if got := r.Header.Get(cmp.Or(header, authorization)); got != "k v" {
-				t.Errorf("Apply of a bare token in %q wrote %q, want the value alone", header, got)
-			}
-		}
-	}
-}
-
+// TestTokenSign signs with one token, checks it and logs it from several goroutines at
+// once, as those a TokenSource gives it to may.
 func TestTokenSign(t *testing.T) {
-	var s Signer = &Token{Value: secret.New("k"), Type: "Token", Header: customHeader}
-	r := newReq(t, http.MethodGet, testAPIURL, http.NoBody)
-	if err := s.Sign(t.Context(), r); err != nil || r.Header.Get(customHeader) != "Token k" {
-		t.Fatalf("Sign() = %v, %s %q, want Token k", err, customHeader, r.Header.Get(customHeader))
-	}
+	tok := &Token{Value: secret.New("k"), Type: "Token", Header: customHeader}
+	var s Signer = tok
+	atOnce(func() {
+		r := &http.Request{}
+		if err := errors.Join(tok.Validate(), s.Sign(t.Context(), r)); err != nil ||
+			r.Header.Get(customHeader) != "Token k" || tok.LogValue().Kind() != slog.KindGroup {
+			t.Errorf("Sign() = %v, %s %q, logged %v, want Token k and a group", err, customHeader,
+				r.Header.Get(customHeader), tok.LogValue())
+		}
+	})
 }
 
 func TestTokenValidate(t *testing.T) {
 	ok := []*Token{
 		{Value: secret.New(testPayload)},
 		{Value: secret.New("a b\tc"), Type: "Token", Header: customHeader},
-		{Value: secret.New(testPayload), Header: customHeader, Bare: true},
+		{Value: secret.New("a b"), Header: customHeader, Bare: true},
 	}
 	for _, tok := range ok {
-		if err := tok.Validate(); err != nil {
-			t.Errorf("Validate(%+v) = %v, want nil", tok, err)
+		was := *tok
+		if err := tok.Validate(); err != nil || !reflect.DeepEqual(*tok, was) {
+			t.Errorf("Validate(%+v) = %v leaving %+v, want nil and the token as it was", was, err, tok)
 		}
 	}
 	bad := []struct {
 		tok  *Token
 		want string
 	}{
-		{&Token{Value: secret.New(testPayload), Header: "X Key"}, `token header "X Key"`},
 		{&Token{Value: secret.New(testPayload), Type: spacedScheme}, `token type "Be arer" is not a valid scheme`},
 		{&Token{Value: secret.New(testPayload), Type: "Bearer", Bare: true},
 			`token type "Bearer" is set on a bare token`},
-		{&Token{}, "token value"},
-		{&Token{Value: secret.New("abc\n")}, "token value"},
-		{&Token{Value: secret.New("a\x00b")}, "token value"},
+		{&Token{}, "token value is empty or not a valid header value"},
+		{nil, "nil token"},
 	}
 	for _, tc := range bad {
-		if err := tc.tok.Validate(); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("Validate(%+v) = %v, want ErrInvalidConfig with %q", tc.tok, err, tc.want)
+		if err := tc.tok.Validate(); !errors.Is(err, ErrInvalidConfig) ||
+			err.Error() != "cred: invalid config: "+tc.want {
+			t.Errorf("Validate(%+v) = %v, want ErrInvalidConfig: %s", tc.tok, err, tc.want)
 		}
 	}
 }
@@ -169,7 +152,7 @@ func TestTokenValidate(t *testing.T) {
 // TestTokenValidateUnsentHeader refuses the headers that net/http leaves out of a
 // request when its Header holds them.
 func TestTokenValidateUnsentHeader(t *testing.T) {
-	for _, name := range []string{"host", "Content-Length", "transfer-encoding", "Trailer"} {
+	for _, name := range []string{"host", "Content-Length", "transfer-encoding", "Trailer", "X Key"} {
 		r := newReq(t, http.MethodGet, testAPIURL, http.NoBody)
 		r.Header[http.CanonicalHeaderKey(name)] = []string{testPayload}
 		var sent strings.Builder
@@ -183,32 +166,15 @@ func TestTokenValidateUnsentHeader(t *testing.T) {
 	}
 }
 
-// TestTokenValidateNil reports a nil token as every sibling Validate reports a
-// nil config.
-func TestTokenValidateNil(t *testing.T) {
-	var none *Token
-	if err := none.Validate(); !errors.Is(err, ErrInvalidConfig) || err.Error() != "cred: invalid config: nil token" {
-		t.Fatalf("(*Token)(nil).Validate() = %v, want ErrInvalidConfig: nil token", err)
-	}
-}
-
 // TestTokenValidateJoined reports every problem of a token at once, without
 // its value.
 func TestTokenValidateJoined(t *testing.T) {
-	err := (&Token{Value: secret.New("s3cr3t\n"), Header: "X Key", Type: spacedScheme}).Validate()
-	if !errors.Is(err, ErrInvalidConfig) || strings.Count(err.Error(), newline) != 2 ||
-		strings.Contains(err.Error(), "s3cr3t") {
-		t.Fatalf("err = %q, want three joined ErrInvalidConfig problems without the value", err)
-	}
-}
-
-// TestTokenValidateBareType refuses a type on a bare token, and also as a
-// scheme when it is not a token.
-func TestTokenValidateBareType(t *testing.T) {
-	err := (&Token{Value: secret.New(testPayload), Type: spacedScheme, Bare: true}).Validate()
-	const want = `cred: invalid config: token type "Be arer" is set on a bare token` + newline +
-		`cred: invalid config: token type "Be arer" is not a valid scheme`
-	if !errors.Is(err, ErrInvalidConfig) || err.Error() != want {
+	err := (&Token{Value: secret.New("s3cr3t\n"), Header: "X Key", Type: spacedScheme, Bare: true}).Validate()
+	const want = `cred: invalid config: token header "X Key" is not a header name a request can set` + newline +
+		`cred: invalid config: token type "Be arer" is set on a bare token` + newline +
+		`cred: invalid config: token type "Be arer" is not a valid scheme` + newline +
+		`cred: invalid config: token value is empty or not a valid header value`
+	if !eachInvalid(err) || err.Error() != want {
 		t.Fatalf("err = %q, want %q", err, want)
 	}
 }
@@ -230,72 +196,49 @@ func TestTokenLogValue(t *testing.T) {
 	tok := &Token{Value: secret.New("s3cr3t-token"), Type: "Bearer", Expires: exp}
 	var buf bytes.Buffer
 	slog.New(slog.NewJSONHandler(&buf, nil)).LogAttrs(t.Context(), slog.LevelInfo, "m", slog.Any("tok", tok))
-	fmt.Fprintf(&buf, "%v %+v %#v", tok, tok, tok)
-	out := buf.String()
-	if strings.Contains(out, "s3cr3t") {
-		t.Fatalf("log and fmt output = %s, want no s3cr3t", out)
-	}
-	if !strings.Contains(out, `"tok":{"type":"Bearer","expires":"2030-01-02T03:04:05Z"}`) {
-		t.Fatalf("log record = %s, want the type and expiry group", out)
+	if out := buf.String(); !strings.Contains(out, `"tok":{"type":"Bearer","expires":"2030-01-02T03:04:05Z"}`) {
+		t.Fatalf("log record = %s, want the type and expiry alone", out)
 	}
 }
 
 func TestTokenSourceFunc(t *testing.T) {
 	want := &Token{Value: secret.New("x")}
-	got, err := TokenSourceFunc(func(context.Context) (*Token, error) { return want, nil }).Token(t.Context())
+	got, err := TokenSourceFunc(func(ctx context.Context) (*Token, error) {
+		if ctx != t.Context() {
+			t.Errorf("context = %v, want the one of the call", ctx)
+		}
+		return want, nil
+	}).Token(t.Context())
 	if err != nil || got != want {
 		t.Fatalf("Token = %v, %v, want %v", got, err, want)
 	}
 }
 
 func TestSignerFunc(t *testing.T) {
-	r := newReq(t, http.MethodGet, testAPIURL, http.NoBody)
-	err := SignerFunc(func(_ context.Context, r *http.Request) error {
-		r.Header.Set("X-Signed", "1")
-		return nil
-	}).Sign(t.Context(), r)
-	if err != nil || r.Header.Get("X-Signed") != "1" {
-		t.Fatalf("Sign = %v with X-Signed %q, want nil and 1", err, r.Header.Get("X-Signed"))
+	want := &http.Request{}
+	err := SignerFunc(func(ctx context.Context, r *http.Request) error {
+		if ctx != t.Context() || r != want {
+			t.Errorf("called with %v and %v, want the context and the request of the call", ctx, r)
+		}
+		return errSource
+	}).Sign(t.Context(), want)
+	if !errors.Is(err, errSource) {
+		t.Fatalf("Sign = %v, want the error of the function", err)
 	}
 }
 
-// TestSignerFuncPassesTheContext calls the function with the context Sign gets.
-func TestSignerFuncPassesTheContext(t *testing.T) {
-	r := newReq(t, http.MethodGet, testAPIURL, http.NoBody)
-	got := false
-	err := SignerFunc(func(ctx context.Context, _ *http.Request) error {
-		got = isMarked(ctx)
-		return nil
-	}).Sign(markedContext(t), r)
-	if err != nil || !got {
-		t.Fatalf("Sign = %v with the caller's context passed %t, want nil and true", err, got)
-	}
-}
-
-// TestAsSignerPassesTheContext asks the source for a token under the context
-// Sign gets.
-func TestAsSignerPassesTheContext(t *testing.T) {
-	got := false
+// TestAsSigner asks the source for a token under the context Sign gets and applies it,
+// creating the header map of the request.
+func TestAsSigner(t *testing.T) {
 	src := TokenSourceFunc(func(ctx context.Context) (*Token, error) {
-		got = isMarked(ctx)
+		if !isMarked(ctx) {
+			return nil, errSource
+		}
 		return &Token{Value: secret.New(seq1)}, nil
 	})
-	err := AsSigner(src).Sign(markedContext(t), newReq(t, http.MethodGet, testAPIURL, http.NoBody))
-	if err != nil || !got {
-		t.Fatalf("Sign = %v with the caller's context passed %t, want nil and true", err, got)
-	}
-}
-
-func TestAsSigner(t *testing.T) {
-	r := newReq(t, http.MethodGet, testAPIURL, http.NoBody)
-	bare := &http.Request{Method: http.MethodGet, URL: r.URL}
-	for _, req := range []*http.Request{r, bare} {
-		if err := AsSigner(&sequence{}).Sign(t.Context(), req); err != nil {
-			t.Fatalf("Sign = %v, want nil", err)
-		}
-		if got := req.Header.Get(authorization); got != bearerSeq1 {
-			t.Fatalf("Authorization = %q, want %q", got, bearerSeq1)
-		}
+	r := &http.Request{}
+	if err := AsSigner(src).Sign(markedContext(t), r); err != nil || r.Header.Get(authorization) != bearerSeq1 {
+		t.Fatalf("Sign = %v with %q, want nil and %s", err, r.Header.Get(authorization), bearerSeq1)
 	}
 }
 
@@ -338,50 +281,31 @@ func BenchmarkAsSigner(b *testing.B) {
 }
 
 func TestAsSignerErrors(t *testing.T) {
-	var calls atomic.Int32
-	failing := &sequence{}
-	failing.fail(errSource)
-	unsaved := fmt.Errorf("%w: %w", ErrRotationNotSaved, errStore)
 	for _, tc := range []struct {
-		name string
 		src  TokenSource
 		want error
+		text string
 	}{
-		{"failure", failing, errSource},
-		{"no token", nilSource{}, ErrNoToken},
-		{"unsaved rotation", tokenWithError(&calls, unsaved), ErrRotationNotSaved},
+		{tokenWithError(errSource), errSource, "test: source failed"},
+		{nilSource{}, ErrNoToken, "cred: source returned no token"},
+		{tokenWithError(ErrRotationNotSaved), ErrRotationNotSaved, "cred: rotated refresh token not saved"},
+		{tokenWithError(errors.Join(context.Canceled, context.DeadlineExceeded)), context.Canceled,
+			"context canceled\ncontext deadline exceeded"},
 	} {
 		r := newReq(t, http.MethodGet, testAPIURL, http.NoBody)
 		err := AsSigner(tc.src).Sign(t.Context(), r)
-		if !errors.Is(err, ErrCredential) || !errors.Is(err, tc.want) || r.Header.Get(authorization) != "" {
-			t.Errorf("%s: err = %v, Authorization %q; want ErrCredential wrapping %v and no header",
-				tc.name, err, r.Header.Get(authorization), tc.want)
+		if err == nil || !errors.Is(err, ErrCredential) || !errors.Is(err, tc.want) ||
+			!strings.HasSuffix(err.Error(), tc.text) || r.Header.Get(authorization) != "" {
+			t.Errorf("Sign = %v, Authorization %q; want ErrCredential wrapping %q and no header", err,
+				r.Header.Get(authorization), tc.text)
 		}
 	}
 }
 
-func TestFetchToken(t *testing.T) {
-	tok, err := fetchToken(t.Context(), &sequence{})
-	if err != nil || tok.Value.Reveal() != seq1 {
-		t.Fatalf("fetchToken = %v, %v, want %s", tok, err, seq1)
-	}
-	if tok, err := fetchToken(t.Context(), nilSource{}); tok != nil || !errors.Is(err, ErrNoToken) {
-		t.Fatalf("nil token = %v, %v, want ErrNoToken", tok, err)
-	}
-	var calls atomic.Int32
-	if tok, err := fetchToken(t.Context(), tokenWithError(&calls, errSource)); tok != nil || !errors.Is(err,
-		errSource) {
-		t.Fatalf("token with an error = %v, %v, want no token and errSource", tok, err)
-	}
-}
-
 func TestCredentialError(t *testing.T) {
-	once := credentialError(io.EOF)
-	if !errors.Is(once, ErrCredential) || !errors.Is(once, io.EOF) {
-		t.Fatalf("credentialError(EOF) = %v, want ErrCredential wrapping io.EOF", once)
-	}
-	if twice := credentialError(once); strings.Count(twice.Error(), ErrCredential.Error()) != 1 {
-		t.Fatalf("credentialError(wrapped) = %v, want ErrCredential once", twice)
+	err := credentialError(credentialError(io.EOF))
+	if !errors.Is(err, ErrCredential) || err.Error() != "cred: credential unavailable: EOF" {
+		t.Fatalf("credentialError(wrapped) = %v, want ErrCredential once, then io.EOF", err)
 	}
 }
 

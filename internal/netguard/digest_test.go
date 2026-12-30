@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"testing/iotest"
 )
@@ -21,26 +22,31 @@ func digest(body string) [sha256.Size]byte { return sha256.Sum256([]byte(body)) 
 // largeRepeats makes a 10 KB body of a digit run.
 const largeRepeats = 1000
 
+// TestDigesterDigestBuffers reads a body without GetBody, whatever size it declares,
+// into one that can be sent again and declares its own.
 func TestDigesterDigestBuffers(t *testing.T) {
 	t.Parallel()
 	var d Digester
-	original := &trackedBody{Reader: strings.NewReader(atLimit)}
-	r := outbound(t, original)
-	got, err := d.Digest(r, testLimit, errTooLarge)
-	if err != nil || got != digest(atLimit) || original.closes != 1 || r.ContentLength != testLimit {
-		t.Fatalf("Digest = %x, %v after %d closes, length %d, want the digest of 12345 after 1, length 5", got, err,
-			original.closes, r.ContentLength)
-	}
-	for _, read := range []func() (io.ReadCloser, error){
-		func() (io.ReadCloser, error) { return r.Body, nil },
-		r.GetBody, r.GetBody,
-	} {
-		rc, err := read()
-		if err != nil {
-			t.Fatalf("read = %v, want the body", err)
+	for _, declared := range []int64{0, 1, math.MaxInt64} {
+		original := &trackedBody{Reader: strings.NewReader(atLimit)}
+		r := outbound(t, original)
+		r.ContentLength = declared
+		got, err := d.Digest(r, testLimit, errTooLarge)
+		if err != nil || got != digest(atLimit) || original.closes != 1 || r.ContentLength != testLimit {
+			t.Fatalf("Digest = %x, %v after %d closes, length %d, want the digest of 12345 after 1, length 5", got, err,
+				original.closes, r.ContentLength)
 		}
-		if again, err := io.ReadAll(rc); err != nil || string(again) != atLimit {
-			t.Fatalf("replayed body = %q, %v, want 12345", again, err)
+		for _, read := range []func() (io.ReadCloser, error){
+			func() (io.ReadCloser, error) { return r.Body, nil },
+			r.GetBody, r.GetBody,
+		} {
+			rc, err := read()
+			if err != nil {
+				t.Fatalf("read = %v, want the body", err)
+			}
+			if again, err := io.ReadAll(rc); err != nil || string(again) != atLimit {
+				t.Fatalf("replayed body = %q, %v, want 12345", again, err)
+			}
 		}
 	}
 }
@@ -78,11 +84,14 @@ func TestDigesterDigestAllocs(t *testing.T) {
 	})
 }
 
-// TestDigestStateStream keeps no reference to the body in the scratch that outlives it.
+// TestDigestStateStream streams a body in chunks of 4 KiB and keeps no reference to it
+// in the scratch that outlives it.
 func TestDigestStateStream(t *testing.T) {
 	st := digestState{h: sha256.New()}
-	if err := st.stream(strings.NewReader(atLimit), testLimit, errTooLarge); err != nil || st.limited.R != nil {
-		t.Fatalf("stream = %v and holds %v, want nil and no body held", err, st.limited.R)
+	if err := st.stream(strings.NewReader(atLimit), testLimit, errTooLarge); err != nil || st.limited.R != nil ||
+		len(st.chunk) != 4<<10 {
+		t.Fatalf("stream = %v in chunks of %d and holds %v, want nil, 4096 and no body held", err, len(st.chunk),
+			st.limited.R)
 	}
 }
 
@@ -94,84 +103,80 @@ func TestDigesterDigestRejects(t *testing.T) {
 		r.GetBody = func() (io.ReadCloser, error) { return rc, err }
 		return r
 	}
-	for name, tc := range map[string]struct {
-		r    *http.Request
-		want error
+	over := func(err error) *trackedBody { return &trackedBody{Reader: strings.NewReader(pastLimit), err: err} }
+	one := func(err error) *trackedBody { return &trackedBody{Reader: strings.NewReader("1"), err: err} }
+	broken := io.NopCloser(io.MultiReader(strings.NewReader("1"), iotest.ErrReader(errSigner)))
+	for want, tc := range map[string]struct {
+		r     *http.Request
+		cause error
 	}{
-		"oversized body":    {outbound(t, strings.NewReader(pastLimit)), errTooLarge},
-		"oversized copy":    {copying(io.NopCloser(strings.NewReader(pastLimit)), nil), errTooLarge},
-		"GetBody failure":   {copying(nil, errCopy), errCopy},
-		"copy read failure": {copying(io.NopCloser(iotest.ErrReader(errRead)), nil), errRead},
+		"test: body too large":                                 {outbound(t, over(nil)), errTooLarge},
+		"test: body too large\nclose body: test: close failed": {copying(over(errClose), nil), errTooLarge},
+		"copy body: test: body copy failed":                    {copying(nil, errCopy), errCopy},
+		"read body: test: signed by ...":                       {copying(broken, nil), errSigner},
+		"close body: test: close failed":                       {outbound(t, one(errClose)), errClose},
 	} {
 		body := tc.r.Body
-		if got, err := d.Digest(tc.r, testLimit, errTooLarge); got != [sha256.Size]byte{} || !errors.Is(err, tc.want) {
-			t.Errorf("%s: Digest = %x, %v, want %v", name, got, err, tc.want)
+		got, err := d.Digest(tc.r, testLimit, errTooLarge)
+		if got != [sha256.Size]byte{} || !errors.Is(err, tc.cause) || err.Error() != want {
+			t.Errorf("Digest = %x, %v, want %s, wrapping the cause", got, err, want)
 		}
 		if consumed := tc.r.GetBody == nil; consumed && tc.r.Body != http.NoBody || !consumed && tc.r.Body != body {
-			t.Errorf("%s: body after Digest = %v, want http.NoBody once read and closed, else untouched", name,
+			t.Errorf("%s: body after Digest = %v, want http.NoBody once read and closed, else untouched", want,
 				tc.r.Body)
 		}
 	}
-	exact := copying(io.NopCloser(strings.NewReader(atLimit)), nil)
-	if got, err := d.Digest(exact, testLimit, errTooLarge); got != digest(atLimit) || err != nil {
-		t.Fatalf("copy at the limit = %x, %v, want its digest", got, err)
-	}
 }
 
-// TestDigesterDigestLargestLimit digests a buffered body, which declares a size
-// no memory holds, and a streamed copy whole under the largest limit, wireLimit.
-func TestDigesterDigestLargestLimit(t *testing.T) {
-	t.Parallel()
-	var d Digester
-	buffered := outbound(t, strings.NewReader(atLimit))
-	buffered.ContentLength = math.MaxInt64 - 1
-	streamed := outbound(t, strings.NewReader(atLimit))
-	streamed.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(atLimit)), nil }
-	for name, r := range map[string]*http.Request{"buffered": buffered, "streamed": streamed} {
-		if got, err := d.Digest(r, wireLimit, errTooLarge); got != digest(atLimit) || err != nil {
-			t.Errorf("%s: Digest(limit 1 MiB) = %x, %v, want the digest of 12345", name, got, err)
-		}
-	}
-}
-
-func TestDigesterDigestCloseFailure(t *testing.T) {
-	t.Parallel()
-	var d Digester
-	for name, r := range map[string]*http.Request{
-		"body": outbound(t, &trackedBody{Reader: strings.NewReader("1"), err: errClose}),
-		"copy": outbound(t, strings.NewReader("1")),
-	} {
-		if name == "copy" {
-			r.GetBody = func() (io.ReadCloser, error) {
-				return &trackedBody{Reader: strings.NewReader("1"), err: errClose},
-					nil
-			}
-		}
-		if got, err := d.Digest(r, testLimit, errTooLarge); got != [sha256.Size]byte{} || !errors.Is(err, errClose) {
-			t.Errorf("%s close failure = %x, %v, want errClose", name, got, err)
-		}
-	}
-}
-
+// TestDigesterDigestReuses digests each body for itself, also after one cut short.
 func TestDigesterDigestReuses(t *testing.T) {
 	t.Parallel()
 	var d Digester
 	for _, in := range []string{"first", "", "third"} {
 		r := outbound(t, strings.NewReader("x"))
 		r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(in)), nil }
-		if got, err := d.Digest(r, testLimit, errTooLarge); got != digest(in) || err != nil {
+		if got, err := d.Digest(r, wireLimit, errTooLarge); got != digest(in) || err != nil {
 			t.Fatalf("Digest(%q) after other bodies = %x, %v, want its own digest", in, got, err)
+		}
+		r.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(io.MultiReader(strings.NewReader("cut"), iotest.ErrReader(errSigner))), nil
+		}
+		if _, err := d.Digest(r, wireLimit, errTooLarge); !errors.Is(err, errSigner) {
+			t.Fatalf("Digest of a body cut short = %v, want the failure of its reader", err)
 		}
 	}
 }
 
-// pieces reads data at most size bytes at a time.
+// TestDigesterDigestOverlapping digests a body while the copy of another is opened, in
+// several goroutines at once: each gets its own digest.
+func TestDigesterDigestOverlapping(t *testing.T) {
+	t.Parallel()
+	var d Digester
+	check := func(body string, meanwhile func()) {
+		r := outbound(t, strings.NewReader("sent"))
+		r.GetBody = func() (io.ReadCloser, error) { meanwhile(); return io.NopCloser(strings.NewReader(body)), nil }
+		if got, err := d.Digest(r, testLimit, errTooLarge); err != nil || got != digest(body) {
+			t.Errorf("Digest(%s) = %x, %v, want its own digest", body, got, err)
+		}
+	}
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() { check("outer", func() { check("inner", func() {}) }) })
+	}
+	wg.Wait()
+}
+
+// pieces reads data at most size bytes at a time, each behind a read of nothing.
 type pieces struct {
-	data []byte
-	size int
+	data   []byte
+	size   int
+	paused bool
 }
 
 func (p *pieces) Read(b []byte) (int, error) {
+	if p.paused = !p.paused; p.paused {
+		return 0, nil
+	}
 	if len(p.data) == 0 {
 		return 0, io.EOF
 	}
@@ -180,24 +185,29 @@ func (p *pieces) Read(b []byte) (int, error) {
 	return n, nil
 }
 
-// seedChunk is the piece argument of a FuzzDigesterDigest seed: reads of piece+1 bytes.
-const seedChunk = 3
+// The body length of a FuzzDigesterDigest seed, past the 8 KiB read hint, and its piece
+// argument: reads of piece+1 bytes.
+const (
+	overHint  = 9000
+	seedChunk = 3
+)
 
 // FuzzDigesterDigest checks Digest against sha256.Sum256 under the limit and
-// errTooLarge above it, for a body copy read in pieces of every size and
-// for a body buffered without GetBody.
+// errTooLarge above it, for a body read in pieces of every size, from its copy or
+// buffered without GetBody.
 func FuzzDigesterDigest(f *testing.F) {
 	f.Add([]byte(atLimit), uint16(testLimit), byte(0), false)
 	f.Add([]byte(pastLimit), uint16(testLimit), byte(1), true)
 	f.Add([]byte(pastLimit), uint16(testLimit), byte(0), false)
+	f.Add([]byte(atLimit), uint16(testLimit), byte(0), true)
 	f.Add(bytes.Repeat([]byte("x"), overHint), uint16(overHint), byte(seedChunk), false)
 	f.Fuzz(func(t *testing.T, body []byte, limit uint16, piece byte, buffered bool) {
 		var d Digester
-		r := outbound(t, bytes.NewReader(body))
+		source := func() *pieces { return &pieces{data: body, size: int(piece) + 1} }
+		r := outbound(t, source())
+		r.ContentLength = int64(len(body))
 		if !buffered {
-			r.GetBody = func() (io.ReadCloser, error) {
-				return io.NopCloser(&pieces{data: body, size: int(piece) + 1}), nil
-			}
+			r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(source()), nil }
 		}
 		got, err := d.Digest(r, int64(limit), errTooLarge)
 		switch {

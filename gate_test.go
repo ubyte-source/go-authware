@@ -2,10 +2,14 @@ package authware
 
 import (
 	"bufio"
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -18,17 +22,19 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ubyte-source/go-authware/v2/internal/oauthwire"
 	"github.com/ubyte-source/go-authware/v2/secret"
 )
 
-// Literals of the gate tests: check headers, the endpoint mounted, the resource
-// member, a byte that spoils a credential, the allocations of refusals and of a
-// decoded token's text, and a token whose header is no base64url.
+// Literals of the gate tests: the check headers, the endpoint mounted, the resource
+// member, a byte that spoils a credential, the allocations of refusals and of a decoded
+// token's text, and a token whose header is no base64url.
 const (
 	headerSubject      = "X-Auth-Subject"
 	headerScopes       = "X-Auth-Scopes"
 	headerMethod       = "X-Auth-Method"
 	headerCacheControl = "Cache-Control"
+	testAPIOrigin      = "http://api.example"
 	testEndpoint       = "/mcp"
 	memberResource     = "resource"
 	wrongByte          = "x"
@@ -52,15 +58,22 @@ func oauthToken(tb testing.TB, scope string) string {
 	return signToken(tb, algHS256, []byte(testLongSecret), "", claims)
 }
 
-func staticConfigs() map[Mode]*Config {
-	long := secret.New(testLongSecret)
-	return map[Mode]*Config{
-		ModeNone:   {Mode: ModeNone},
-		ModeBearer: {Mode: ModeBearer, Bearer: BearerConfig{Token: long}},
-		ModeAPIKey: {Mode: ModeAPIKey, APIKey: APIKeyConfig{Key: long}},
-		ModeMTLS:   {Mode: ModeMTLS, MTLS: MTLSConfig{AllowedSubjects: []string{testCN}}},
-		ModeOAuth:  validOAuth(),
+// benchToken signs benchClaims of scope for the gate of benchOAuth.
+func benchToken(b *testing.B, scope string) string {
+	b.Helper()
+	return signToken(b, algHS256, []byte(testLongSecret), "", benchClaims(scope))
+}
+
+// realmConfig returns the valid Config of mode with realm.
+func realmConfig(t *testing.T, mode Mode, realm string) *Config {
+	t.Helper()
+	cfg := staticConfigs()[mode]
+	if cfg == nil {
+		t.Fatalf("staticConfigs()[%s] = nil, want a Config", mode)
+		return nil
 	}
+	cfg.Realm = realm
+	return cfg
 }
 
 func TestNew(t *testing.T) {
@@ -69,11 +82,12 @@ func TestNew(t *testing.T) {
 			t.Errorf("Mode() = %q, want %q", g.Mode(), mode)
 		}
 	}
-	if _, err := New(nil); !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("New(nil) = %v, want ErrInvalidConfig", err)
-	}
-	if _, err := New(&Config{}); !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("New(empty) = %v, want ErrInvalidConfig", err)
+	for name, cfg := range map[string]*Config{
+		"nil": nil, "no mode, a token set": {Bearer: BearerConfig{Token: secret.New(testLongSecret)}},
+	} {
+		if _, err := New(cfg); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("New(%s) = %v, want ErrInvalidConfig", name, err)
+		}
 	}
 }
 
@@ -87,67 +101,72 @@ func TestNewDoesNotAliasConfig(t *testing.T) {
 	}
 }
 
-func TestGateAuthenticate(t *testing.T) {
-	g := mustGate(t, staticConfigs()[ModeBearer])
-	r := newReq(t, http.MethodGet, pathRoot, http.NoBody)
-	r.Header.Set(headerAuthorization, "Bearer "+testLongSecret)
-	id, err := g.Authenticate(r)
-	if err != nil || id.Mode() != ModeBearer {
-		t.Fatalf("Authenticate = %v, %v, want a bearer identity", id, err)
-	}
-	r.Header.Set(headerAuthorization, "Bearer wrong")
-	if id, err = g.Authenticate(r); !errors.Is(err, ErrInvalidCredentials) || id != nil {
-		t.Fatalf("Authenticate(wrong token) = %v, %v, want ErrInvalidCredentials", id, err)
-	}
-}
+// testToolPath is a path below testEndpoint, past the 64 bytes that a cut might keep.
+const testToolPath = testEndpoint + "/Tools%22-of-a-name-past-the-64-bytes-that-a-cut-might-keep="
 
+// TestGateMiddlewareChallenges answers the challenge of each mode, which names the path
+// of the request, whatever its method, its X-Original-URI and its context are.
 func TestGateMiddlewareChallenges(t *testing.T) {
-	meta := "http://api.example/.well-known/oauth-protected-resource/mcp%22x"
+	const path = "/.well-known" + testToolPath + "/"
+	meta := `resource_metadata="` + testAPIOrigin + `/.well-known/oauth-protected-resource` + path + `"`
 	tests := []struct {
-		mode   Mode
-		status int
-		want   string
+		mode        Mode
+		status      int
+		credentials string
+		want        string
 	}{
-		{ModeBearer, http.StatusUnauthorized, `Bearer realm="restricted"`},
-		{ModeAPIKey, http.StatusUnauthorized, `ApiKey realm="restricted"`},
-		{ModeOAuth, http.StatusUnauthorized, `Bearer realm="restricted", resource_metadata="` + meta + `"`},
-		{ModeMTLS, http.StatusForbidden, ""},
+		{ModeBearer, http.StatusUnauthorized, "", `Bearer realm="%s"`},
+		{ModeBearer, http.StatusUnauthorized, "Bearer x",
+			`Bearer realm="%s", error="invalid_token", error_description="invalid bearer token"`},
+		{ModeAPIKey, http.StatusUnauthorized, "", `ApiKey realm="%s"`},
+		{ModeAPIKey, http.StatusUnauthorized, "ApiKey x", `ApiKey realm="%s"`},
+		{ModeOAuth, http.StatusUnauthorized, "", `Bearer realm="%s", ` + meta},
+		{ModeMTLS, http.StatusForbidden, "", ""},
 	}
 	for _, tc := range tests {
-		t.Run(string(tc.mode), func(t *testing.T) {
-			h := mustGate(t, staticConfigs()[tc.mode]).Middleware(http.HandlerFunc(func(http.ResponseWriter,
-				*http.Request) {
+		for method, realm := range map[string]string{http.MethodOptions: testRealm, http.MethodHead: ""} {
+			g := mustGate(t, realmConfig(t, tc.mode, realm))
+			h := g.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 				t.Fatal("next reached without credentials, want the challenge")
 			}))
-			w := httptest.NewRecorder()
-			h.ServeHTTP(w, newReq(t, http.MethodGet, "http://api.example/mcp%22x", http.NoBody))
-			got, body := w.Header().Values(headerChallenge), strings.ToLower(http.StatusText(tc.status))+"\n"
-			if w.Code != tc.status || strings.Join(got, "|") != tc.want || (tc.want == "") != (got == nil) ||
-				w.Body.String() != body {
-				t.Fatalf("Middleware = %d %q %q, want %d %q %q", w.Code, got, w.Body.String(), tc.status, tc.want, body)
+			r := newReq(t, method, testAPIOrigin+path+"?q=1", http.NoBody)
+			r.Header.Set(headerOriginalURI, testEndpoint)
+			if tc.credentials != "" {
+				r.Header.Set(headerAuthorization, tc.credentials)
 			}
-		})
+			w := serve(h, r.WithContext(WithIdentity(r.Context(), &Identity{})))
+			got, body := w.Header().Values(headerChallenge), strings.ToLower(http.StatusText(tc.status))+"\n"
+			want := strings.ReplaceAll(tc.want, "%s", cmp.Or(realm, "restricted"))
+			if w.Code != tc.status || strings.Join(got, "|") != want || (want == "") != (got == nil) ||
+				w.Body.String() != body {
+				t.Errorf("%s: Middleware of %s with %q = %d %q %q, want %d %q %q", tc.mode, method, tc.credentials,
+					w.Code, got, w.Body, tc.status, want, body)
+			}
+		}
 	}
 }
 
-// TestGateMiddlewareKeepsTheContext serves next under a child of the context
-// of the request.
+// TestGateMiddlewareKeepsTheContext serves next under a child of the context of the
+// request, which ends with it.
 func TestGateMiddlewareKeepsTheContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(marked(t))
+	defer cancel()
 	kept := false
 	h := mustGate(t, &Config{Mode: ModeNone}).Middleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		_, stored := IdentityFromContext(r.Context())
-		kept = stored && isMarked(r.Context())
+		cancel()
+		kept = stored && isMarked(r.Context()) && r.Context().Err() != nil
 	}))
-	h.ServeHTTP(httptest.NewRecorder(), newReq(t, http.MethodGet, pathRoot, http.NoBody).WithContext(marked(t)))
+	h.ServeHTTP(httptest.NewRecorder(), newReq(t, http.MethodGet, pathRoot, http.NoBody).WithContext(ctx))
 	if !kept {
-		t.Fatal("Middleware served a context without the caller's values, want them and the identity")
+		t.Fatal("Middleware served next outside the caller's context, want its values, its end and the identity")
 	}
 }
 
 // TestOriginalPathAllocs reads a request without X-Original-URI without
 // allocating.
 func TestOriginalPathAllocs(t *testing.T) {
-	r := newReq(t, http.MethodGet, pathRoot, http.NoBody)
+	r := newReq(t, http.MethodGet, testEndpoint, http.NoBody)
 	assertAllocs(t, 0, func() {
 		if got := originalPath(r); got != "" {
 			t.Fatalf("originalPath = %q, want empty", got)
@@ -155,61 +174,47 @@ func TestOriginalPathAllocs(t *testing.T) {
 	})
 }
 
+// TestGateMiddlewareStoresIdentity passes the identity of a token to next, and keeps
+// from it a token whose signature fails, which it challenges.
 func TestGateMiddlewareStoresIdentity(t *testing.T) {
 	g := mustGate(t, validOAuth())
 	var got *Identity
+	served := 0
 	h := g.Middleware(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		got, _ = IdentityFromContext(r.Context())
+		served++
 	}))
 	r := newReq(t, http.MethodGet, pathRoot, http.NoBody)
 	r.Header.Set(headerAuthorization, "Bearer "+oauthToken(t, testRead))
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if w.Code != http.StatusOK || got.Subject() != testUser || !got.HasScope(testRead) {
-		t.Fatalf("Middleware = %d with identity %+v, want 200 with %s granted %s", w.Code, got, testUser, testRead)
+	w := serve(h, r)
+	if _, held := IdentityFromContext(r.Context()); w.Code != http.StatusOK || got.Subject() != testUser ||
+		!got.HasScope(testRead) || held {
+		t.Fatalf("Middleware = %d with identity %+v, in the caller's request too %t; want 200 with %s granted %s in "+
+			"the request of next alone", w.Code, got, held, testUser, testRead)
 	}
 	r.Header.Set(headerAuthorization, "Bearer "+oauthToken(t, testRead)+wrongByte)
-	w = httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	want := `Bearer realm="restricted", error="invalid_token", error_description="invalid JWT signature", ` +
+	w = serve(h, r)
+	const want = `Bearer realm="restricted", error="invalid_token", error_description="invalid JWT signature", ` +
 		`resource_metadata="http://example.com/.well-known/oauth-protected-resource"`
-	if w.Code != http.StatusUnauthorized || w.Header().Get(headerChallenge) != want {
-		t.Fatalf("Middleware = %d %q, want 401 %q", w.Code, w.Header().Get(headerChallenge), want)
-	}
-}
-
-// TestGateMiddlewareRefusesTokenWithoutSubject challenges a signed token that
-// carries no sub, client_id or azp and keeps it from next.
-func TestGateMiddlewareRefusesTokenWithoutSubject(t *testing.T) {
-	h := mustGate(t, validOAuth()).Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-		t.Fatal("next reached by a token without a subject, want the challenge")
-	}))
-	claims := claimsWith(map[string]any{claimSub: nil, claimExp: time.Now().Add(time.Hour).Unix()})
-	r := newReq(t, http.MethodGet, pathRoot, http.NoBody)
-	r.Header.Set(headerAuthorization, "Bearer "+signToken(t, algHS256, []byte(testLongSecret), "", claims))
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	want := `Bearer realm="restricted", error="invalid_token", error_description="missing subject claim", ` +
-		`resource_metadata="http://example.com/.well-known/oauth-protected-resource"`
-	if w.Code != http.StatusUnauthorized || w.Header().Get(headerChallenge) != want {
-		t.Fatalf("Middleware = %d %q, want 401 %q", w.Code, w.Header().Get(headerChallenge), want)
+	if w.Code != http.StatusUnauthorized || w.Header().Get(headerChallenge) != want || served != 1 {
+		t.Fatalf("Middleware = %d %q after %d requests served; want 401 %q after 1", w.Code,
+			w.Header().Get(headerChallenge), served, want)
 	}
 }
 
 // checkAnswer is the answer of the check endpoint as a connection carries it:
-// the status, the subject and the scopes, and whether each header is sent.
+// the status, its caching, the subject and the scopes, and whether each is sent.
 type checkAnswer struct {
-	subject, scopeLine      string
-	status                  int
-	subjectSent, scopesSent bool
+	subject, scopeLine, cached string
+	status                     int
+	subjectSent, scopesSent    bool
 }
 
 // wireAnswer serves the check of token through h and returns its answer as
 // net/http writes the header to a connection and net/textproto reads it.
 func wireAnswer(t *testing.T, h http.Handler, token string) checkAnswer {
 	t.Helper()
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, bearerRequest(t, token))
+	w := serve(h, bearerRequest(t, token))
 	var wire strings.Builder
 	if err := w.Header().Write(&wire); err != nil {
 		t.Fatalf("Write = %v, want the header lines", err)
@@ -220,7 +225,7 @@ func wireAnswer(t *testing.T, h http.Handler, token string) checkAnswer {
 	}
 	return checkAnswer{
 		subject: hd.Get(headerSubject), scopeLine: hd.Get(headerScopes), status: w.Code,
-		subjectSent: hd[headerSubject] != nil, scopesSent: hd[headerScopes] != nil,
+		subjectSent: hd[headerSubject] != nil, scopesSent: hd[headerScopes] != nil, cached: hd.Get(headerCacheControl),
 	}
 }
 
@@ -229,8 +234,11 @@ func wireAnswer(t *testing.T, h http.Handler, token string) checkAnswer {
 // arrives unchanged, and any other token is challenged and names nobody.
 func FuzzGateCheckHandler(f *testing.F) {
 	for _, seed := range [][2]string{
-		{testUser, testReadW}, {" user", testRead}, {"a\tb", "a\tb"}, {testUser, "x\r\nadmin"}, {"caf\u00e9", ""},
-		{"", testRead}, {"user ", `a"b`}, {"a\nb", " "}, {"a\tb", testRead}, {strings.Repeat("<", 2025), ""},
+		{testUser, testReadW}, {" user", testRead}, {"a\tb", "a\tb"}, {testUser, "x\r\nadmin"},
+		{"user@example.com", testRead},
+		{"caf\u00e9 \u00a0", ""}, {"", testRead}, {"user ", `a"b`}, {"a\nb", " "}, {"a\tb", testRead},
+		{`q"uo\te`, "read:all !#[]~ urn:x:y https://api.example/a.b-c_d"},
+		{strings.Repeat("<", 2025), ""},
 	} {
 		f.Add(seed[0], seed[1])
 	}
@@ -241,11 +249,11 @@ func FuzzGateCheckHandler(f *testing.F) {
 			payload := mustJSON(t, claimsWith(map[string]any{claimSub: subject, claimScope: scope}))
 			token := signRaw(t, algHS256, []byte(testLongSecret), `{"alg":"HS256"}`, payload)
 			got := wireAnswer(t, h, token)
-			want := checkAnswer{status: http.StatusUnauthorized}
+			want := checkAnswer{status: http.StatusUnauthorized, cached: "no-store"}
 			if c, err := referenceClaims(payload); err == nil && len(token) <= tokenLimit {
 				want = checkAnswer{
 					subject: c.subject, scopeLine: strings.Join(c.scopes, " "), status: http.StatusOK,
-					subjectSent: true, scopesSent: len(c.scopes) > 0,
+					subjectSent: true, scopesSent: len(c.scopes) > 0, cached: "no-store",
 				}
 			}
 			if got != want {
@@ -256,87 +264,86 @@ func FuzzGateCheckHandler(f *testing.F) {
 }
 
 // TestGateKeysUnavailable answers, from Middleware and CheckHandler, 503 with
-// Retry-After and without a challenge while the keys are unavailable.
+// Retry-After and without a challenge to a token whose key is missing when the first
+// fetch or the refetch it forces fails, and while that failure backs off.
 func TestGateKeysUnavailable(t *testing.T) {
-	g := mustGate(t, unavailableKeys(t))
-	r := bearerRequest(t, signToken(t, algRS256, []byte(testLongSecret), "k", testClaims()))
-	if _, err := g.Authenticate(r); !errors.Is(err, ErrKeysUnavailable) {
-		t.Fatalf("Authenticate = %v, want ErrKeysUnavailable", err)
-	}
-	for name, h := range map[string]http.Handler{
-		"Middleware": g.Middleware(http.NotFoundHandler()), "CheckHandler": g.CheckHandler(),
-	} {
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
-		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "30" ||
-			w.Header().Get(headerChallenge) != "" || w.Body.String() != "service unavailable\n" {
-			t.Fatalf("%s = %d %v %q, want 503 with Retry-After 30 and no challenge", name, w.Code, w.Header(),
-				w.Body.String())
-		}
-	}
-}
-
-// TestGateMiddlewareKeyRefetchFails answers 503 with Retry-After to a token
-// whose key is missing when the refetch it forces fails, and while that
-// failure backs off.
-func TestGateMiddlewareKeyRefetchFails(t *testing.T) {
 	key := testRSAKey()
-	srv := newJWKSServer(t, jwksDocument(t, publicJWK(t, key, map[string]any{memberKid: "a"})))
-	h := mustGate(t, &Config{Mode: ModeOAuth, HTTPClient: srv.client(), OAuth: OAuthConfig{Issuer: testIssuerURL,
-		Audience: "a", JWKSURL: testJWKSURL}}).Middleware(http.NotFoundHandler())
 	claims := map[string]any{
 		claimIss: testIssuerURL, claimAud: "a", claimSub: testUser, claimExp: time.Now().Add(time.Hour).Unix(),
 	}
-	for _, st := range []struct {
-		kid   string
-		code  int
-		retry string
-	}{{"a", http.StatusNotFound, ""}, {"b", http.StatusServiceUnavailable, "30"},
-		{"b", http.StatusServiceUnavailable, "30"}} {
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, bearerRequest(t, signToken(t, algRS256, key, st.kid, claims)))
-		if w.Code != st.code || w.Header().Get("Retry-After") != st.retry {
-			t.Fatalf("Middleware(kid %s) = %d with Retry-After %q, want %d with %q", st.kid, w.Code,
-				w.Header().Get("Retry-After"), st.code, st.retry)
+	for _, fetched := range []bool{true, false} {
+		srv := newJWKSServer(t, jwksDocument(t, publicJWK(t, key, map[string]any{memberKid: "a"})))
+		g := mustGate(t, &Config{Mode: ModeOAuth, HTTPClient: srv.client(), OAuth: OAuthConfig{Issuer: testIssuerURL,
+			Audience: "a", JWKSURL: testJWKSURL}})
+		if fetched {
+			w := serve(g.Middleware(http.NotFoundHandler()),
+				bearerRequest(t, signToken(t, algRS256, key, "a", claims)))
+			if w.Code != http.StatusNotFound {
+				t.Fatalf("Middleware(kid a) = %d, want the 404 of next", w.Code)
+			}
 		}
 		srv.set(http.StatusServiceUnavailable, nil)
-	}
-	if n := srv.hits.Load(); n != 2 {
-		t.Fatalf("JWKS requests = %d, want 2: the first fetch and the one forced refetch", n)
-	}
-}
-
-func TestGateMiddlewarePublicURL(t *testing.T) {
-	cfg := validOAuth()
-	cfg.OAuth.PublicURL = testPublicURL
-	h := mustGate(t, cfg).Middleware(http.NotFoundHandler())
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, newReq(t, http.MethodGet, "http://internal:8080/mcp", http.NoBody))
-	want := `resource_metadata="https://public.example/.well-known/oauth-protected-resource/mcp"`
-	if !strings.HasSuffix(w.Header().Get(headerChallenge), want) {
-		t.Fatalf("challenge = %q, want the suffix %q", w.Header().Get(headerChallenge), want)
+		r := bearerRequest(t, signToken(t, algRS256, key, "b", claims))
+		for name, h := range map[string]http.Handler{
+			"Middleware": g.Middleware(http.NotFoundHandler()), "CheckHandler": g.CheckHandler(),
+		} {
+			for range 2 {
+				w := serve(h, r)
+				if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "30" ||
+					w.Header().Get(headerChallenge) != "" || w.Body.String() != "service unavailable\n" {
+					t.Fatalf("%s with keys fetched %t = %d %v %q, want 503 with Retry-After 30 and no challenge", name,
+						fetched, w.Code, w.Header(), w.Body.String())
+				}
+			}
+		}
 	}
 }
 
-// serveRequire runs Require(checks...) for a request carrying id.
+// TestGateMiddlewareNamesTheOrigin names the metadata on the public URL, and without
+// one on the host as the client wrote it and the scheme it used, forwarded only by a
+// proxy that is trusted.
+func TestGateMiddlewareNamesTheOrigin(t *testing.T) {
+	overTLS := newReq(t, http.MethodGet, "https://API.example/mcp", http.NoBody)
+	overTLS.TLS = &tls.ConnectionState{}
+	forwarding := newReq(t, http.MethodGet, "http://api.example/mcp", http.NoBody)
+	forwarding.Header.Set("X-Forwarded-Proto", "https")
+	for _, tc := range []struct {
+		r              *http.Request
+		public, origin string
+		trust          bool
+	}{
+		{newReq(t, http.MethodGet, "http://internal:8080/mcp", http.NoBody), testPublicURL, testPublicURL, false},
+		{overTLS, "", "https://API.example", false},
+		{forwarding, "", "http://api.example", false},
+		{forwarding, "", "https://api.example", true},
+	} {
+		cfg := validOAuth()
+		cfg.OAuth.PublicURL, cfg.OAuth.TrustForwardedProto = tc.public, tc.trust
+		w := serve(mustGate(t, cfg).Middleware(http.NotFoundHandler()), tc.r)
+		want := `resource_metadata="` + tc.origin + `/.well-known/oauth-protected-resource/mcp"`
+		if !strings.HasSuffix(w.Header().Get(headerChallenge), want) {
+			t.Errorf("challenge = %q, want the suffix %q", w.Header().Get(headerChallenge), want)
+		}
+	}
+}
+
+// serveRequire runs Require(checks...) for a request of any method, here OPTIONS,
+// carrying id.
 func serveRequire(t *testing.T, g *Gate, id *Identity, checks ...Capability) *httptest.ResponseRecorder {
 	t.Helper()
 	h := g.Require(checks...)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
-	r := newReq(t, http.MethodGet, "http://api.example/tool", http.NoBody)
+	r := newReq(t, http.MethodOptions, "http://api.example/tool", http.NoBody)
 	if id != nil {
 		r = r.WithContext(WithIdentity(r.Context(), id))
 	}
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	return w
+	return serve(h, r)
 }
 
 func TestGateRequire(t *testing.T) {
 	g := mustGate(t, validOAuth())
 	meta := `resource_metadata="http://api.example/.well-known/oauth-protected-resource/tool"`
-	unauthorized := `Bearer realm="restricted", ` + meta
 	id := scoped(testRead)
 	tests := []struct {
 		name   string
@@ -345,17 +352,18 @@ func TestGateRequire(t *testing.T) {
 		status int
 		header string
 	}{
-		{"no identity", nil, nil, http.StatusUnauthorized, unauthorized},
-		{"no identity with checks", nil, []Capability{HasAllScopes()}, http.StatusUnauthorized, unauthorized},
+		{"no identity", nil, []Capability{HasAllScopes(testRead)}, http.StatusUnauthorized,
+			`Bearer realm="restricted", ` + meta},
 		{"zero checks", id, nil, http.StatusNoContent, ""},
 		{"passing", id, []Capability{HasAllScopes(testRead), HasSubject(testUser)}, http.StatusNoContent, ""},
 		{"scope", id, []Capability{HasAllScopes(testRead), HasAllScopes(testRead, testWrite)}, http.StatusForbidden,
 			`Bearer realm="restricted", error="insufficient_scope", error_description="missing required scope", ` +
-				`scope="read write", ` + meta},
+				`scope="` + testReadW + `", ` + meta},
 		{"empty scope", id, []Capability{HasAllScopes("")}, http.StatusForbidden,
 			`Bearer realm="restricted", error="insufficient_scope", error_description="missing required scope", ` +
 				meta},
-		{"other", id, []Capability{HasSubject(testAdmin)}, http.StatusForbidden, ""},
+		{"other, then scope", id, []Capability{HasSubject(testAdmin), HasAllScopes(testWrite)}, http.StatusForbidden,
+			""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -412,31 +420,47 @@ func TestGateRequireCopiesChecks(t *testing.T) {
 	checks[0] = HasAllScopes(testAdmin)
 	h := mw(http.NotFoundHandler())
 	r := newReq(t, http.MethodGet, pathRoot, http.NoBody)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r.WithContext(WithIdentity(r.Context(), scoped(testRead))))
+	w := serve(h, r.WithContext(WithIdentity(r.Context(), scoped(testRead))))
 	if w.Code != http.StatusNotFound {
 		t.Fatalf("Require = %d, want 404 from next: the checks were copied", w.Code)
 	}
 }
 
+// TestGateRequireStaticModes denies with the challenge of its own gate, even once a
+// gate of another realm requires the same Capability.
 func TestGateRequireStaticModes(t *testing.T) {
-	g := mustGate(t, staticConfigs()[ModeBearer])
-	h := g.Require(HasAllScopes(testWrite))(http.NotFoundHandler())
+	write := HasAllScopes(testWrite)
+	h := mustGate(t, staticConfigs()[ModeBearer]).Require(write)(http.NotFoundHandler())
+	mustGate(t, realmConfig(t, ModeBearer, "other")).Require(write)
 	r := newReq(t, http.MethodGet, pathRoot, http.NoBody)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r.WithContext(WithIdentity(r.Context(), scoped(testRead))))
+	w := serve(h, r.WithContext(WithIdentity(r.Context(), scoped(testRead))))
 	want := `Bearer realm="restricted", error="insufficient_scope", ` +
-		`error_description="missing required scope", scope="write"`
+		`error_description="missing required scope", scope="` + testWrite + `"`
 	if w.Code != http.StatusForbidden || w.Header().Get(headerChallenge) != want ||
 		w.Body.String() != "forbidden\n" {
 		t.Fatalf("Require = %d %q %q, want 403 %q", w.Code, w.Header().Get(headerChallenge), w.Body.String(), want)
 	}
-	for _, mode := range []Mode{ModeNone, ModeMTLS} {
-		h := mustGate(t, staticConfigs()[mode]).Require()(http.NotFoundHandler())
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, newReq(t, http.MethodGet, pathRoot, http.NoBody))
+}
+
+// TestGateRequireWithoutChallenge denies without a challenge what no credential of the
+// mode would change, and serves an identity when nothing more is required.
+func TestGateRequireWithoutChallenge(t *testing.T) {
+	for mode, check := range map[Mode]Capability{
+		ModeBearer: HasSubject(testAdmin), ModeAPIKey: HasAllScopes(testWrite),
+	} {
+		g := mustGate(t, staticConfigs()[mode])
+		if w := serveRequire(t, g, scoped()); w.Code != http.StatusNoContent {
+			t.Errorf("Require() of an identity in %s = %d, want it served", mode, w.Code)
+		}
+		w := serveRequire(t, g, scoped(), check)
 		if w.Code != http.StatusForbidden || w.Header().Values(headerChallenge) != nil {
-			t.Errorf("Require without an identity in %s = %d %v, want 403 without a challenge", mode, w.Code,
+			t.Errorf("Require in %s = %d %v, want 403 without a challenge", mode, w.Code, w.Header())
+		}
+	}
+	for _, cfg := range []*Config{{Mode: ModeNone}, staticConfigs()[ModeMTLS]} {
+		w := serveRequire(t, mustGate(t, cfg), nil)
+		if w.Code != http.StatusForbidden || w.Header().Values(headerChallenge) != nil {
+			t.Errorf("Require without an identity in %s = %d %v, want 403 without a challenge", cfg.Mode, w.Code,
 				w.Header())
 		}
 	}
@@ -446,67 +470,18 @@ func TestGateCheckHandler(t *testing.T) {
 	const subject = "svc one"
 	g := mustGate(t, &Config{Mode: ModeMTLS, MTLS: MTLSConfig{AllowedSubjects: []string{subject}}})
 	h := g.CheckHandler()
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, verifiedMTLSRequest(t, testCert(subject)))
+	w := serve(h, verifiedMTLSRequest(t, testCert(subject)))
 	hd := w.Header()
 	if w.Code != http.StatusOK || hd.Get(headerCacheControl) != "no-store" || hd.Get(headerSubject) != subject ||
 		hd.Get(headerMethod) != "mtls" || hd.Values(headerScopes) != nil {
 		t.Fatalf("CheckHandler = %d %v, want 200 no-store with the subject %s and no scopes", w.Code, hd, subject)
 	}
-	w = httptest.NewRecorder()
-	h.ServeHTTP(w, newReq(t, http.MethodGet, pathRoot, http.NoBody))
+	bare := newReq(t, http.MethodOptions, pathRoot, http.NoBody)
+	w = serve(h, bare.WithContext(WithIdentity(bare.Context(), &Identity{subject: subject})))
 	hd = w.Header()
 	if w.Code != http.StatusForbidden || hd.Get(headerCacheControl) != "no-store" || hd.Get(headerSubject) != "" {
-		t.Fatalf("CheckHandler = %d %v, want 403 no-store without a subject", w.Code, w.Header())
-	}
-}
-
-// TestGateCheckHandlerModes names the mode of each authenticated caller in
-// X-Auth-Method.
-func TestGateCheckHandlerModes(t *testing.T) {
-	for mode, header := range map[Mode][2]string{
-		ModeBearer: {headerAuthorization, "Bearer " + testLongSecret},
-		ModeAPIKey: {defaultKeyHeader, testLongSecret},
-		ModeOAuth:  {headerAuthorization, "Bearer " + oauthToken(t, testRead)},
-	} {
-		r := newReq(t, http.MethodGet, pathRoot, http.NoBody)
-		r.Header.Set(header[0], header[1])
-		w := httptest.NewRecorder()
-		mustGate(t, staticConfigs()[mode]).CheckHandler().ServeHTTP(w, r)
-		if w.Code != http.StatusOK || w.Header().Get(headerMethod) != string(mode) {
-			t.Errorf("CheckHandler(%s) = %d %v, want 200 with X-Auth-Method %s", mode, w.Code, w.Header(), mode)
-		}
-	}
-}
-
-// TestGateCheckHandlerChallengePaths checks every OAuth challenge of the
-// check endpoint points at a metadata document that Mount serves.
-func TestGateCheckHandlerChallengePaths(t *testing.T) {
-	g := mustGate(t, validOAuth())
-	const mcp = testEndpoint
-	for original, resource := range map[string]string{
-		"":                          mcp,
-		mcp:                         mcp,
-		mcp + "/tools/list?x=%22":   mcp + "/tools/list",
-		mcp + "/a%20b":              mcp + "/a%20b",
-		"http://evil.example" + mcp: mcp,
-		"not a request URI":         mcp,
-		pathRoot:                    mcp,
-	} {
-		r := newReq(t, http.MethodGet, testAPIOrigin+"/auth/check", http.NoBody)
-		if original != "" {
-			r.Header.Set("X-Original-Uri", original)
-		}
-		w := httptest.NewRecorder()
-		g.CheckHandler().ServeHTTP(w, r)
-		_, meta, _ := strings.Cut(w.Header().Get(headerChallenge), `resource_metadata="`)
-		meta = strings.TrimSuffix(meta, `"`)
-		got, doc := serveMux(t, g, newReq(t, http.MethodGet, meta, http.NoBody), mcp)
-		if w.Code != http.StatusUnauthorized || got.Code != http.StatusOK ||
-			doc[memberResource] != testAPIOrigin+resource {
-			t.Errorf("CheckHandler with X-Original-URI %q = %d, GET %s = %d %v; want 401, 200 naming %s",
-				original, w.Code, meta, got.Code, doc, testAPIOrigin+resource)
-		}
+		t.Fatalf("CheckHandler of a bare request that holds an identity = %d %v, want 403 no-store without a subject",
+			w.Code, w.Header())
 	}
 }
 
@@ -517,6 +492,54 @@ func unavailableKeys(tb testing.TB) *Config {
 	down.set(http.StatusInternalServerError, nil)
 	return &Config{Mode: ModeOAuth, HTTPClient: down.client(), OAuth: OAuthConfig{Issuer: testIssuerURL,
 		Audience: testMCPServer, JWKSURL: testJWKSURL}}
+}
+
+// TestGateConcurrent admits a request of each mode in several goroutines at once and
+// refuses a bare, wrong, malformed and unscoped one, and one short of an identity or of
+// a check, through every way a Gate checks them, the mode in X-Auth-Method.
+func TestGateConcurrent(t *testing.T) {
+	bare, keyed := newReq(t, http.MethodGet, pathRoot, http.NoBody), newReq(t, http.MethodGet, pathRoot, http.NoBody)
+	keyed.Header.Set(defaultKeyHeader, testLongSecret)
+	wrong := verifiedMTLSRequest(t, testCert("other"))
+	wrong.Header.Set(headerAuthorization, "Bearer other")
+	malformed, unscoped := bearerRequest(t, "a b"), bearerRequest(t, oauthToken(t, testWrite))
+	pin := sha256.Sum256(testCert(testCN).RawSubjectPublicKeyInfo)
+	cfgs, oauth := staticConfigs(), validOAuth()
+	oauth.OAuth.RequiredScopes = []string{testRead}
+	for cfg, r := range map[*Config]*http.Request{
+		cfgs[ModeNone]:   bare,
+		cfgs[ModeBearer]: bearerRequest(t, testLongSecret),
+		cfgs[ModeAPIKey]: keyed,
+		cfgs[ModeMTLS]:   verifiedMTLSRequest(t, testCert(testCN)),
+		oauth:            bearerRequest(t, oauthToken(t, testRead)),
+		{Mode: ModeMTLS, MTLS: MTLSConfig{AllowedSPKIPins: [][]byte{pin[:]}}}: mtlsRequest(t, testCert(testCN)),
+	} {
+		mode, g := cfg.Mode, mustGate(t, cfg)
+		check := g.CheckHandler()
+		h := g.Middleware(g.Require(HasMode(mode))(check))
+		refused := []struct {
+			h http.Handler
+			r *http.Request
+		}{
+			{h, bare}, {check, wrong}, {check, malformed}, {check, unscoped}, {g.Require()(check), r},
+			{g.Middleware(g.Require(HasMode(""))(check)), r},
+		}
+		atOnce(func() {
+			id, err := g.Authenticate(r)
+			if w := serve(h, r); err != nil || id.Mode() != mode || w.Code != http.StatusOK ||
+				w.Header().Get(headerMethod) != string(mode) {
+				t.Errorf("%s: Authenticate = %+v, %v, handlers = %d %v, want its identity and 200 with X-Auth-Method",
+					mode, id, err, w.Code, w.Header())
+			}
+			_, err = g.Authenticate(wrong)
+			for i, tc := range refused {
+				if w := serve(tc.h, tc.r); (err == nil || w.Code == http.StatusOK) && mode != ModeNone {
+					t.Errorf("%s: Authenticate of a wrong request = %v, refusal %d = %d, want no 200", mode, err, i,
+						w.Code)
+				}
+			}
+		})
+	}
 }
 
 // TestGateCheckHandlerDenyAllocs refuses a static bearer token without
@@ -536,8 +559,8 @@ func TestGateCheckHandlerDenyAllocs(t *testing.T) {
 	})
 }
 
-// TestGateCheckHandlerScopes answers the scopes a token grants, and challenges
-// a token whose scope would break the header line without naming its caller.
+// TestGateCheckHandlerScopes answers the scopes a token grants, each header holding
+// values of its own.
 func TestGateCheckHandlerScopes(t *testing.T) {
 	h := mustGate(t, validOAuth()).CheckHandler()
 	r := bearerRequest(t, oauthToken(t, testReadW))
@@ -549,46 +572,6 @@ func TestGateCheckHandlerScopes(t *testing.T) {
 		t.Fatalf("CheckHandler(scope %q) = %d %v, want 200 with the scopes of %s", testReadW, w.Code, hd, testUser)
 	}
 	checkOwnValues(t, hd, headerCacheControl, headerSubject, headerMethod, headerScopes)
-	w = httptest.NewRecorder()
-	h.ServeHTTP(w, bearerRequest(t, oauthToken(t, "read\r\nSet-Cookie:x")))
-	hd = w.Header()
-	if w.Code != http.StatusUnauthorized || hd.Values(headerSubject) != nil || hd.Values(headerScopes) != nil ||
-		hd.Values("Set-Cookie") != nil {
-		t.Fatalf("CheckHandler(scope with a line break) = %d %v, want 401 without identity headers", w.Code, hd)
-	}
-}
-
-// TestGateCheckHandlerCarriesTheIdentity reads the check answer from a
-// connection: the subject and the scopes arrive as the identity holds them.
-func TestGateCheckHandlerCarriesTheIdentity(t *testing.T) {
-	g := mustGate(t, validOAuth())
-	srv := httptest.NewServer(g.CheckHandler())
-	t.Cleanup(srv.Close)
-	for _, tc := range []struct{ subject, scope string }{
-		{"user@example.com", "read"}, {"a b\tc", "read:all !#[]~"}, {"caf\u00e9 \u00a0", "a/b.c-d_e"},
-		{`q"uo\te`, "urn:x:y https://api.example/read"},
-	} {
-		claims := claimsWith(map[string]any{
-			claimSub: tc.subject, claimScope: tc.scope, claimExp: time.Now().Add(time.Hour).Unix(),
-		})
-		r, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, http.NoBody)
-		if err != nil {
-			t.Fatalf("NewRequest = %v, want a request", err)
-		}
-		r.Header.Set(headerAuthorization, "Bearer "+signToken(t, algHS256, []byte(testLongSecret), "", claims))
-		resp, err := srv.Client().Do(r)
-		if err != nil {
-			t.Fatalf("Do = %v, want an answer", err)
-		}
-		if err := resp.Body.Close(); err != nil {
-			t.Fatalf("Close = %v, want nil", err)
-		}
-		if got := resp.Header; resp.StatusCode != http.StatusOK || got.Get(headerSubject) != tc.subject ||
-			got.Get(headerScopes) != tc.scope {
-			t.Errorf("check answer for %q granted %q = %d, subject %q, scopes %q; want them unchanged",
-				tc.subject, tc.scope, resp.StatusCode, got.Get(headerSubject), got.Get(headerScopes))
-		}
-	}
 }
 
 // checkOwnValues adds a value to each named header of h in turn and requires
@@ -611,10 +594,12 @@ func serveMux(t *testing.T, g *Gate, r *http.Request, endpoints ...string) (
 	w *httptest.ResponseRecorder, doc map[string]any,
 ) {
 	t.Helper()
-	mux := http.NewServeMux()
+	mux, given := http.NewServeMux(), slices.Clone(endpoints)
 	g.Mount(mux, endpoints...)
-	w = httptest.NewRecorder()
-	mux.ServeHTTP(w, r)
+	if !slices.Equal(endpoints, given) {
+		t.Fatalf("Mount leaves its endpoints %q, want them as given: %q", endpoints, given)
+	}
+	w = serve(mux, r)
 	if w.Code == http.StatusOK {
 		if err := json.Unmarshal(w.Body.Bytes(), &doc); err != nil {
 			t.Fatalf("Unmarshal(%q) = %v, want a JSON document", w.Body.String(), err)
@@ -626,26 +611,36 @@ func serveMux(t *testing.T, g *Gate, r *http.Request, endpoints ...string) (
 func TestGateMount(t *testing.T) {
 	cfg := validOAuth()
 	cfg.OAuth.RequiredScopes = []string{testRead}
-	cfg.OAuth.Resource = ResourceConfig{Name: "API", Documentation: "https://docs.example"}
+	cfg.OAuth.Resource = ResourceConfig{Name: testRealm, Documentation: testIssuerURL}
 	g := mustGate(t, cfg)
 	for path, resource := range map[string]string{
 		pathResourceMetadata:                "http://api.example/mcp",
-		pathResourceMetadata + testEndpoint: "http://api.example/mcp",
 		pathResourceMetadata + "/v2":        "http://api.example/v2",
 		pathResourceMetadata + "/v2/":       "http://api.example/v2/",
-		pathResourceMetadata + "/mcp/tools": "http://api.example/mcp/tools",
+		pathResourceMetadata + testToolPath: "http://api.example" + testToolPath,
+		pathResourceMetadata + "/last":      "http://api.example/last",
 	} {
 		r := newReq(t, http.MethodGet, testAPIOrigin+path, http.NoBody)
-		w, doc := serveMux(t, g, r, testEndpoint, "v2", testEndpoint, "/v2/")
+		w, doc := serveMux(t, g, r, testEndpoint, "v2", testEndpoint, "/v2/", "/last")
 		want := fmt.Sprint(map[string]any{
 			memberResource: resource, "authorization_servers": []any{testIssuerURL},
 			"scopes_supported":         []any{testRead},
-			"bearer_methods_supported": []any{testBearerMethod}, "resource_name": "API",
-			"resource_documentation": "https://docs.example",
+			"bearer_methods_supported": []any{testBearerMethod}, "resource_name": testRealm,
+			"resource_documentation": testIssuerURL,
 		})
 		if w.Code != http.StatusOK || fmt.Sprint(doc) != want ||
 			w.Header().Get(headerCacheControl) != "private, max-age=300" {
 			t.Fatalf("GET %s = %d %v, want 200 %s", path, w.Code, doc, want)
+		}
+	}
+	bare := newReq(t, http.MethodGet, testAPIOrigin+pathResourceMetadata, http.NoBody)
+	for _, tc := range []struct {
+		path      string
+		endpoints []string
+	}{{"", nil}, {"", []string{pathRoot, testEndpoint}}, {"/v2/", []string{"/v2/", testEndpoint}}} {
+		if w, doc := serveMux(t, g, bare, tc.endpoints...); doc[memberResource] != testAPIOrigin+tc.path {
+			t.Errorf("GET %s under %q = %d %v, want the resource %s", pathResourceMetadata, tc.endpoints, w.Code, doc,
+				testAPIOrigin+tc.path)
 		}
 	}
 	w, _ := serveMux(t, g, newReq(t, http.MethodGet, testAPIOrigin+testServerMetadata, http.NoBody), testEndpoint)
@@ -654,106 +649,121 @@ func TestGateMount(t *testing.T) {
 	}
 }
 
-// TestGateMountEscapedPrefix checks that a request escaping bytes of the metadata
-// prefix, which ServeMux decodes, gets the document of that request unescaped.
-func TestGateMountEscapedPrefix(t *testing.T) {
-	g := mustGate(t, validOAuth())
-	for path, resource := range map[string]string{
-		"/.well-known/oauth%2Dprotected-resource":           testAPIOrigin + testEndpoint,
-		"/%2Ewell-known/oauth-protected-resource/mcp/tools": testAPIOrigin + testEndpoint + "/tools",
-	} {
-		w, doc := serveMux(t, g, newReq(t, http.MethodGet, testAPIOrigin+path, http.NoBody), testEndpoint)
-		if doc[memberResource] != resource {
-			t.Errorf("GET %s = %d %v, want resource %s", path, w.Code, doc, resource)
-		}
-	}
-}
-
-// TestGateMountChallengePaths checks every challenge Middleware issues under a
-// mounted endpoint points at a metadata document that Mount serves.
-func TestGateMountChallengePaths(t *testing.T) {
-	g := mustGate(t, validOAuth())
-	mux := http.NewServeMux()
-	g.Mount(mux, testEndpoint)
-	protected := g.Middleware(http.NotFoundHandler())
-	for _, target := range []string{testEndpoint, "/mcp/", "/mcp/tools/list"} {
-		w := httptest.NewRecorder()
-		protected.ServeHTTP(w, newReq(t, http.MethodGet, testAPIOrigin+target, http.NoBody))
-		_, meta, _ := strings.Cut(w.Header().Get(headerChallenge), `resource_metadata="`)
-		meta = strings.TrimSuffix(meta, `"`)
-		w, doc := serveMux(t, g, newReq(t, http.MethodGet, meta, http.NoBody), testEndpoint)
-		if w.Code != http.StatusOK || doc[memberResource] != testAPIOrigin+target {
-			t.Errorf("GET %s for %s = %d %v, want 200 naming %s", meta, target, w.Code, doc, testAPIOrigin+target)
-		}
-	}
-	other := testAPIOrigin + pathResourceMetadata + "/other"
-	w, _ := serveMux(t, g, newReq(t, http.MethodGet, other, http.NoBody), testEndpoint)
-	if w.Code != http.StatusNotFound {
-		t.Fatalf("GET unmounted path = %d, want 404", w.Code)
-	}
-	w, doc := serveMux(t, g, newReq(t, http.MethodGet, other, http.NoBody), "", pathRoot)
-	if w.Code != http.StatusOK || doc[memberResource] != "http://api.example/other" {
-		t.Fatalf("GET under a root endpoint = %d %v, want 200 naming http://api.example/other", w.Code, doc)
-	}
-	bare := testAPIOrigin + pathResourceMetadata
-	w, doc = serveMux(t, g, newReq(t, http.MethodGet, bare, http.NoBody), pathRoot)
-	if doc[memberResource] != testAPIOrigin {
-		t.Fatalf("GET bare path under a root endpoint = %d %v, want %s", w.Code, doc, testAPIOrigin)
-	}
-}
-
+// TestGateMountIdentifier names the configured identifier for any path, and without one
+// the path below the public URL, beside the servers and the scopes the gate has.
 func TestGateMountIdentifier(t *testing.T) {
-	cfg := validOAuth()
-	cfg.OAuth.Resource.Identifier = "https://resource.example"
-	cfg.OAuth.PublicURL = testPublicURL
-	_, doc := serveMux(t, mustGate(t, cfg), newReq(t, http.MethodGet, "http://x"+pathResourceMetadata, http.NoBody))
-	if doc[memberResource] != "https://resource.example" || doc["scopes_supported"] != nil ||
-		doc["resource_name"] != nil {
-		t.Fatalf("doc = %v, want the identifier without scopes or name", doc)
-	}
-}
-
-func TestGateMountWithoutServers(t *testing.T) {
-	cfg := validOAuth()
-	cfg.OAuth.Issuer = testNameIssuer
-	_, doc := serveMux(t, mustGate(t, cfg), newReq(t, http.MethodGet, "http://x"+pathResourceMetadata, http.NoBody))
-	if _, ok := doc["authorization_servers"]; ok || doc[memberResource] != "http://x" {
-		t.Fatalf("doc = %v, want resource http://x without authorization servers", doc)
-	}
-}
-
-func TestGateMountFacade(t *testing.T) {
-	cfg := validOAuth()
-	cfg.OAuth.Facade.ClientID = testClientID
-	mux := facadeMux(t, cfg)
-	w := serve(mux, newReq(t, http.MethodGet, "https://api.example"+pathResourceMetadata+testEndpoint, http.NoBody))
-	var doc map[string]any
-	err := json.Unmarshal(w.Body.Bytes(), &doc)
-	if err != nil || fmt.Sprint(doc["authorization_servers"]) != "[https://api.example]" {
-		t.Fatalf("doc = %v, %v, want the origin as the one authorization server", doc, err)
-	}
-	registerBody := strings.NewReader(`{"redirect_uris":["http://127.0.0.1:1/cb"]}`)
-	for _, tc := range []struct {
-		r    *http.Request
-		code int
-	}{
-		{newReq(t, http.MethodGet, "https://api.example"+testServerMetadata, http.NoBody), http.StatusOK},
-		{newReq(t, http.MethodPost, "https://api.example"+pathRegister, registerBody), http.StatusCreated},
-		{newReq(t, http.MethodGet, "https://api.example"+pathAuthorize, http.NoBody), http.StatusBadRequest},
-		{newReq(t, http.MethodPost, "https://api.example"+pathToken, http.NoBody), http.StatusBadRequest},
-		{newReq(t, http.MethodPost, "https://api.example"+pathAuthorize, http.NoBody), http.StatusMethodNotAllowed},
-		{newReq(t, http.MethodGet, "https://api.example"+pathToken, http.NoBody), http.StatusMethodNotAllowed},
-		{newReq(t, http.MethodGet, "https://api.example"+pathRegister, http.NoBody), http.StatusMethodNotAllowed},
-		{newReq(t, http.MethodPost, "https://api.example"+testServerMetadata, http.NoBody),
-			http.StatusMethodNotAllowed},
-		{
-			newReq(t, http.MethodPost, "https://api.example"+pathResourceMetadata+testEndpoint, http.NoBody),
-			http.StatusMethodNotAllowed,
-		},
+	const identifier, server, other = "https://resource.example", "https://as.example", "https://as.example/2"
+	for _, tc := range []struct{ identifier, public, resource string }{
+		{identifier, testPublicURL, identifier}, {identifier, "", identifier},
+		{"", testPublicURL, testPublicURL + testEndpoint},
 	} {
-		if w := serve(mux, tc.r); w.Code != tc.code {
-			t.Errorf("%s %s = %d, want %d", tc.r.Method, tc.r.URL.Path, w.Code, tc.code)
+		for _, listed := range []bool{true, false} {
+			cfg := validOAuth()
+			cfg.OAuth.Issuer, cfg.OAuth.PublicURL = testNameIssuer, tc.public
+			cfg.OAuth.Resource.Identifier = tc.identifier
+			want := map[string]any{memberResource: tc.resource, "bearer_methods_supported": []any{testBearerMethod}}
+			if listed {
+				cfg.OAuth.Resource.AuthorizationServers = []string{server, other}
+				cfg.OAuth.RequiredScopes, cfg.OAuth.Resource.Name = []string{testRead}, testRealm
+				want["authorization_servers"], want["scopes_supported"] = []any{server, other}, []any{testRead}
+				want["resource_name"] = testRealm
+			}
+			r := newReq(t, http.MethodGet, pathResourceMetadata+testEndpoint, http.NoBody)
+			if _, doc := serveMux(t, mustGate(t, cfg), r, testEndpoint); fmt.Sprint(doc) != fmt.Sprint(want) {
+				t.Errorf("doc with the identifier %q and the public URL %q = %v, want %v", tc.identifier, tc.public,
+					doc, want)
+			}
 		}
+	}
+}
+
+// TestGateMountFacade serves each route from several goroutines at once, for a facade
+// with a secret and a scope prefix and for one without.
+func TestGateMountFacade(t *testing.T) {
+	confidential := facadeConfig(newFakeIDP(t))
+	public := facadeConfig(newFakeIDP(t))
+	public.OAuth.Facade = FacadeConfig{ClientID: testFacadeClient}
+	muxes := []*http.ServeMux{facadeMux(t, confidential), facadeMux(t, public)}
+	for _, tc := range []struct {
+		method, path, body string
+		code               int
+	}{
+		{http.MethodGet, pathResourceMetadata, "", http.StatusOK},
+		{http.MethodGet, testServerMetadata, "", http.StatusOK},
+		{http.MethodPost, pathRegister, `{"redirect_uris":["http://127.0.0.1:1/cb"]}`, http.StatusCreated},
+		{http.MethodGet, pathAuthorize + "?" + claudeAuthorizeQuery().Encode(), "", http.StatusFound},
+		{http.MethodGet, pathAuthorize, "", http.StatusBadRequest},
+		{http.MethodPost, pathToken, codeExchange().Encode(), http.StatusOK},
+		{http.MethodPost, pathToken, "", http.StatusBadRequest},
+		{http.MethodPost, pathAuthorize, "", http.StatusMethodNotAllowed},
+		{http.MethodGet, pathToken, "", http.StatusMethodNotAllowed},
+		{http.MethodGet, pathRegister, "", http.StatusMethodNotAllowed},
+		{http.MethodPost, testServerMetadata, "", http.StatusMethodNotAllowed},
+		{http.MethodPost, pathResourceMetadata + testEndpoint, "", http.StatusMethodNotAllowed},
+	} {
+		atOnce(func() {
+			for i, mux := range muxes {
+				r := newReq(t, tc.method, tc.path, strings.NewReader(tc.body))
+				r.Header.Set(headerContentType, oauthwire.FormContentType)
+				if w := serve(mux, r); w.Code != tc.code {
+					t.Errorf("%s %s of the facade %d = %d, want %d", tc.method, tc.path, i, w.Code, tc.code)
+				}
+			}
+		})
+	}
+}
+
+// heldWriter runs meanwhile before it keeps the body it is given.
+type heldWriter struct {
+	http.ResponseWriter
+
+	meanwhile func()
+	body      string
+}
+
+func (w *heldWriter) Write(p []byte) (int, error) {
+	w.meanwhile()
+	w.body += string(p)
+	return len(p), nil
+}
+
+// TestGateMountOverlappingAnswers serves a request while the answer to another is sent:
+// each document names the host of its own request.
+func TestGateMountOverlappingAnswers(t *testing.T) {
+	const outer, inner = "outer.example", "inner.example"
+	mux := facadeMux(t, facadeConfig(newFakeIDP(t)))
+	for path, method := range map[string]string{
+		pathResourceMetadata: http.MethodGet, testServerMetadata: http.MethodGet, pathRegister: http.MethodPost,
+	} {
+		request := func(host string) *http.Request {
+			body := `{"redirect_uris":["https://` + host + `/cb"]}`
+			return newReq(t, method, "https://"+host+path, strings.NewReader(body))
+		}
+		atOnce(func() {
+			w, second := &heldWriter{ResponseWriter: httptest.NewRecorder()}, ""
+			w.meanwhile = func() { second = serve(mux, request(inner)).Body.String() }
+			mux.ServeHTTP(w, request(outer))
+			if !strings.Contains(w.body, outer) || !strings.Contains(second, inner) {
+				t.Errorf("%s %s to %s and %s = %s and %s, want each named", method, path, outer, inner, w.body, second)
+			}
+		})
+	}
+}
+
+// TestGateMountAllocs answers each document at a fixed cost, its buffer back in the
+// pool.
+func TestGateMountAllocs(t *testing.T) {
+	mux := facadeMux(t, facadeConfig(newFakeIDP(t)))
+	for path, want := range map[string]float64{pathResourceMetadata: 14, testServerMetadata: 15, pathRegister: 16} {
+		method := http.MethodGet
+		if path == pathRegister {
+			method = http.MethodPost
+		}
+		r := newReq(t, method, testMCPOrigin+path, http.NoBody)
+		assertAllocs(t, want, func() {
+			r.Body = io.NopCloser(strings.NewReader(`{"redirect_uris":["https://claude.ai/cb"]}`))
+			mux.ServeHTTP(httptest.NewRecorder(), r)
+		})
 	}
 }
 
@@ -912,9 +922,9 @@ func BenchmarkGateCheckHandler(b *testing.B) {
 		status           int
 	}{
 		{"bearer", testLongSecret, staticConfigs()[ModeBearer], http.StatusOK},
-		{"oauth", oauthToken(b, testReadW), validOAuth(), http.StatusOK},
+		{"oauth", benchToken(b, benchReadW), benchOAuth(), http.StatusOK},
 		{"bearer deny", testLongSecret[1:] + wrongByte, staticConfigs()[ModeBearer], http.StatusUnauthorized},
-		{"oauth deny", malformedJWT, validOAuth(), http.StatusUnauthorized},
+		{"oauth deny", malformedJWT, benchOAuth(), http.StatusUnauthorized},
 	} {
 		h := mustGate(b, tc.cfg).CheckHandler()
 		r := newReq(b, http.MethodGet, pathRoot, http.NoBody)
@@ -935,20 +945,20 @@ func BenchmarkGateCheckHandler(b *testing.B) {
 }
 
 func BenchmarkGateRequire(b *testing.B) {
-	g := mustGate(b, validOAuth())
+	g := mustGate(b, benchOAuth())
 	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
 	bare := newReq(b, http.MethodGet, testEndpoint, http.NoBody)
-	identified := bare.WithContext(WithIdentity(bare.Context(), scoped(testRead)))
+	identified := bare.WithContext(WithIdentity(bare.Context(), benchIdentity()))
 	for _, bc := range []struct {
 		name   string
 		check  Capability
 		r      *http.Request
 		status int
 	}{
-		{"any scope", HasAnyScope(testWrite, testRead), identified, 0},
-		{"all scopes", HasAllScopes(testRead), identified, 0},
+		{"any scope", HasAnyScope("write", benchRead), identified, 0},
+		{"all scopes", HasAllScopes(benchRead), identified, 0},
 		{"deny", HasMode(ModeBearer), identified, http.StatusForbidden},
-		{"no identity", HasAllScopes(testRead), bare, http.StatusUnauthorized},
+		{"no identity", HasAllScopes(benchRead), bare, http.StatusUnauthorized},
 	} {
 		h := g.Require(bc.check)(next)
 		w := newBenchWriter()
@@ -974,8 +984,8 @@ func BenchmarkGateMiddleware(b *testing.B) {
 		cfg              *Config
 		status           int
 	}{
-		{"accept", oauthToken(b, testRead), validOAuth(), 0},
-		{"deny", malformedJWT, validOAuth(), http.StatusUnauthorized},
+		{"accept", benchToken(b, benchRead), benchOAuth(), 0},
+		{"deny", malformedJWT, benchOAuth(), http.StatusUnauthorized},
 		{"static deny", testLongSecret[1:] + wrongByte, staticConfigs()[ModeBearer], http.StatusUnauthorized},
 	} {
 		h := mustGate(b, tc.cfg).Middleware(next)
@@ -1004,8 +1014,8 @@ func BenchmarkGateAuthenticate(b *testing.B) {
 		want             error
 	}{
 		{"static token", testLongSecret, staticConfigs()[ModeBearer], nil},
-		{"OAuth token", oauthToken(b, testRead), validOAuth(), nil},
-		{"malformed token", malformedJWT, validOAuth(), ErrInvalidCredentials},
+		{"OAuth token", benchToken(b, benchRead), benchOAuth(), nil},
+		{"malformed token", malformedJWT, benchOAuth(), ErrInvalidCredentials},
 	} {
 		g := mustGate(b, tc.cfg)
 		r := newReq(b, http.MethodGet, testEndpoint, http.NoBody)
@@ -1105,9 +1115,9 @@ func TestGateMiddlewareAllocs(t *testing.T) {
 	})
 }
 
-// TestGateMountPatterns serves the metadata of every path that endpoint path patterns
-// with a wildcard or {$} match and of its sub-paths, reads a method, a host or a lone
-// ...} as path text, and panics as ServeMux.Handle does on a pattern the mux refuses.
+// TestGateMountPatterns serves the metadata of every path that a wildcard, {$} or empty
+// endpoint pattern matches and of its sub-paths, reads a method, a host or a lone ...}
+// as path text, and panics as ServeMux.Handle does on a pattern the mux refuses.
 func TestGateMountPatterns(t *testing.T) {
 	g := mustGate(t, validOAuth())
 	for _, tc := range []struct {
@@ -1117,12 +1127,11 @@ func TestGateMountPatterns(t *testing.T) {
 		{"/{tenant}/mcp", "/a/mcp", testAPIOrigin + "/a/mcp"},
 		{"/{tenant}/mcp", "/b/mcp/tools", testAPIOrigin + "/b/mcp/tools"},
 		{"/{tenant}/mcp", "/a/other", nil},
-		{"/v/{id}", "/v/7/x", testAPIOrigin + "/v/7/x"},
-		{"/x/{$}", "/x/", testAPIOrigin + "/x/"},
+		{"/v/{id}", "/v/7/x/", testAPIOrigin + "/v/7/x/"},
 		{"/x/{$}", "/x/y", testAPIOrigin + "/x/y"},
-		{"/files/{path...}", "/files/", testAPIOrigin + "/files/"},
 		{"/files/{path...}", "/files/a/b", testAPIOrigin + "/files/a/b"},
 		{"/files/{path...}", "/other", nil},
+		{"", "/other", testAPIOrigin + "/other"},
 		{"/x...}", "/x...%7D/y", testAPIOrigin + "/x...%7D/y"},
 		{"POST /mcp", "/POST%20/mcp", testAPIOrigin + "/POST%20/mcp"},
 		{"POST /mcp", testEndpoint, nil},
@@ -1195,8 +1204,8 @@ func TestGateMiddlewareScopeDenyAllocs(t *testing.T) {
 // value: it names the metadata of the path url.ParseRequestURI reads from it, the bare
 // one for no path or "/", which a root Mount serves or redirects to its clean path.
 func FuzzOriginalPath(f *testing.F) {
-	for _, seed := range []string{"", pathRoot, testEndpoint, "/mcp/tools?x=%22", "/a%2Fb#f", "*", "http://h",
-		"https://u@h/p", "//x/y", "/a/../b", "/a b", "/%zz", "mcp", "/\u00e9\xff"} {
+	for _, seed := range []string{"", pathRoot, testEndpoint, " /mcp", "/mcp/tools?x=%22", "/a%2Fb#f", "*", "http://h",
+		"https://u@h/p", "//x/y", "/a/../b", "/a b", "/%zz", "mcp", "/\u00e9\xff", testToolPath, testToolPath + "/"} {
 		f.Add(seed)
 	}
 	g := mustGate(f, validOAuth())
@@ -1207,16 +1216,14 @@ func FuzzOriginalPath(f *testing.F) {
 		path := referenceOriginalPath(original)
 		meta := testAPIOrigin + "/.well-known/oauth-protected-resource" + path
 		r := newReq(t, http.MethodGet, testAPIOrigin+"/auth/check", http.NoBody)
-		r.Header.Set(headerOriginalURI, original)
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, r)
+		r.Header.Set("X-Original-Uri", original)
+		w := serve(h, r)
 		want := `Bearer realm="restricted", resource_metadata="` + meta + `"`
 		if w.Code != http.StatusUnauthorized || w.Header().Get(headerChallenge) != want {
 			t.Fatalf("CheckHandler with X-Original-URI %q = %d %q, want 401 %q", original, w.Code,
 				w.Header().Get(headerChallenge), want)
 		}
-		got := httptest.NewRecorder()
-		mux.ServeHTTP(got, newReq(t, http.MethodGet, meta, http.NoBody))
+		got := serve(mux, newReq(t, http.MethodGet, meta, http.NoBody))
 		var doc map[string]any
 		served := got.Code == http.StatusOK && json.Unmarshal(got.Body.Bytes(), &doc) == nil &&
 			doc[memberResource] == testAPIOrigin+path
@@ -1240,8 +1247,8 @@ func referenceOriginalPath(target string) string {
 }
 
 // FuzzGateResourceMetadata checks that a strict reader reads back the document of
-// any request host and path: the resource they name, as written, the issuer, the
-// scopes and the bearer method.
+// any request host and path, whatever its query: the resource they name, as written,
+// the issuer, the scopes and the bearer method.
 func FuzzGateResourceMetadata(f *testing.F) {
 	for _, seed := range [][2]string{
 		{"api.example", ".well-known/oauth-protected-resource/mcp"}, {"", ""}, {`a"b\c`, "x/y/\u00e9\"\\"},
@@ -1250,17 +1257,18 @@ func FuzzGateResourceMetadata(f *testing.F) {
 	} {
 		f.Add(seed[0], seed[1])
 	}
-	h := mustGate(f, validOAuth()).resourceMetadata(testEndpoint, []string{testRead})
+	const first = "/Tool/v1/"
+	h := mustGate(f, validOAuth()).resourceMetadata(first, []string{testRead})
 	f.Fuzz(func(t *testing.T, host, path string) {
 		r := newReq(t, http.MethodGet, pathResourceMetadata, http.NoBody)
-		r.Host, r.URL = host, &url.URL{Path: pathRoot + path}
+		r.TLS, r.Host, r.URL = &tls.ConnectionState{}, host, &url.URL{Path: pathRoot + path, RawQuery: "q=1"}
 		w := serve(h, r)
-		described := testEndpoint
+		described := first
 		if segments := strings.SplitN(r.URL.EscapedPath(), pathRoot, describedAt+1); len(segments) > describedAt {
 			described = pathRoot + segments[describedAt]
 		}
 		want := object(
-			textMember(memberResource, "http://"+host+described),
+			textMember(memberResource, "https://"+host+described),
 			arrayMember("authorization_servers", testIssuerURL), arrayMember("scopes_supported", testRead),
 			arrayMember("bearer_methods_supported", testBearerMethod))
 		if got := readBack(t, w.Body.Bytes()); w.Code != http.StatusOK || !slices.Equal(got, want) {

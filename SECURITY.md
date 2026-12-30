@@ -290,8 +290,8 @@ cloud metadata services. It defends against:
   discovery documents (`FuzzFetchMetadata`), the facade authorization
   redirect, token relay, upstream token answers and client registration
   (`FuzzFacadeServeAuthorize`, `FuzzFacadeServeToken`,
-  `FuzzFacadeServeTokenUpstreamAnswer`, `FuzzRedirectURIs`), header sanitizing
-  (`FuzzSanitizeHeaderValue`), the environment list splitter
+  `FuzzFacadeServeTokenUpstreamAnswer`, `FuzzFacadeServeRegister`), header
+  sanitizing (`FuzzSanitizeHeaderValue`), the environment list splitter
   (`FuzzSplitList`), the strict JSON objects (`FuzzIterate`), the outbound URL
   policy (`FuzzCheck`), the zones of IPv6 hosts (`FuzzSplitZone`), outbound
   body digests (`FuzzDigesterDigest`), token and error answers
@@ -304,5 +304,4 @@ cloud metadata services. It defends against:
   secrets files (`FuzzDecodeFile`), replay signing and verification
   (`FuzzAppendHost`, `FuzzAppendRequestURI`, `FuzzVerifierVerify`), and the
   JSON documents and errors written, read back by strict readers
-  (`FuzzFacadeServeRegister`, `FuzzFacadeServeMetadata`,
-  `FuzzGateResourceMetadata`, `FuzzWriteError`).
+  (`FuzzFacadeServeMetadata`, `FuzzGateResourceMetadata`, `FuzzWriteError`).

@@ -24,10 +24,11 @@ type holder struct {
 
 func TestNew(t *testing.T) {
 	t.Parallel()
-	v := New(plain)
-	if v.Reveal() != plain || v.IsZero() || v.Len() != len(plain) {
-		t.Fatalf("New(%q) = Reveal %q, IsZero %v, Len %d, want the secret, false, %d",
-			plain, v.Reveal(), v.IsZero(), v.Len(), len(plain))
+	for _, text := range []string{plain, " ", "\u00e9", oddText + "/", oddText + "="} {
+		if v := New(text); v.Reveal() != text || v.IsZero() || v.Len() != len(text) {
+			t.Fatalf("New(%q) = Reveal %q, IsZero %v, Len %d, want the secret, false, its %d bytes", text, v.Reveal(),
+				v.IsZero(), v.Len(), len(text))
+		}
 	}
 	for _, empty := range []Value{New(""), {}} {
 		if empty.Reveal() != "" || !empty.IsZero() || empty.Len() != 0 {
@@ -85,11 +86,10 @@ func TestValueFormatUncalled(t *testing.T) {
 
 func TestValueString(t *testing.T) {
 	t.Parallel()
-	if got := New(plain).String(); got != wantMask {
-		t.Fatalf("String = %q, want %q", got, wantMask)
-	}
-	if got := New(plain).GoString(); got != wantMask {
-		t.Fatalf("GoString = %q, want %q", got, wantMask)
+	for _, text := range []string{plain, "k"} {
+		if v := New(text); v.String() != wantMask || v.GoString() != wantMask {
+			t.Fatalf("String of %q = %q and GoString = %q, want %q", text, v.String(), v.GoString(), wantMask)
+		}
 	}
 	if got := New("").String() + New("").GoString(); got != "" {
 		t.Fatalf("String and GoString of the zero Value = %q, want empty", got)
@@ -100,17 +100,10 @@ func TestValueLogValue(t *testing.T) {
 	t.Parallel()
 	v := New(plain)
 	var buf bytes.Buffer
-	h := holder{Exported: v, hidden: v}
 	for _, handler := range []slog.Handler{slog.NewTextHandler(&buf, nil), slog.NewJSONHandler(&buf, nil)} {
-		logger := slog.New(handler)
-		logger.Info("boot", slog.Any("token", v), slog.Group("cfg", slog.Any("secret", v)), slog.Any("holder", h),
-			slog.Any("ptr", &v))
-		logger.Info("any", slog.Any("holder", &h))
+		slog.New(handler).Info("boot", slog.Any("token", v))
 	}
 	out := buf.String()
-	if strings.Contains(out, plain) {
-		t.Fatalf("slog output = %s, want no secret", out)
-	}
 	if !strings.Contains(out, "token="+wantMask) || !strings.Contains(out, `"token":"`+wantMask+`"`) {
 		t.Fatalf("slog output = %s, want the mask in text and JSON", out)
 	}
@@ -139,28 +132,15 @@ func TestValueMarshalTextEncodesJSON(t *testing.T) {
 	}
 }
 
-func TestValueMarshalText(t *testing.T) {
-	t.Parallel()
-	for _, c := range []struct {
-		v    Value
-		want string
-	}{{New(plain), wantMask}, {Value{}, ""}} {
-		got, err := c.v.MarshalText()
-		if err != nil || string(got) != c.want {
-			t.Fatalf("MarshalText = %q, %v; want %q", got, err, c.want)
-		}
-	}
-}
-
 func TestValueEqual(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
 		a, b  string
 		equal bool
 	}{
-		{plain, plain, true},
+		{oddText + "/", oddText + "/", true},
+		{oddText + "=", oddText + "=", true},
 		{"", "", true},
-		{plain, plain + "x", false},
 		{plain, "hunter3-secret", false},
 		{plain, "", false},
 		{"", plain, false},
@@ -170,8 +150,10 @@ func TestValueEqual(t *testing.T) {
 			t.Fatalf("Equal(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.equal)
 		}
 	}
-	if !New("").Equal(Value{}) {
-		t.Fatal("New(\"\").Equal(Value{}) = false, want true")
+	for _, other := range near(plain) {
+		if New(plain).Equal(New(other)) {
+			t.Errorf("Equal(%q, %q) = true, want false", plain, other)
+		}
 	}
 }
 

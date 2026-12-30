@@ -26,30 +26,31 @@ const (
 )
 
 // TestLoginConfigCheckBodyRefused refuses a body that is no JSON although no header
-// names another type, and one that has no place for the tenant.
+// names another type, and one that has no place for the tenant, not a login without a
+// body.
 func TestLoginConfigCheckBodyRefused(t *testing.T) {
 	const (
-		noJSON   = "login body is not JSON, and no login header names another type"
-		noObject = "tenant member tenant: the login body has no strict JSON object to hold it"
-		noForm   = "login body is not a form without control characters, and a login header names that type"
+		noJSON = "login body is not JSON, and no login header names another type"
+		noForm = "login body is not a form without control characters, and a login header names that type"
+		noRoom = "tenant member tenant: the login body is not a form that can hold it"
+		noBody = "tenant member tenant: the login body has no strict JSON object to hold it"
 	)
 	deepest := strings.Repeat("[", jsonfast.MaxDepth) + strings.Repeat("]", jsonfast.MaxDepth)
 	for _, tc := range []struct{ kind, body, member, want string }{
+		{jsonType, "", "", ""},
 		{jsonType, deepest, "", ""},
 		{jsonType, "[" + deepest + "]", "", noJSON},
+		{jsonType, "{\"user\":\"\xff\"}", "", noJSON},
 		{textType, "100%;\n", "", ""},
-		{"application/graphql", `{"user":"u""}`, "", ""},
-		{jsonType, `{"user":"u""}`, "", noJSON},
+		{"application/geo+json", `{"user":"u""}`, "", ""},
 		{"Application/JSON ; charset=utf-8", `{"user":"u""}`, "", noJSON},
-		{jsonType, `["u"]`, "tenant", noObject},
-		{jsonType, `{"user":"u","user":"v"}`, "tenant", noObject},
 		{jsonType, `{"user":"u"}`, "params.db",
 			"tenant member params.db: the login body has no strict JSON object to hold it"},
-		{jsonType, `{"tenant":"a"}`, "tenant", "tenant member tenant: the login body has it already"},
-		{formType, "user=u;", "", noForm},
+		{jsonType, `{"tenant":""}`, "tenant", "tenant member tenant: the login body has it already"},
+		{jsonType, "", "tenant", noBody}, {jsonType, "[]", "tenant", noBody},
+		{jsonType, `{"a":1,"a":2}`, "tenant", noBody},
 		{formType, "user=u&password=p\n", "tenant", noForm},
-		{formType, "user=%zz", "tenant", noForm + newline +
-			"cred: invalid config: tenant member tenant: the login body is not a form that can hold it"},
+		{formType, "user=u;", "tenant", noForm + newline + "cred: invalid config: " + noRoom},
 		{formType, "tenant=a", "tenant", "tenant member tenant: the login body has it already"},
 	} {
 		c := loginConfig(nil)
@@ -60,21 +61,9 @@ func TestLoginConfigCheckBodyRefused(t *testing.T) {
 			t.Errorf("Validate() of the %s body %s = %v, want only %q", tc.kind, tc.body, err, tc.want)
 		}
 		c.Headers = nil
-		if err := c.Validate(); tc.want != "" && !errors.Is(err, ErrInvalidConfig) {
-			t.Errorf("Validate() of the body %s without a header = %v, want ErrInvalidConfig", tc.body, err)
-		}
-	}
-}
-
-// TestLoginConfigCheckBody takes a login without a body, and a form once a header names
-// that type.
-func TestLoginConfigCheckBody(t *testing.T) {
-	typed := map[string]string{"content-type": "application/x-www-form-urlencoded"}
-	for body, headers := range map[string]map[string]string{"": nil, "user=u&password=p": typed} {
-		c := loginConfig(nil)
-		c.Body, c.Headers, c.TenantMember = secret.New(body), secrets(headers), ""
-		if err := c.Validate(); err != nil {
-			t.Errorf("Validate() of the body %q with %v = %v, want nil", body, headers, err)
+		if err := c.Validate(); tc.want != "" && !errors.Is(err, ErrInvalidConfig) ||
+			tc.body+tc.want == "" && err != nil {
+			t.Errorf("Validate() of the body %q without a header = %v, want ErrInvalidConfig only of one", tc.body, err)
 		}
 	}
 }
@@ -91,9 +80,9 @@ func TestLoginConfigCheckCredentials(t *testing.T) {
 		noJSON = "login body is not JSON, and no login header names another type"
 		noForm = "login body is not a form without control characters, and a login header names that type"
 		other  = "login body refers to a credential, and is neither JSON nor a form"
+		colon  = "the value of {username} has a colon, which HTTP Basic cannot send"
 	)
 	for _, tc := range []struct{ kind, body, header, user, password, want string }{
-		{jsonType, `{"user":"{username}"}`, "h", "", "", noUser},
 		{jsonType, `{"password":"{password}"}`, "h", "", "", noPass},
 		{jsonType, `{"user":"{username}"}`, "{password}", "", "p", noUser},
 		{jsonType, `{"user":"{username}"}`, "={password}.", "u", "", noPass},
@@ -101,13 +90,11 @@ func TestLoginConfigCheckCredentials(t *testing.T) {
 		{formType, "key={basic}", "h", "u", "", noPass},
 		{jsonType, "{}", "h", "u", "", noRef + "{username}" + value},
 		{jsonType, "{}", "h", "", "p", noRef + "{password}" + value},
-		{jsonType, `{"user":"{username}"}`, "h", "u\x7f", "", "the value of {username}" + noText},
-		{jsonType, `{"password":"{password}"}`, "h", "", "p\n", "the value of {password}" + noText},
+		{jsonType, "", "Basic {basic}", "u\x7f", "p", "the value of {username}" + noText},
 		{jsonType, "{}", "h", "\xff", "\u0085",
 			"the value of {username}" + noText + "|" + noRef + "{username}" + value + "|" +
 				"the value of {password}" + noText + "|" + noRef + "{password}" + value},
-		{jsonType, "{}", "Basic {basic}", "u:1", "p",
-			"the value of {username} has a colon, which HTTP Basic cannot send"},
+		{jsonType, "{}", "Basic {basic}", "u:1", "p", colon}, {jsonType, `{"key":"{basic}"}`, "h", "u:1", "p", colon},
 		{jsonType, `{"user":{username}}`, "h", "1", "", noJSON},
 		{formType, "user=%{username}", "h", "41dmin", "", noForm},
 		{textType, "user={username}", "h", "u", "", other},
@@ -137,21 +124,23 @@ func TestLoginConfigCheckCredentials(t *testing.T) {
 // TestLoginConfigReferences puts the credentials in the place of their references, each
 // written for where it stands and none read again for references.
 func TestLoginConfigReferences(t *testing.T) {
-	const basic = "dSIxOntwYXNzd29yZH1cICYrJcOpPg==" // of the user and the password below
+	// basic is the HTTP Basic value of the user and the password below.
+	const basic = "dSJ7cGFzc3dvcmR9OntwYXNzd29yZH06XCAmKyXDqT4="
 	for kind, body := range map[string][2]string{
 		jsonType: {`{"as":"<{username}> {user}","p":"{password}","key":"{basic}"}`,
-			`{"as":"<u\"1> {user}","p":"{password}\\ &+%é>","key":"` + basic + `"}`},
+			`{"as":"<u\"{password}> {user}","p":"{password}:\\ &+%é>","key":"` + basic + `"}`},
 		formType: {"as=%3C{username}%3E&p={password}&key={basic}",
-			"as=%3Cu%221%3E&p=%7Bpassword%7D%5C+%26%2B%25%C3%A9%3E&key=dSIxOntwYXNzd29yZH1cICYrJcOpPg%3D%3D"},
+			"as=%3Cu%22%7Bpassword%7D%3E&p=%7Bpassword%7D%3A%5C+%26%2B%25%C3%A9%3E&key=" + url.QueryEscape(basic)},
 	} {
 		cfg := loginConfig(nil)
-		cfg.Username, cfg.Password, cfg.Body = `u"1`, secret.New(`{password}\ &+%é>`), secret.New(body[0])
+		cfg.Username, cfg.Password = `u"{password}`, secret.New(`{password}:\ &+%é>`)
+		cfg.Body = secret.New(body[0])
 		cfg.Headers = secrets(map[string]string{
 			"content-type": kind, "authorization": "Basic {basic}", "x-login": "{username}/{password} {user}",
 		})
 		want := sentLogin{method: "POST", address: loginURL, payload: body[1], fields: http.Header{
 			"Accept": {jsonType}, "Content-Type": {kind}, authorization: {"Basic " + basic},
-			"X-Login": {`u"1/{password}\ &+%é> {user}`},
+			"X-Login": {`u"{password}/{password}:\ &+%é> {user}`},
 		}}
 		sent, _, err := loginTo(t, mustLogin(t, cfg), "", http.StatusOK, http.Header{"Set-Cookie": {"sid=s1"}}, "")
 		if err != nil || !reflect.DeepEqual(sent, want) {
@@ -164,17 +153,16 @@ func TestLoginConfigReferences(t *testing.T) {
 // of a form, and leaves the body of a login without one as it is.
 func TestLoginBodyText(t *testing.T) {
 	for _, tc := range []struct{ kind, body, member, tenant, want string }{
-		{jsonType, ` ["user"]`, "", "", ` ["user"]`},
+		{jsonType, ` ["user"]`, "", "", ` ["user"]`}, {jsonType, "", "", "", ""},
+		{textType, oddText + "/", "", "", oddText + "/"},
+		{textType, oddText + "=", "", "", oddText + "="},
 		{jsonType, ` {"user":"u"}`, "site", "", ` {"user":"u"}`},
-		{jsonType, `{"user":"u"}`, "site", "alpha", `{"user":"u","site":"alpha"}`},
 		{textType, `{"user":"u"}`, "site", "alpha", `{"user":"u","site":"alpha"}`},
 		{jsonType, " { \"a\" : [1, 2] }\n", "site", "alpha", `{"a":[1, 2],"site":"alpha"}`},
 		{jsonType, `{}`, `s"te`, "alpha", `{"s\"te":"alpha"}`},
-		{jsonType, `{"user":"u"}`, "site", `a","admin":"1`, `{"user":"u","site":"a\",\"admin\":\"1"}`},
 		{jsonType, `{"id":1,"params":{"user":"u","in":{}},"x":{"params":2}}`, "params.in.db", "alpha",
 			`{"id":1,"x":{"params":2},"params":{"user":"u","in":{"db":"alpha"}}}`},
 		{formType, "user=%75+&a", "", "", "user=%75+&a"},
-		{formType, "user=u", "site", "", "user=u"},
 		{formType, "user=u", "site", "alpha", "user=u&site=alpha"},
 		{formType, "", "a&b.c", "a&admin=1 é", "a%26b.c=a%26admin%3D1+%C3%A9"},
 	} {
@@ -195,13 +183,8 @@ func TestSplitForm(t *testing.T) {
 		body, want string
 		err        error
 	}{
-		{"", "site=", nil},
-		{"user=u", "user=u&site=", nil},
 		{"user=u&Site=a&site.a=b", "user=u&Site=a&site.a=b&site=", nil},
-		{"site=a", "", errHasMember},
 		{"user=u&si%74e", "", errHasMember},
-		{"user=%zz", "", errNoForm},
-		{"user=u;site=a", "", errNoForm},
 	} {
 		before, after, err := splitForm(tc.body, "site")
 		if before != tc.want || after != "" || !errors.Is(err, tc.err) {
@@ -218,6 +201,7 @@ func FuzzLoginBody(f *testing.F) {
 	f.Add(`a"b\`, "{username}{password}{basic}", "&=+%")
 	f.Add("\u00e9", " p ", "\u2028\x00")
 	f.Add("u", "p\n", "alpha")
+	f.Add("u\t", "p", "alpha")
 	f.Add("\xff", "p", "alpha")
 	clean := regexp.MustCompile(`^\P{Cc}+$`)
 	f.Fuzz(func(t *testing.T, user, password, tenant string) {
@@ -268,34 +252,6 @@ func membersOf(t *testing.T, kind, body string) map[string]string {
 	return members
 }
 
-func TestSplitBody(t *testing.T) {
-	const body = `{"user":"u","params":{"db":"d","list":[{}],"none":null}}`
-	for _, tc := range []struct {
-		doc, path string
-		want      error
-	}{
-		{body, "site", nil},
-		{body, "params.site", nil},
-		{body, "user", errHasMember},
-		{body, "params", errHasMember},
-		{body, "params.db", errHasMember},
-		{body, "params.none", errHasMember},
-		{body, "absent.site", errNoObject},
-		{body, "user.site", errNoObject},
-		{body, "params.list.site", errNoObject},
-		{body, "params.none.site", errNoObject},
-		{`{"user":"u","user":"v"}`, "site", errNoObject},
-		{`["user"]`, "site", errNoObject},
-		{"", "site", errNoObject},
-	} {
-		before, after, err := splitBody(tc.doc, tc.path)
-		if !errors.Is(err, tc.want) || (before == "") != (tc.want != nil) || (after == "") != (tc.want != nil) {
-			t.Errorf("splitBody(%s, %s) = %q, %q, %v, want %v and no text with an error", tc.doc, tc.path, before,
-				after, err, tc.want)
-		}
-	}
-}
-
 // membersAt returns, read with encoding/json, the members of the object that holds the
 // member at path in doc, and the name of that member; false when no object can.
 func membersAt(doc, path string) (members map[string]json.RawMessage, name string, ok bool) {
@@ -321,6 +277,18 @@ func FuzzSplitBody(f *testing.F) {
 	f.Add(`{"a":null}`, "a", "alpha")
 	f.Add(`{"":{}}`, ".{", "")
 	f.Add(`{}`, "\xff", "\xff")
+	f.Add(`["user"]`, "site", "alpha")
+	f.Add(`{"SITE":"x"}`, "site", "alpha")
+	f.Add("", "site", "alpha")
+	for _, path := range []string{
+		"params", "params.db", "params.none", "absent.site", "user.site", "params.list.site", "params.none.site",
+	} {
+		f.Add(`{"user":"u","params":{"db":"d","list":[{}],"none":null}}`, path, "alpha")
+	}
+	for _, path := range []string{"site", "site.db"} {
+		f.Add(`{"site_id":1,"my_site":2,"a_site_b":3,"si":4,"site":{},"other":5}`, path, "alpha")
+		f.Add(`{"site_id":1,"my_site":2,"a_site_b":3,"si":4}`, path, "alpha")
+	}
 	f.Fuzz(func(t *testing.T, body, path, tenant string) {
 		path, tenant = strings.ToValidUTF8(path, "\ufffd"), "t"+strings.ToValidUTF8(tenant, "\ufffd")
 		members, name, ok := membersAt(body, path)
@@ -332,8 +300,9 @@ func FuzzSplitBody(f *testing.F) {
 			want = errNoObject
 		}
 		before, after, err := splitBody(body, path)
-		if !errors.Is(err, want) {
-			t.Fatalf("splitBody(%q, %q) = %v, want %v", body, path, err, want)
+		if !errors.Is(err, want) || err != nil && before+after != "" {
+			t.Fatalf("splitBody(%q, %q) = %q, %q, %v, want %v and no text with an error", body, path, before, after,
+				err, want)
 		}
 		if err == nil {
 			b := loginBody{spell: jsonfast.EscapeString, before: secret.New(before), after: secret.New(after)}

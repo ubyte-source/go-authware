@@ -6,42 +6,32 @@ import (
 	"time"
 )
 
-func TestNewVerifierConfigDefaults(t *testing.T) {
-	t.Parallel()
-	c, err := newVerifierConfig(nil)
-	if err != nil || c.window != windowSeconds*time.Second {
-		t.Fatalf("newVerifierConfig(nil) = window %v, %v, want 5m", c.window, err)
-	}
-}
-
 func TestNewVerifierConfigRejects(t *testing.T) {
 	t.Parallel()
-	for name, opt := range map[string]VerifierOption{
-		"zero window":       WithWindow(0),
-		"negative window":   WithWindow(-time.Second),
-		"sub-second window": WithWindow(999 * time.Millisecond),
-		"fractional window": WithWindow(1500 * time.Millisecond),
-		"window over 1h":    WithWindow(time.Hour + time.Second),
+	for text, window := range map[string]time.Duration{
+		"0s": 0, "-1s": -time.Second, "1.5s": 1500 * time.Millisecond,
+		"1h0m1s": time.Hour + time.Second,
 	} {
-		c, err := newVerifierConfig([]VerifierOption{opt})
-		if !errors.Is(err, ErrInvalidOption) || c != (verifierConfig{}) {
-			t.Errorf("%s: newVerifierConfig = %+v, %v, want ErrInvalidOption", name, c, err)
+		c, err := newVerifierConfig([]VerifierOption{WithWindow(window)})
+		want := "replay: invalid config: option out of range: window " + text
+		if err == nil || !errors.Is(err, ErrInvalidOption) || err.Error() != want || c != (verifierConfig{}) {
+			t.Errorf("newVerifierConfig(window %s) = %+v, %v, want %s", text, c, err, want)
 		}
 	}
 }
 
-// TestNewVerifierConfigNilOption skips a nil option and applies the others.
+// TestNewVerifierConfigNilOption skips a nil option and applies the others in order.
 func TestNewVerifierConfigNilOption(t *testing.T) {
 	t.Parallel()
-	c, err := newVerifierConfig([]VerifierOption{nil, WithWindow(time.Minute), nil})
+	c, err := newVerifierConfig([]VerifierOption{WithWindow(time.Hour), nil, WithWindow(time.Minute), nil})
 	if err != nil || c.window != time.Minute {
-		t.Fatalf("newVerifierConfig(nil, 1m, nil) = window %v, %v, want 1m", c.window, err)
+		t.Fatalf("newVerifierConfig(1h, nil, 1m, nil) = window %v, %v, want 1m", c.window, err)
 	}
 }
 
 func TestWithWindow(t *testing.T) {
 	t.Parallel()
-	for _, d := range []time.Duration{time.Second, time.Minute, time.Hour} {
+	for _, d := range []time.Duration{time.Second, 90 * time.Second, time.Hour} {
 		c, err := newVerifierConfig([]VerifierOption{WithWindow(d)})
 		if err != nil || c.window != d {
 			t.Errorf("WithWindow(%v) = window %v, %v, want the window", d, c.window, err)

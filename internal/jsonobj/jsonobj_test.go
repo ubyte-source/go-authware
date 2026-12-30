@@ -24,64 +24,20 @@ var (
 	errStop = errors.New("test: stop")
 )
 
+const repeatedName = `{"a":1,"a":2}`
+
+// oddText is a text that a trim, a change of case, a dropped control byte and a cut at
+// 64 bytes all alter; a test ends it, and oddJSON, its JSON string, in "/" or in "=".
 const (
-	repeatedName = `{"a":1,"a":2}`
-	jsonNull     = "null"
+	oddText = " \x01Odd bytes, and more of them than the 64 that a cut might keep of a text"
+	oddJSON = `" \u0001Odd bytes, and more of them than the 64 that a cut might keep of a text`
 )
 
 // levels is the documented nesting bound, the top object included.
 const levels = 32
 
-// sharedNames is a document whose objects share names but repeat none.
-const sharedNames = `{"k":{"k":{"k":1}},"a":[{"k":1},{"k":[{"k":2}]}]}`
-
 // nest returns n nested arrays.
 func nest(n int) string { return strings.Repeat("[", n) + strings.Repeat("]", n) }
-
-// memberPairs lists the name=value pairs Iterate hands over for body.
-func memberPairs(body string) ([]string, error) {
-	var got []string
-	err := Iterate(body, errTest, func(name, value string) error {
-		got = append(got, name+"="+value)
-		return nil
-	})
-	return got, err
-}
-
-func TestIterate(t *testing.T) {
-	t.Parallel()
-	got, err := memberPairs(" \t\r\n{\"a\":\"x\",\"b\\u0063\":[1,{\"n\":null}],\"e\":{}} \n")
-	want := []string{`a="x"`, `bc=[1,{"n":null}]`, `e={}`}
-	if err != nil || strings.Join(got, "|") != strings.Join(want, "|") {
-		t.Fatalf("Iterate = %q, %v, want %q", got, err, want)
-	}
-	if got, err := memberPairs(`{}`); err != nil || len(got) != 0 {
-		t.Fatalf("Iterate({}) = %q, %v, want no member", got, err)
-	}
-	if got, err := memberPairs(`{"a":` + nest(levels-1) + `}`); err != nil || len(got) != 1 {
-		t.Fatalf("Iterate(%d levels) = %q, %v, want one member", levels, got, err)
-	}
-	// A name may repeat in different objects.
-	if got, err := memberPairs(sharedNames); err != nil || len(got) != 2 {
-		t.Fatalf("Iterate(%s) = %q, %v, want two members", sharedNames, got, err)
-	}
-}
-
-func TestIterateRejects(t *testing.T) {
-	t.Parallel()
-	for _, body := range []string{
-		``, `null`, `42`, `["a"]`, nest(levels), nest(levels + 1),
-		`{"a":"x"`, `{"a":"x",}`, `{a:"x"}`, `{"a":"x"} {"b":"y"}`, `{"a":tru}`, `{"a":01}`,
-		`{"a":"\x"}`, "{\"a\":\"x\ty\"}", "{\"a\":\"\xff\"}", "{\"\x87\":[]}",
-		`{"a":"\ud800"}`, `{"\udc00":1}`, `{"a":` + nest(levels) + `}`,
-		repeatedName, `{"a":1,"\u0061":2}`, `{"r":{"k":1,"k":2}}`, `{"r":{"o":{"k":1,"\u006b":2}}}`,
-		`{"r":[{"k":1,"k":2}]}`, `{"r":{"a":[1,[{"o":{"k":1,"k":2}}]]}}`, `{"r":{"k":1,"k":2},"x":tru}`,
-	} {
-		if _, err := memberPairs(body); !errors.Is(err, errTest) || err.Error() != errTest.Error() {
-			t.Errorf("Iterate(%q) err = %v, want errTest itself", body, err)
-		}
-	}
-}
 
 // TestIterateRefusalAllocs refuses, without allocating, a document of each fault whose
 // walk allocates nothing: no JSON, no object, nested too deep, a name repeated.
@@ -111,6 +67,8 @@ func TestWalk(t *testing.T) {
 		{` {"a":"x\u0063","b\u0063":[1,{"n":null}],"e":{}} `, `={|a="x\u0063"|bc=[|=1|={|n=null|=}|=]|e={|=}|=}`},
 		{`[true,"x"]`, `=[|=true|="x"|=]`},
 		{`-1.5e3`, `=-1.5e3`},
+		{`{` + oddJSON + `/":` + oddJSON + `/",` + oddJSON + `=":0}`,
+			"={|" + oddText + "/=" + oddJSON + `/"|` + oddText + "==0|=}"},
 	} {
 		if got, err := tokens(tc[0]); err != nil || strings.Join(got, "|") != tc[1] {
 			t.Errorf("Walk(%s) = %q, %v, want %q", tc[0], strings.Join(got, "|"), err, tc[1])
@@ -141,10 +99,6 @@ func TestRefusal(t *testing.T) {
 	if !errors.Is(refused, errTest) || refused.Error() != want {
 		t.Fatalf("Refusal(errTest) = %v, want %q wrapping errTest", refused, want)
 	}
-	if err := Iterate(repeatedName, refused, func(_, _ string) error { return nil }); !errors.Is(err, errTest) ||
-		err.Error() != want {
-		t.Fatalf("Iterate(%s, Refusal(errTest)) = %v, want %q", repeatedName, err, want)
-	}
 }
 
 func TestIterateCallbackError(t *testing.T) {
@@ -156,23 +110,6 @@ func TestIterateCallbackError(t *testing.T) {
 	})
 	if !errors.Is(err, errStop) || errors.Is(err, errTest) || calls != 1 {
 		t.Fatalf("Iterate = %v after %d calls, want errStop alone after 1", err, calls)
-	}
-}
-
-func TestIterateManyMembers(t *testing.T) {
-	t.Parallel()
-	const many = 100
-	parts := make([]string, 0, many+1)
-	for i := range many {
-		parts = append(parts, `"a`+strconv.Itoa(i)+`":0`)
-	}
-	body := "{" + strings.Join(parts, ",") + "}"
-	if got, err := memberPairs(body); err != nil || len(got) != many {
-		t.Fatalf("Iterate over %d distinct members = %d, %v; want all", many, len(got), err)
-	}
-	repeat := "{" + strings.Join(append(parts, `"a`+strconv.Itoa(many-1)+`":1`), ",") + "}"
-	if _, err := memberPairs(repeat); !errors.Is(err, errTest) {
-		t.Fatalf("Iterate with member %d repeated = %v, want errTest", many-1, err)
 	}
 }
 
@@ -228,48 +165,6 @@ func TestIterateCostIsLinear(t *testing.T) {
 	}
 	t.Errorf("Iterate took %s, want at most %d and %d times (linear at any depth)",
 		got, costMargin, costMargin*costScale)
-}
-
-// escapedSiblings returns an object whose one member holds n objects in an array,
-// each named "k" by an escape, so Iterate decodes n names but holds one at a time.
-func escapedSiblings(n int) string {
-	return `{"a":[` + strings.Repeat(`{"\u006b":0},`, n-1) + `{"\u006b":0}]}`
-}
-
-func TestIterateAllocsFollowTheOpenNames(t *testing.T) {
-	fn := func(_, _ string) error { return nil }
-	for _, n := range []int{costItems, costScale * costItems} {
-		body := escapedSiblings(n)
-		assertAllocs(t, 1, func() {
-			if err := Iterate(body, errTest, fn); err != nil {
-				t.Fatalf("Iterate(%d escaped siblings) = %v, want nil", n, err)
-			}
-		})
-	}
-}
-
-func TestIterateAllocs(t *testing.T) {
-	body := `{"access_token":"t","token_type":"Bearer","expires_in":3600,"scope":"a b","x":[{"k":{"k":1}},{"k":2}]}`
-	fn := func(_, _ string) error { return nil }
-	assertAllocs(t, 0, func() {
-		if err := Iterate(body, errTest, fn); err != nil {
-			t.Fatalf("Iterate = %v, want nil", err)
-		}
-	})
-}
-
-func TestString(t *testing.T) {
-	t.Parallel()
-	if s, err := String("kid", `"k\u0031"`, errTest); err != nil || s != "k1" {
-		t.Fatalf(`String("k1") = %q, %v, want k1`, s, err)
-	}
-	s, err := String("kid", `7`, errTest)
-	if want := "test: invalid: kid is not a string"; s != "" || err == nil || err.Error() != want {
-		t.Fatalf("String(7) = %q, %v, want %q", s, err, want)
-	}
-	if !errors.Is(err, errTest) {
-		t.Fatalf("String(7) err = %v, want errTest", err)
-	}
 }
 
 // loneSurrogate reports whether the JSON text raw, which holds no escaped
@@ -394,15 +289,27 @@ func referenceName(dec *json.Decoder) string {
 }
 
 func FuzzIterate(f *testing.F) {
+	var many strings.Builder
+	for i := range 100 {
+		many.WriteString(`"a` + strconv.Itoa(i) + `":0,`)
+	}
 	for _, s := range []string{
 		`{}`, ` {"a":"x","b\u0063":[1,{"n":null}]} `, repeatedName, `{"a":1,"\u0061":2}`,
 		`{"\ud800":1}`, `{"\ud83d\ude00":1}`, `{"a":"\ud800"}`, `{"a":"\\ud800"}`, `{"a":` + nest(levels-1) + `}`,
 		`{"a":` + nest(levels) + `}`, `[1]`, `{"a":1}}`, `]{}`, "{\"a\":\"\xff\"}",
 		`{"o":{"b":"x\u0079","b\u0063":null},"r":{"k":1,"\u006b":2},"n":null,"s":"t\tu","e":{}}`,
-		`{"o":{"b":"x\u0079","b\u0063":null},"n":null,"s":"t\tu","e":{}}`, sharedNames,
+		`{"o":{"b":"x\u0079","b\u0063":null},"n":null,"s":"t\tu","e":{}}`,
+		`{"k":{"k":{"k":1}},"a":[{"k":1},{"k":[{"k":2}]}]}`,
 		`{"r":[{"k":1,"k":2}]}`, `{"r":{"a":[1,[{"o":{"k":1,"\u006b":2}}]]}}`,
 		"{\"a\" : [1, 2 ] ,\"o\":\n\t{ \"b\" : [ \"x\" ,\n3 ] } }",
-		`{"x":1e400,"a":` + nest(levels) + `,"z":0}`,
+		`{"x":1e400,"a":` + nest(levels) + `,"z":0}`, ``, `null`, `42`, `{"a":"x"`, `{"a":"x",}`, `{a:"x"}`,
+		`{"a":tru}`, `{"a":01}`, `{"a":"\x"}`, "{\"a\":\"x\ty\"}", " \t\r\n{\"a\":0} \n",
+		`{"a":1} {}`, "{\"\x87\":0}", `{"\udc00":1}`, "{" + many.String() + `"b":0}`,
+		"{" + many.String() + `"a99":0}`, `{"a":"k\u0031"}`, `{"a":"x" "b":0}`, `{"a":[1,,2]}`,
+		"  ", `{"a":"x",`, `"x"`, `{"a":null}`, `{"a":"\ud83d\ude00\/"}`, `{"a":" Xy ","b":false}`, "\ufeff{}", `{}x`,
+		`{}/`, `{}=`,
+		`{` + oddJSON + `/":` + oddJSON + `/",` + oddJSON + `=":` + oddJSON + `="}`,
+		`{` + oddJSON + `/":1,` + oddJSON + `=":2}`,
 	} {
 		f.Add(s)
 	}
@@ -442,13 +349,17 @@ func referenceString(value string) (string, bool) {
 	return s, value[0] == '"' && json.Unmarshal([]byte(value), &s) == nil
 }
 
+// refusalText is the text that refuses the member name, whose value is no string.
+func refusalText(name string) string { return errTest.Error() + ": " + name + " is not a string" }
+
 // checkString fails unless String decodes a string value as encoding/json does
 // and refuses any other value.
 func checkString(t *testing.T, name, value string) {
 	t.Helper()
 	want, ok := referenceString(value)
 	got, err := String(name, value, errTest)
-	if ok && (err != nil || got != want) || !ok && (got != "" || !errors.Is(err, errTest)) {
+	if ok && (err != nil || got != want) ||
+		!ok && (got != "" || !errors.Is(err, errTest) || err.Error() != refusalText(name)) {
 		t.Fatalf("String(%s) = %q, %v; want %q, a string %t", value, got, err, want, ok)
 	}
 }
@@ -465,8 +376,9 @@ func checkCopyString(t *testing.T, name, value string) {
 	}
 	got := unset
 	err := CopyString(&got, name, value, errTest)
-	accepted := ok || value == jsonNull
-	if got != want || accepted != (err == nil) || err != nil && !errors.Is(err, errTest) {
+	accepted := ok || value == "null"
+	if got != want || accepted != (err == nil) ||
+		err != nil && (!errors.Is(err, errTest) || err.Error() != refusalText(name)) {
 		t.Fatalf("CopyString(%s) = %q, %v; want %q, accepted %t", value, got, err, want, accepted)
 	}
 }
@@ -518,32 +430,13 @@ func BenchmarkIterate(b *testing.B) {
 	}
 }
 
-// testName is the member name of the CopyString tests.
-const testName = "scope"
-
-func TestCopyString(t *testing.T) {
-	t.Parallel()
-	const tabbed = "a\tb"
-	var s string
-	if err := CopyString(&s, testName, `"a\tb"`, errTest); err != nil || s != tabbed {
-		t.Fatalf("CopyString = %q, %v, want %q", s, err, tabbed)
-	}
-	if err := CopyString(&s, testName, jsonNull, errTest); err != nil || s != tabbed {
-		t.Fatalf("CopyString(null) = %q, %v; want s untouched", s, err)
-	}
-	err := CopyString(&s, testName, "7", errTest)
-	if !errors.Is(err, errTest) || err.Error() != errTest.Error()+": "+testName+" is not a string" || s != tabbed {
-		t.Fatalf("CopyString(7) = %q, %v; want errTest and s untouched", s, err)
-	}
-}
-
 // TestCopyStringCopies pins the one allocation of a plain value: the copy that
 // frees the body.
 func TestCopyStringCopies(t *testing.T) {
 	var s string
 	plain := `"a plain value of 32 bytes, long"`
 	assertAllocs(t, 1, func() {
-		if err := CopyString(&s, testName, plain, errTest); err != nil {
+		if err := CopyString(&s, "scope", plain, errTest); err != nil {
 			t.Fatalf("CopyString(%s) = %v, want nil", plain, err)
 		}
 	})

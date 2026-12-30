@@ -6,17 +6,16 @@ import (
 	"encoding/base64"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
 
-// The coordinate sizes of the curves, and where a line break splits a
-// signature.
+// The coordinate sizes of the curves.
 const (
 	p256Bytes = 32
 	p384Bytes = 48
 	p521Bytes = 66
-	breakAt   = 4
 )
 
 func TestKeyKindZeroFitsNoKey(t *testing.T) {
@@ -28,6 +27,7 @@ func TestKeyKindZeroFitsNoKey(t *testing.T) {
 }
 
 func TestLookupAlgorithm(t *testing.T) {
+	names := make([]string, 0, len(acceptedAlgs()))
 	for _, want := range []algorithm{
 		{name: algRS256, kind: kindRSA, hash: crypto.SHA256},
 		{name: algRS384, kind: kindRSA, hash: crypto.SHA384},
@@ -46,8 +46,12 @@ func TestLookupAlgorithm(t *testing.T) {
 		if got, ok := lookupAlgorithm(want.name); !ok || got != want {
 			t.Errorf("lookupAlgorithm(%q) = %+v, %v; want %+v", want.name, got, ok, want)
 		}
+		names = append(names, want.name)
 	}
-	for _, name := range []string{"", "none", "hs256", "HSxx6", "HS256 ", "RSA-OAEP", crvEd25519, "ES256K"} {
+	if !slices.Equal(names, acceptedAlgs()) {
+		t.Errorf("names of the algorithms = %q, want %q", names, acceptedAlgs())
+	}
+	for _, name := range []string{"hs256", "HS256 ", "RSA-OAEP", crvEd25519, "ES256K"} {
 		if got, ok := lookupAlgorithm(name); ok || got != (algorithm{}) {
 			t.Errorf("lookupAlgorithm(%q) = %+v, %v, want no algorithm", name, got, ok)
 		}
@@ -56,57 +60,44 @@ func TestLookupAlgorithm(t *testing.T) {
 
 const hs256Header = `{"alg":"HS256"}`
 
-// TestParseJWSSplitFailure refuses a token that is not three segments before
-// decoding any of them.
-func TestParseJWSSplitFailure(t *testing.T) {
-	head := segment(hs256Header)
-	for _, raw := range []string{head + jwsSeparator + segment(emptyObject), head + ".." + segment(emptyObject) + "."} {
-		if tok, err := parseJWS(raw, new([]byte)); !reflect.ValueOf(tok).IsZero() || !errors.Is(err, errSegments) {
-			t.Errorf("parseJWS(%q) = %+v, %v, want the zero token, errSegments", raw, tok, err)
-		}
-	}
-}
-
 func TestParseJWS(t *testing.T) {
 	head, sig := segment(hs256Header), segment(strings.Repeat("s", p256Bytes))
 	fill := func(size int) string {
 		return head + jwsSeparator + strings.Repeat("A", size-len(head)-len(sig)-2) + jwsSeparator + sig
 	}
+	const (
+		segments = "malformed token: not three segments"
+		header   = "malformed token: header is not base64url"
+		payload  = "malformed token: payload is not base64url"
+		last     = "malformed token: signature is not base64url"
+	)
 	tests := []struct {
 		name  string
 		token string
-		want  error
+		want  string
 	}{
-		{"max size", fill(tokenLimit), nil},
-		{"over max size", fill(tokenLimit + 1), errTokenTooLarge},
-		{"one dot", head + jwsSeparator + segment(emptyObject), errMalformedToken},
-		{"three dots", head + ".." + sig + jwsSeparator, errMalformedToken},
-		{"line break", head + jwsSeparator + segment(emptyObject) + jwsSeparator + sig[:breakAt] + "\n" + sig[breakAt:],
-			errSignatureEncoding},
-		{"padding", head + jwsSeparator + segment(emptyObject) + jwsSeparator + sig + "=", errSignatureEncoding},
-		{"std alphabet", head + jwsSeparator + segment(emptyObject) + ".ab+/", errMalformedToken},
-		{"signature padding bits", head + jwsSeparator + segment(emptyObject) + ".AB", errMalformedToken},
-		{"payload padding bits", head + ".AB." + sig, errPayloadEncoding},
-		{"payload line break", head + ".e30\n." + sig, errPayloadEncoding},
-		{"header padding", "e30=." + segment(emptyObject) + jwsSeparator + sig, errHeaderEncoding},
-		{"empty header", jwsSeparator + segment(emptyObject) + jwsSeparator + sig, errMalformedToken},
-		{"empty signature", head + jwsSeparator + segment(emptyObject) + jwsSeparator, nil},
+		{"max size", fill(tokenLimit), ""},
+		{"over max size", strings.Repeat("A", tokenLimit+1), "token too large"},
+		{"one dot", head + jwsSeparator + segment(emptyObject), segments},
+		{"padding", head + jwsSeparator + segment(emptyObject) + jwsSeparator + sig + "=", last},
+		{"final space", head + jwsSeparator + segment(emptyObject) + jwsSeparator + sig + " ", last},
+		{"payload padding bits", head + ".AB." + sig, payload},
+		{"header padding", "e30=." + segment(emptyObject) + jwsSeparator + sig, header},
+		{"empty header", "e30.e30.", "malformed token: no alg"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			tok, err := parseJWS(tc.token, new([]byte))
-			if !errors.Is(err, tc.want) {
-				t.Fatalf("parseJWS = %v, want %v", err, tc.want)
-			}
-			if err != nil && !reflect.ValueOf(tok).IsZero() {
-				t.Fatalf("parseJWS = %+v, %v, want the zero token with the error", tok, err)
-			}
-			refusal := (&oauthAuthenticator{}).tokenFailure
-			if err != nil && !errors.Is(err, errTokenTooLarge) && refusal(err).msg != string(errMalformedToken) {
-				t.Fatalf("parseJWS = %v, want a refusal the client reads as %q", err, errMalformedToken)
-			}
-			if err == nil {
+			if err == nil && tc.want == "" {
 				checkSegments(t, &tok, tc.token)
+				return
+			}
+			if err == nil || err.Error() != tc.want || !reflect.ValueOf(tok).IsZero() {
+				t.Fatalf("parseJWS = %+v, %v, want the zero token and %q", tok, err, tc.want)
+			}
+			class, _, _ := strings.Cut(tc.want, ": ")
+			if got := (&oauthAuthenticator{}).tokenFailure(err).msg; got != class {
+				t.Fatalf("parseJWS = %v, which the client reads as %q, want %q", err, got, class)
 			}
 		})
 	}
@@ -125,42 +116,20 @@ func checkSegments(t *testing.T, tok *jws, raw string) {
 	}
 }
 
-// TestParseJWSBuffer decodes tokens of different sizes into one buffer: the
-// signing input, the segments and the scratch sit back to back in its array,
-// and the claims are a copy.
+// TestParseJWSBuffer decodes a token into a buffer with room for its input and segments
+// alone: it grows, they and the scratch sit back to back in its array, and the claims
+// are a copy.
 func TestParseJWSBuffer(t *testing.T) {
-	mac := []byte(testLongSecret)
-	long := signToken(t, algHS512, mac, "k", claimsWith(map[string]any{claimSub: strings.Repeat("u", 900)}))
-	short := signToken(t, algHS256, mac, "", testClaims())
-	buf := new([]byte)
-	for _, raw := range []string{long, short, long} {
-		tok, err := parseJWS(raw, buf)
-		if err != nil {
-			t.Fatalf("parseJWS(%.20q) = %v, want a token", raw, err)
-		}
-		checkBackToBack(t, raw, &tok, (*buf)[:cap(*buf)])
-	}
-	// A buffer that holds the input and the segments but not the scratch grows.
-	*buf = make([]byte, 0, strings.LastIndexByte(short, '.')+len(short))
-	tok, err := parseJWS(short, buf)
+	payload := mustJSON(t, testClaims())
+	raw := signRaw(t, algHS256, []byte(testLongSecret), hs256Header, payload)
+	buf := make([]byte, 0, strings.LastIndexByte(raw, '.')+len(raw))
+	tok, err := parseJWS(raw, &buf)
 	if err != nil {
-		t.Fatalf("parseJWS(%.20q) = %v, want a token", short, err)
+		t.Fatalf("parseJWS = %v, want a token", err)
 	}
-	checkBackToBack(t, short, &tok, (*buf)[:cap(*buf)])
-}
-
-// checkBackToBack requires tok, parsed from raw into whole, to hold the
-// signing input, the signature and the scratch back to back in whole, and the
-// claims as a copy that outlives a change of whole.
-func checkBackToBack(t *testing.T, raw string, tok *jws, whole []byte) {
-	t.Helper()
-	parts := strings.Split(raw, jwsSeparator)
-	header, herr := base64.RawURLEncoding.DecodeString(parts[0])
-	payload, perr := base64.RawURLEncoding.DecodeString(parts[1])
-	at := len(tok.signingInput) + len(header) + len(payload)
-	if herr != nil || perr != nil || string(tok.signingInput) != parts[0]+jwsSeparator+parts[1] ||
-		&tok.signingInput[0] != &whole[0] || &tok.signature[0] != &whole[at] {
-		t.Fatalf("parseJWS(%.20q) = %+v, want the input and the segments back to back in the buffer", raw, tok)
+	whole, at := buf[:cap(buf)], len(tok.signingInput)+len(hs256Header)+len(payload)
+	if &tok.signingInput[0] != &whole[0] || &tok.signature[0] != &whole[at] {
+		t.Fatalf("parseJWS = %+v, want the input and the segments back to back in the buffer", tok)
 	}
 	if room := tok.scratch(); len(room) != 0 || cap(room) < verifyScratch ||
 		&room[:1][0] != &whole[at+len(tok.signature)] {
@@ -168,7 +137,7 @@ func checkBackToBack(t *testing.T, raw string, tok *jws, whole []byte) {
 			verifyScratch)
 	}
 	whole[at-1] ^= 1
-	if tok.claims != string(payload) {
+	if tok.claims != payload {
 		t.Fatalf("claims after the buffer changed = %q, want the copy %q", tok.claims, payload)
 	}
 }
@@ -180,50 +149,58 @@ func TestParseHeader(t *testing.T) {
 		kid        string
 		accessType bool
 	}{
-		{`{"alg":"HS256"}`, nil, "", false},
 		{`{"alg":"RS256","kid":"k` + escape('\u00e9') + `"}`, nil, "k\u00e9", false},
-		{`{"alg":"ES256","typ":"JWT"}`, nil, "", false},
 		{`{"alg":"ES256","typ":"jwt"}`, nil, "", false},
-		{`{"alg":"ES256","typ":"at+jwt"}`, nil, "", true},
 		{`{"alg":"ES256","typ":"AT+JWT"}`, nil, "", true},
-		{`{"alg":"ES256","typ":"application/at+jwt"}`, nil, "", true},
-		{`{"alg":"HS256","jku":"https://evil.example","x5u":"x","jwk":{},"x5c":[]}`, nil, "", false},
-		{`{"alg":"ES256","typ":"application/jwt"}`, nil, "", false},
+		{`{"alg":"HS256","jku":"https://evil.example","x5u":"x","jwk":{},"x5c":[],"b64":false,"cty":"JWT"}`, nil, "",
+			false},
 		{`{"alg":"ES256","typ":"Application/JWT"}`, nil, "", false},
+		{`{"alg":"ES256","typ":"logout+jwt"}`, errTokenType, "", false},
+		{`{"alg":"ES256","typ":"at+jwt;x=1"}`, errTokenType, "", false},
+		{`{"alg":"ES256","typ":"application/xat+jwt"}`, errTokenType, "", false},
 		{`{"alg":"ES256","typ":"application/jose"}`, errTokenType, "", false},
-		{`{"alg":"ES256","typ":"applİcation/jwt"}`, errTokenType, "", false},
-		{`{"alg":"ES256","typ":"application/at+jwt+x"}`, errTokenType, "", false},
-		{`{"alg":"ES256","typ":""}`, errTokenType, "", false},
-		{`{"alg":"ES256","typ":1}`, errTypNotString, "", false},
-		{`{"alg":"HS256","crit":[]}`, errCriticalHeader, "", false},
-		{`{"alg":"HS256","crit":["exp"]}`, errCriticalHeader, "", false},
-		{`{"alg":"HS256","crit":"x"}`, errCriticalHeader, "", false},
-		{`{"crit":{},"alg":"HS256"}`, errCriticalHeader, "", false},
-		{`{"alg":"none"}`, errUnsupportedAlg, "", false},
-		{`{"alg":"HSxx6"}`, errUnsupportedAlg, "", false},
-		{`{"kid":"k"}`, errMalformedToken, "", false},
-		{`{"alg":5}`, errAlgNotString, "", false},
-		{`{"alg":"HS256","kid":7}`, errKidNotString, "", false},
-		{`{"alg":"HS256","alg":"HS256"}`, errHeaderShape, "", false},
-		{`{"alg":"HS256","` + escape('a') + `lg":"none"}`, errHeaderShape, "", false},
 		{`{"alg":"HS256"}x`, errHeaderShape, "", false},
-		{`{"alg":"HS256"`, errHeaderShape, "", false},
-		{`["alg","HS256"]`, errHeaderShape, "", false},
-		{`{"alg":"HS256","kid":"` + "\xff" + `"}`, errHeaderShape, "", false},
 	}
 	for _, tc := range tests {
 		h, err := parseHeader(tc.header)
-		if !errors.Is(err, tc.want) {
+		switch text := headerRefusal(tc.want); {
+		case !errors.Is(err, tc.want):
 			t.Errorf("parseHeader(%s) = %v, want %v", tc.header, err, tc.want)
-			continue
-		}
-		if err != nil && h != (joseHeader{}) {
-			t.Errorf("parseHeader(%s) = %+v, %v, want the zero header with the error", tc.header, h, err)
-		}
-		if err == nil && (h.kid != tc.kid || h.accessType != tc.accessType) {
+		case err != nil && (h != (joseHeader{}) || tokenText(err) != text):
+			t.Errorf("parseHeader(%s) = %+v, %v, want the zero header and a refusal the client reads as %q", tc.header,
+				h, err, text)
+		case err == nil && (h.kid != tc.kid || h.accessType != tc.accessType):
 			t.Errorf("parseHeader(%s) = %+v, want kid %q and access type %v", tc.header, h, tc.kid, tc.accessType)
 		}
 	}
+}
+
+// headerRefusal returns what the client reads when parseHeader fails with err.
+func headerRefusal(err error) string {
+	if errors.Is(err, errTokenType) || errors.Is(err, errCriticalHeader) {
+		return err.Error()
+	}
+	return "malformed token"
+}
+
+// TestParseHeaderQuotesWhatItRefuses names an alg or a typ that a token made up in the
+// refusal, which a log may hold, without the line break in it.
+func TestParseHeaderQuotesWhatItRefuses(t *testing.T) {
+	for header, want := range map[string]string{
+		`{"alg":"none\nx"}`:             `unsupported JWT algorithm: "none\nx"`,
+		`{"alg":"ES256","typ":"JWT\n"}`: `invalid JWT typ header: "JWT\n"`,
+		`{"kid":"k"}`:                   "malformed token: no alg",
+		`{"alg":5}`:                     "malformed token: alg is not a string",
+		`{"alg":"HS256","kid":7}`:       "malformed token: kid is not a string",
+		`{"alg":"HS256","typ":1}`:       "malformed token: typ is not a string",
+	} {
+		if _, err := parseHeader(header); err == nil || err.Error() != want {
+			t.Errorf("parseHeader(%s) = %v, want %s", header, err, want)
+		}
+	}
+}
+
+func TestJOSEHeaderSetTypeAllocs(t *testing.T) {
 	var h joseHeader
 	assertAllocs(t, 0, func() {
 		if err := h.setType(`"Application/AT+JWT"`); err != nil || !h.accessType {
@@ -240,8 +217,15 @@ func FuzzParseHeader(f *testing.F) {
 		`{"alg":"EdDSA","typ":"JWT","x5u":"u"}`, `{"alg":"PS512","kid":"😀"}`, `{"typ":"x","alg":"HS256"}`,
 		`{"crit":1,"alg":` + "\xff}", `{"alg":"none"}`, `{"alg":"ES256","typ":"applİcation/jwt"}`,
 		`{"alg":"HS256","x":{"a":1,"a":1}}`, `{"alg":"HS256","x":1e400,"y":[{"a":-1E+999}]}`,
+		`{"alg":"HS256","alg":"HS256"}`, `{"alg":"HS256"`, `{"alg":"HS256","kid":"` + "\xff" + `"}`,
+		`{"alg":"HSxx6"}`, `{"alg":"HS256","crit":"x"}`, `{"alg":"HS256","crit":{}}`,
 	} {
 		f.Add([]byte(s))
+	}
+	for _, header := range []string{`{"alg":"HS256","kid":"a","typ":"at+jwt"}`, `{"alg":"HS256","crit":["b64"]}`} {
+		for _, doc := range variations(f, header) {
+			f.Add([]byte(doc))
+		}
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		h, err := parseHeader(string(data))
@@ -262,6 +246,9 @@ func FuzzParseJWS(f *testing.F) {
 	f.Add(segment(`{"alg":"EdDSA"}`) + "..")
 	f.Add(segment(`{"alg":"HS256","crit":[]}`) + ".e30.AB")
 	f.Add(segment(`{"alg":"HS256","typ":"x"}`) + ".e30=.")
+	for _, token := range spoiled(segment(`{"alg":"HS256" }`) + ".e30.AA") {
+		f.Add(token)
+	}
 	f.Fuzz(func(t *testing.T, raw string) {
 		tok, err := parseJWS(raw, new([]byte))
 		want, wantErr := referenceJWS(raw)
@@ -273,6 +260,23 @@ func FuzzParseJWS(f *testing.F) {
 			t.Fatalf("parseJWS(%q) = %+v, %v; want %+v, %v", raw, got, err, want, wantErr)
 		}
 	})
+}
+
+// spoiled returns token with, in each of its three segments at a time, a line break
+// after its last letter, and with that letter the next of the alphabet, which sets a
+// bit that no byte takes.
+func spoiled(token string) []string {
+	var out []string
+	segments := strings.Split(token, jwsSeparator)
+	for i, s := range segments {
+		last := len(s) - 1
+		for _, end := range []string{s[last:] + "\n", string(s[last] + 1)} {
+			changed := slices.Clone(segments)
+			changed[i] = s[:last] + end
+			out = append(out, strings.Join(changed, jwsSeparator))
+		}
+	}
+	return out
 }
 
 func BenchmarkLookupAlgorithm(b *testing.B) {

@@ -8,76 +8,6 @@ import (
 	"testing"
 )
 
-// The credential of the Authorization header cases, and the refusals of a
-// missing and of a malformed ApiKey credential.
-const (
-	testMyKey        = "my-key"
-	refusedMissing   = "no ApiKey credentials"
-	refusedMalformed = "malformed ApiKey credentials"
-)
-
-func TestAuthorizationCredential(t *testing.T) {
-	tests := []struct {
-		header string
-		cred   string
-		want   error
-		msg    string
-	}{
-		{"ApiKey my-key", testMyKey, nil, ""},
-		{"APIKEY my-key", testMyKey, nil, ""},
-		{"Api", "", ErrMissingCredentials, refusedMissing},
-		{"ApiKeyX my-key", "", ErrMissingCredentials, refusedMissing},
-		{"NotKey my-key", "", ErrMissingCredentials, refusedMissing},
-		{"ApiKey", "", ErrMissingCredentials, refusedMissing},
-		{"ApiKey ", "", ErrInvalidCredentials, refusedMalformed},
-		{"ApiKey k\tv", "", ErrInvalidCredentials, refusedMalformed},
-		{"ApiKey k v", "", ErrInvalidCredentials, refusedMalformed},
-		{"Api\xe2\x84\xaaey my-key", "", ErrMissingCredentials, refusedMissing},
-	}
-	scheme := newCredentialScheme(schemeAPIKey)
-	for _, tc := range tests {
-		r := newReq(t, http.MethodGet, "/", http.NoBody)
-		r.Header.Set("Authorization", tc.header)
-		got, e := authorizationCredential(r, scheme)
-		if tc.want == nil && (e != nil || got != tc.cred) {
-			t.Errorf("authorizationCredential(%q) = %q, %v, want %q", tc.header, got, e, tc.cred)
-		}
-		if tc.want != nil && (got != tc.cred || e == nil || !errors.Is(e, tc.want) || e.msg != tc.msg) {
-			t.Errorf("authorizationCredential(%q) = %q, %v, want %q, %v with %q", tc.header, got, e, tc.cred, tc.want,
-				tc.msg)
-		}
-	}
-}
-
-func TestAuthorizationCredentialAbsent(t *testing.T) {
-	got, e := authorizationCredential(newReq(t, http.MethodGet, "/", http.NoBody), newCredentialScheme(schemeAPIKey))
-	if got != "" || e == nil || !errors.Is(e, ErrMissingCredentials) || e.msg != "no credentials" {
-		t.Errorf("authorizationCredential(no Authorization) = %q, %v, want \"\", ErrMissingCredentials: no credentials",
-			got, e)
-	}
-}
-
-// TestNewCredentialScheme names the scheme in the refusals it builds.
-func TestNewCredentialScheme(t *testing.T) {
-	for _, s := range []credentialScheme{newCredentialScheme(schemeBearer), newCredentialScheme(schemeAPIKey)} {
-		for _, tc := range []struct {
-			e    *authError
-			msg  string
-			kind error
-		}{
-			{s.absent, "no credentials", ErrMissingCredentials},
-			{s.missing, "no " + s.name + " credentials", ErrMissingCredentials},
-			{s.malformed, "malformed " + s.name + " credentials", ErrInvalidCredentials},
-			{s.repeated, "repeated Authorization header", ErrInvalidCredentials},
-		} {
-			if tc.e.msg != tc.msg || !errors.Is(tc.e, tc.kind) {
-				t.Errorf("newCredentialScheme(%s) refusal = %q %v, want %q %v", s.name, tc.e.msg, tc.e.class, tc.msg,
-					tc.kind)
-			}
-		}
-	}
-}
-
 // TestCredentialSchemeRender renders once, in a realm, the challenge of every
 // refusal of a scheme and of the others it is given.
 func TestCredentialSchemeRender(t *testing.T) {
@@ -104,40 +34,44 @@ var tokenPattern = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 // is the scheme in any ASCII case, a space, then no space or tab.
 func FuzzAuthorizationCredential(f *testing.F) {
 	for _, seed := range []string{
-		"Bearer abc", "bEaReR abc", "Basic abc", schemeBearer, bearerPrefix, "Bearer a b", "Bearer a\tb", "Bearer  abc",
-		" Bearer abc", "B\u212aarer abc", "Bearer\tabc",
+		"ApiKey abc", "aPiKeY abc", "Basic abc", schemeAPIKey, "ApiKey ", "ApiKey a b", "ApiKey a\tb", "ApiKey  abc",
+		" ApiKey abc", "Api\u212aey abc", "ApiKey\tabc", "ApiKe abc", "ApiKeyX abc", "piKey abc", "ApiKey abc ", "Ap",
 	} {
 		f.Add(seed, "", false)
 	}
-	f.Add("Bearer abc", "Bearer abc", true)
+	f.Add("ApiKey abc", "ApiKey abc", true)
 	f.Fuzz(func(t *testing.T, first, second string, repeated bool) {
 		values := []string{first}
 		if repeated {
 			values = append(values, second)
 		}
-		want, wantErr := referenceCredential(values)
+		want, refusal := referenceCredential(values)
 		got, e := authorizationCredential(&http.Request{Header: http.Header{headerAuthorization: values}},
-			newCredentialScheme(schemeBearer))
-		if got != want || (wantErr == nil) != (e == nil) || wantErr != nil && !errors.Is(e, wantErr) {
-			t.Fatalf("authorizationCredential(%q) = %q, %v, want %q, %v", values, got, e, want, wantErr)
+			newCredentialScheme(schemeAPIKey))
+		refused := ""
+		if e != nil {
+			refused = e.Error()
+		}
+		if got != want || refused != refusal {
+			t.Fatalf("authorizationCredential(%q) = %q, %q, want %q, %q", values, got, refused, want, refusal)
 		}
 	})
 }
 
-// referenceCredential returns the bearer credential of the Authorization
-// values, or the sentinel of their refusal.
-func referenceCredential(values []string) (string, error) {
+// referenceCredential returns the ApiKey credential of the Authorization
+// values, or the text of their refusal.
+func referenceCredential(values []string) (credential, refusal string) {
 	if len(values) > 1 {
-		return "", ErrInvalidCredentials
+		return "", "authware: invalid credentials: repeated Authorization header"
 	}
 	scheme, credential, found := strings.Cut(values[0], " ")
 	switch {
-	case !found || !tokenPattern.MatchString(scheme) || !strings.EqualFold(scheme, schemeBearer):
-		return "", ErrMissingCredentials
+	case !found || !tokenPattern.MatchString(scheme) || !strings.EqualFold(scheme, schemeAPIKey):
+		return "", "authware: missing credentials: no ApiKey credentials"
 	case credential == "" || strings.ContainsAny(credential, " \t"):
-		return "", ErrInvalidCredentials
+		return "", "authware: invalid credentials: malformed ApiKey credentials"
 	}
-	return credential, nil
+	return credential, ""
 }
 
 // TestAuthorizationCredentialAllocs refuses a foreign or malformed credential
@@ -147,11 +81,15 @@ func TestAuthorizationCredentialAllocs(t *testing.T) {
 	for _, tc := range []struct {
 		header string
 		want   error
-	}{{"Basic abc", ErrMissingCredentials}, {"Bearer a b", ErrInvalidCredentials}} {
+		msg    string
+	}{
+		{"Basic abc", ErrMissingCredentials, "no Bearer credentials"},
+		{"Bearer a b", ErrInvalidCredentials, "malformed Bearer credentials"},
+	} {
 		r := &http.Request{Header: http.Header{headerAuthorization: {tc.header}}}
 		assertAllocs(t, 0, func() {
-			if got, e := authorizationCredential(r, scheme); got != "" || !errors.Is(e, tc.want) {
-				t.Fatalf("authorizationCredential(%q) = %q, %v, want \"\", %v", tc.header, got, e, tc.want)
+			if got, e := authorizationCredential(r, scheme); got != "" || !errors.Is(e, tc.want) || e.msg != tc.msg {
+				t.Fatalf("authorizationCredential(%q) = %q, %v, want \"\", %v: %s", tc.header, got, e, tc.want, tc.msg)
 			}
 		})
 	}

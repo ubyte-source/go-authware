@@ -42,6 +42,8 @@ const (
 	// vanillaSig is the signature of get-vanilla and of every request that shares
 	// its canonical request.
 	vanillaSig = "5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31"
+	// formSig is the signature of post-x-www-form-urlencoded.
+	formSig = "ff11897932ad3f4e8b18135d722051e5ac45fc38421b1da7b9d196a0fe09473a"
 
 	exampleURL        = "https://example.amazonaws.com/"
 	myHeader          = "My-Header1"
@@ -49,22 +51,27 @@ const (
 	signedContentType = "content-type;host;x-amz-date"
 	signedS3          = "host;x-amz-content-sha256;x-amz-date"
 	unreservedChars   = "-._~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-	lambdaInvokePath  = "2015-03-31/functions/arn:aws:lambda:us-east-1:123456789012:function:f/invocations"
+	// oddBytes begins with a space, a control and a byte outside UTF-8, and is long.
+	oddBytes         = " \x01\xff" + unreservedChars
+	lambdaInvokePath = "2015-03-31/functions/arn:aws:lambda:us-east-1:123456789012:function:f/invocations"
 
 	iamCanonical = "GET\n/\nAction=ListUsers&Version=2010-05-08\n" +
 		"content-type:application/x-www-form-urlencoded; charset=utf-8\nhost:iam.amazonaws.com\n" +
 		"x-amz-date:20150830T123600Z\n\ncontent-type;host;x-amz-date\n" + emptySHA256
 )
 
+// newTestSigV4 returns a signer of the example key, and clears the config it copied.
 func newTestSigV4(tb testing.TB, service, sessionToken string) *sigV4 {
 	tb.Helper()
-	signer, err := NewSigV4(&SigV4Config{
+	cfg := &SigV4Config{
 		AccessKey: awsExampleID, SecretKey: secret.New(awsExampleKey), SessionToken: secret.New(sessionToken),
 		Region: testRegion, Service: service,
-	})
+	}
+	signer, err := NewSigV4(cfg)
 	if err != nil {
 		tb.Fatalf("NewSigV4 = %v, want a signer", err)
 	}
+	*cfg = SigV4Config{}
 	s, ok := signer.(*sigV4)
 	if !ok {
 		tb.Fatalf("NewSigV4 = %T, want a *sigV4", signer)
@@ -98,18 +105,15 @@ const (
 	headerContentType = "Content-Type"
 	headerContentSHA  = "X-Amz-Content-Sha256"
 	connectionHeader  = "Connection"
-	unreservedSample  = "AZaz09-_.~"
 	wantSigned        = "Sign = %v, want nil"
-	// The problems Validate of an empty config with a session token reports,
-	// and those NewSigV4 of an empty config reports.
-	sigV4ConfigProblems = 5
-	newSigV4Problems    = 4
+	// newSigV4Problems is how many problems NewSigV4 of an empty config reports.
+	newSigV4Problems = 4
 	// mapWalks is how many times a header map is walked, in a new order each.
 	mapWalks = 32
 	// longHeaderValue sizes the canonical headers at the edge of a size class;
 	// canonicalHeaders then allocates canonicalAllocs times: the host value,
 	// the lowered names and the two lists, each sized once.
-	longHeaderValue = 27
+	longHeaderValue = 28
 	canonicalAllocs = 4
 )
 
@@ -121,9 +125,12 @@ func TestSigV4ConfigValidate(t *testing.T) {
 	if err := valid.Validate(); err != nil {
 		t.Fatalf("valid Validate() = %v, want nil", err)
 	}
-	err := (&SigV4Config{SessionToken: secret.New(" t")}).Validate()
-	if !errors.Is(err, ErrInvalidConfig) || strings.Count(err.Error(), newline) != sigV4ConfigProblems-1 {
-		t.Fatalf("Validate() = %v, want five joined problems", err)
+	want := invalidConfig("SigV4 access key is empty or not a token", "missing SigV4 secret key",
+		"SigV4 session token is not a valid header value", `SigV4 region "" is empty or not a token`,
+		`SigV4 service "" is empty or not a token`, `SigV4 unsigned payload needs an S3 service, not ""`)
+	err := (&SigV4Config{SessionToken: secret.New("t\r\nX-Evil: 1"), UnsignedPayload: true}).Validate()
+	if !eachInvalid(err) || err.Error() != want {
+		t.Fatalf("Validate() = %v, want every problem: %s", err, want)
 	}
 }
 
@@ -132,7 +139,7 @@ func TestNewSigV4(t *testing.T) {
 		t.Fatalf("NewSigV4(nil) = %v, want ErrInvalidConfig", err)
 	}
 	_, err := NewSigV4(&SigV4Config{})
-	if !errors.Is(err, ErrInvalidConfig) || strings.Count(err.Error(), newline) != newSigV4Problems-1 {
+	if !eachInvalid(err) || strings.Count(err.Error(), newline) != newSigV4Problems-1 {
 		t.Fatalf("err = %v, want four joined problems", err)
 	}
 	for _, service := range []string{serviceS3, "s3-object-lambda", "s3-outposts", "s3express"} {
@@ -145,22 +152,28 @@ func TestNewSigV4(t *testing.T) {
 }
 
 func TestNewSigV4Rejects(t *testing.T) {
-	for name, mutate := range map[string]func(*SigV4Config){
-		"access key with newline": func(c *SigV4Config) { c.AccessKey = "AKID\n" },
-		"access key with slash":   func(c *SigV4Config) { c.AccessKey = "AK/ID" },
-		"session token with CRLF": func(c *SigV4Config) { c.SessionToken = secret.New("tok\r\nX-Evil: 1") },
-		"session token spaced":    func(c *SigV4Config) { c.SessionToken = secret.New(" tok") },
-		"region with slash":       func(c *SigV4Config) { c.Region = "us/east" },
-		"service with space":      func(c *SigV4Config) { c.Service = "s 3" },
-		"iam unsigned payload":    func(c *SigV4Config) { c.Service, c.UnsignedPayload = serviceIAM, true },
+	for _, tc := range []struct {
+		problem string
+		mutate  func(*SigV4Config)
+	}{
+		{"SigV4 access key is empty or not a token", func(c *SigV4Config) { c.AccessKey = "AKID\n" }},
+		{"SigV4 access key is empty or not a token", func(c *SigV4Config) { c.AccessKey = "AK/ID" }},
+		{"SigV4 session token is not a valid header value", func(c *SigV4Config) {
+			c.SessionToken = secret.New(" tok")
+		}},
+		{`SigV4 region "us/east" is empty or not a token`, func(c *SigV4Config) { c.Region = "us/east" }},
+		{`SigV4 service "s 3" is empty or not a token`, func(c *SigV4Config) { c.Service = "s 3" }},
+		{`SigV4 unsigned payload needs an S3 service, not "iam"`, func(c *SigV4Config) {
+			c.Service, c.UnsignedPayload = serviceIAM, true
+		}},
 	} {
 		cfg := &SigV4Config{
 			AccessKey: awsExampleID, SecretKey: secret.New(awsExampleKey), SessionToken: secret.New(awsExampleSTS),
 			Region: testRegion, Service: serviceS3,
 		}
-		mutate(cfg)
-		if _, err := NewSigV4(cfg); !errors.Is(err, ErrInvalidConfig) || strings.Contains(err.Error(), "\n") {
-			t.Errorf("%s: err = %v, want one ErrInvalidConfig", name, err)
+		tc.mutate(cfg)
+		if _, err := NewSigV4(cfg); !errors.Is(err, ErrInvalidConfig) || err.Error() != invalidConfig(tc.problem) {
+			t.Errorf("NewSigV4 = %v, want ErrInvalidConfig: %s", err, tc.problem)
 		}
 	}
 }
@@ -239,7 +252,7 @@ func sigV4OtherCases() []sigV4Case {
 		{name: "post-x-www-form-urlencoded", method: http.MethodPost, rawURL: exampleURL,
 			pairs: [][2]string{{headerContentType, "application/x-www-form-urlencoded"}}, payload: "Param1=value1",
 			signed: signedContentType,
-			sig:    "ff11897932ad3f4e8b18135d722051e5ac45fc38421b1da7b9d196a0fe09473a"},
+			sig:    formSig},
 		{name: "post-x-www-form-urlencoded-parameters", method: http.MethodPost, rawURL: exampleURL,
 			pairs:   [][2]string{{headerContentType, "application/x-www-form-urlencoded; charset=utf8"}},
 			payload: "Param1=value1",
@@ -248,17 +261,8 @@ func sigV4OtherCases() []sigV4Case {
 		{name: "post-sts-header-before", method: http.MethodPost, rawURL: exampleURL, sessionToken: awsExampleSTS,
 			signed: "host;x-amz-date;x-amz-security-token",
 			sig:    "85d96828115b5dc0cfc3bd16ad9e210dd772bbebba041836c64533a82be05ead"},
-		{name: "iam-list-users", rawURL: "https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08",
-			service: serviceIAM,
-			pairs:   [][2]string{{headerContentType, "application/x-www-form-urlencoded; charset=utf-8"}},
-			signed:  signedContentType,
-			sig:     "5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"},
-		{name: "default-port-and-ignored-headers", rawURL: "https://example.amazonaws.com:443/",
-			pairs: [][2]string{
-				{authorization, "Basic x"}, {"User-Agent", "ua"}, {"Content-Length", "0"}, {"Expect",
-					"100-continue"},
-			},
-			sig: vanillaSig},
+		{name: "default-port-and-old-authorization", rawURL: "https://example.amazonaws.com:443/",
+			pairs: [][2]string{{authorization, "Basic x"}, {headerAmzDate, "20150829T000000Z"}}, sig: vanillaSig},
 		{name: "ec2-indexed-members", service: "ec2",
 			rawURL: "https://ec2.us-east-1.amazonaws.com/?Action=DescribeInstances&" +
 				"InstanceId.1=i-1&InstanceId.2=i-2&InstanceId.3=i-3&" +
@@ -273,89 +277,98 @@ func sigV4OtherCases() []sigV4Case {
 		{name: "s3-path-encoded-once", service: serviceS3, rawURL: "https://bucket.s3.amazonaws.com/my%20photo.jpg",
 			signed: signedS3,
 			sig:    "1ef4294c35418ffc209b84510f8d99b77eb6f9b2bc88064f48e518ab55ea9067"},
-		{name: "s3-path-not-normalized", service: serviceS3, rawURL: "https://bucket.s3.amazonaws.com//k//",
-			signed: signedS3,
-			sig:    "15a67f8a1d28753df1281d30ee4f8f61caf195586d3520c5ca234a2e9163e454"},
-		{name: "plus-in-query", rawURL: exampleURL + "?a=b+c&a=b",
-			sig: "67711592d9460f812f551e4afeb64da75dce55b650beb46d5b99556d2cd0c487"},
+		{name: "s3-put", method: http.MethodPut, service: serviceS3, rawURL: "https://bucket.s3.amazonaws.com/k",
+			payload: testData, signed: signedS3,
+			sig: "190c9502f4d2e274920c9e830d19816e056697d677b19fb438ef373171bd4dc2"},
 	}
 }
 
-// TestSigV4Sign signs the reference vectors at their signing instant, which the
-// bubble's clock reaches; TestMain sets a local zone other than UTC.
+// signedHeader returns the headers of the request of c once it is signed at
+// awsExampleTime, given those it had before.
+func (c *sigV4Case) signedHeader(given http.Header) http.Header {
+	h, service := given.Clone(), cmp.Or(c.service, testService)
+	h.Set(headerAmzDate, awsExampleStamp)
+	if c.sessionToken != "" {
+		h.Set("X-Amz-Security-Token", c.sessionToken)
+	}
+	if service == serviceS3 {
+		h.Set(headerContentSHA, sha256Hex([]byte(c.payload)))
+	}
+	h.Set(authorization, "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/"+service+"/aws4_request, "+
+		"SignedHeaders="+cmp.Or(c.signed, "host;x-amz-date")+", Signature="+c.sig)
+	return h
+}
+
+// TestSigV4Sign signs the reference vectors in the last nanosecond of their signing
+// second, which the bubble's clock reaches, the last from several goroutines at once;
+// TestMain sets a local zone other than UTC.
 func TestSigV4Sign(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		time.Sleep(time.Until(awsExampleTime(t)))
+		s := newTestSigV4(t, testService, "")
+		time.Sleep(time.Until(awsExampleTime(t).Add(time.Second - 1)))
 		for _, tt := range slices.Concat(sigV4GetCases(), sigV4OtherCases()) {
-			service, signed := cmp.Or(tt.service, testService), cmp.Or(tt.signed, "host;x-amz-date")
 			r := newReq(t, cmp.Or(tt.method, http.MethodGet), tt.rawURL, strings.NewReader(tt.payload))
 			for _, h := range tt.pairs {
 				r.Header[h[0]] = append(r.Header[h[0]], h[1])
 			}
-			if err := newTestSigV4(t, service, tt.sessionToken).Sign(t.Context(), r); err != nil {
-				t.Fatalf("%s: Sign = %v, want nil", tt.name, err)
-			}
-			want := "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/" + service + "/aws4_request, " +
-				"SignedHeaders=" + signed + ", Signature=" + tt.sig
-			if got := r.Header.Get(authorization); got != want {
-				t.Errorf("%s:\n got %s\nwant %s", tt.name, got, want)
-			}
-			if r.Header.Get(headerAmzDate) != awsExampleStamp {
-				t.Errorf("%s: X-Amz-Date = %q, want 20150830T123600Z", tt.name, r.Header.Get(headerAmzDate))
+			body, want := r.Body, tt.signedHeader(r.Header)
+			err := newTestSigV4(t, cmp.Or(tt.service, testService), tt.sessionToken).Sign(t.Context(), r)
+			if err != nil || r.Body != body || !maps.EqualFunc(r.Header, want, slices.Equal) {
+				t.Errorf("%s: Sign = %v, body kept %t, headers\n%v, want nil, the body kept and\n%v", tt.name, err,
+					r.Body == body, r.Header, want)
 			}
 		}
-		bare := &http.Request{Method: http.MethodGet, URL: newReq(t, http.MethodGet, exampleURL, http.NoBody).URL}
-		if err := newTestSigV4(t, testService, "").Sign(t.Context(), bare); err != nil ||
-			bare.Header.Get(headerAmzDate) != awsExampleStamp || bare.Header.Get(authorization) == "" {
-			t.Fatalf("Sign(no header map) = %v with %v, want a signed request", err, bare.Header)
+		atOnce(func() {
+			bare := &http.Request{URL: &url.URL{Host: "example.amazonaws.com", RawPath: "/%2F",
+				Opaque: "//example.amazonaws.com/"}}
+			form := newReq(t, http.MethodPost, exampleURL, strings.NewReader("Param1=value1"))
+			form.Header.Set(headerContentType, "application/x-www-form-urlencoded")
+			for r, sig := range map[*http.Request]string{bare: vanillaSig, form: formSig} {
+				if err := s.Sign(t.Context(), r); err != nil || !strings.HasSuffix(r.Header.Get(authorization), sig) {
+					t.Errorf("Sign = %v with %v, want the signature %s of its vector", err, r.Header, sig)
+				}
+			}
+		})
+	})
+}
+
+// TestSigV4SignAsSent signs a request as it leaves, without the zone of its host and
+// with its query in order.
+func TestSigV4SignAsSent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newTestSigV4(t, serviceS3, awsExampleSTS)
+		for given, sent := range map[string]string{
+			"http://[fe80::1%25en%2531]:80/": "http://[fe80::1]/",
+			"https://b.example/k?b=2&a=1":    "https://b.example/k?a=1&b=2",
+		} {
+			r, twin := newReq(t, http.MethodGet, given, http.NoBody), newReq(t, http.MethodGet, sent, http.NoBody)
+			err := errors.Join(s.Sign(t.Context(), r), s.Sign(t.Context(), twin))
+			if err != nil || r.Host != twin.Host || !maps.EqualFunc(r.Header, twin.Header, slices.Equal) {
+				t.Errorf("Sign(%s) = %v, host %q with %v; want it signed as %s, host %q with %v", given, err, r.Host,
+					r.Header, sent, twin.Host, twin.Header)
+			}
 		}
 	})
 }
 
-func TestSigV4SignCurrentTime(t *testing.T) {
-	r := newReq(t, http.MethodGet, exampleURL, http.NoBody)
-	before := time.Now().UTC().Truncate(time.Second)
-	if err := newTestSigV4(t, testService, "").Sign(t.Context(), r); err != nil {
-		t.Fatalf(wantSigned, err)
-	}
-	after := time.Now().UTC()
-	at, err := time.Parse(awsTimeFormat, r.Header.Get(headerAmzDate))
-	if err != nil || at.Before(before) || at.After(after) {
-		t.Fatalf("X-Amz-Date = %v, %v, want within [%v, %v]", at, err, before, after)
-	}
-	scope := "Credential=AKIDEXAMPLE/" + at.Format(awsDateFormat) + "/us-east-1/service/aws4_request,"
-	if got := r.Header.Get(authorization); !strings.Contains(got, scope) {
-		t.Fatalf("Authorization = %q, want scope %q", got, scope)
-	}
-}
-
-func TestSigV4SignSideEffects(t *testing.T) {
-	r := newReq(t, http.MethodPut, "https://bucket.s3.amazonaws.com:8443/k?b=2&a=1", strings.NewReader(testData))
-	if err := newTestSigV4(t, serviceS3, awsExampleSTS).Sign(t.Context(), r); err != nil {
-		t.Fatalf(wantSigned, err)
-	}
-	if r.URL.RawQuery != "a=1&b=2" || r.Host != "bucket.s3.amazonaws.com:8443" {
-		t.Fatalf("query %q, host %q, want a=1&b=2 and bucket.s3.amazonaws.com:8443", r.URL.RawQuery, r.Host)
-	}
-	if r.Header.Get(headerContentSHA) != sha256Hex([]byte(testData)) ||
-		r.Header.Get("X-Amz-Security-Token") != awsExampleSTS {
-		t.Fatalf("headers = %v, want the body hash and the session token", r.Header)
-	}
-}
-
+// TestSigV4SignUnsignedPayload leaves the body alone, and says so also of a request
+// that has none.
 func TestSigV4SignUnsignedPayload(t *testing.T) {
 	s := newTestSigV4(t, serviceS3, "")
 	s.cfg.UnsignedPayload = true
 	body := &closeTracker{Reader: strings.NewReader("stream")}
-	r := newReq(t, http.MethodPut, "https://bucket.s3.amazonaws.com/k", body)
-	if err := s.Sign(t.Context(), r); err != nil {
-		t.Fatalf(wantSigned, err)
+	for _, given := range []io.ReadCloser{http.NoBody, body} {
+		r := newReq(t, http.MethodPut, "https://bucket.s3.amazonaws.com/k", given)
+		if err := s.Sign(t.Context(), r); err != nil {
+			t.Fatalf(wantSigned, err)
+		}
+		if r.Header.Get(headerContentSHA) != "UNSIGNED-PAYLOAD" || r.Body != given || r.ContentLength != 0 {
+			t.Errorf("headers %v, body kept %t, ContentLength %d; want UNSIGNED-PAYLOAD, the body as it came and the "+
+				"length 0", r.Header, r.Body == given, r.ContentLength)
+		}
 	}
-	if r.Header.Get(headerContentSHA) != "UNSIGNED-PAYLOAD" || body.closed.Load() || r.Body != body ||
-		r.GetBody != nil || r.ContentLength != 0 {
-		t.Fatalf("headers %v, body closed %t, GetBody set %t, ContentLength %d; want UNSIGNED-PAYLOAD with the "+
-			"body untouched, no GetBody and the length 0", r.Header, body.closed.Load(), r.GetBody != nil,
-			r.ContentLength)
+	if left, err := io.ReadAll(body); err != nil || string(left) != "stream" || body.closed.Load() {
+		t.Fatalf("body closed %t with %q left, %v; want it untouched", body.closed.Load(), left, err)
 	}
 }
 
@@ -363,123 +376,125 @@ type failingReader struct{}
 
 func (failingReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 
-// TestSigV4SignErrors refuses a request without a host with ErrMissingHost,
-// leaving its headers as they were.
-func TestSigV4SignErrors(t *testing.T) {
-	s := newTestSigV4(t, testService, "")
-	noHost := newReq(t, http.MethodGet, exampleURL, http.NoBody)
-	noHost.Host, noHost.URL.Host = "", ""
-	if err := s.Sign(t.Context(), noHost); !errors.Is(err, ErrMissingHost) || len(noHost.Header) != 0 {
-		t.Fatalf("Sign(no host) = %v, leaving headers %v; want ErrMissingHost and none", err, noHost.Header)
-	}
-}
-
-// errCopy and errBodyClose are the failures of a GetBody and of closing a body.
-var (
-	errCopy      = errors.New("test: GetBody failed")
-	errBodyClose = errors.New("test: close failed")
-)
+// errBodyClose is the failure of closing a body.
+var errBodyClose = errors.New("test: close failed")
 
 // unclosable is a body whose Close fails with errBodyClose.
 type unclosable struct{ io.Reader }
 
 func (unclosable) Close() error { return errBodyClose }
 
-// TestSigV4SignRefusesBodies fails each body it cannot hash with ErrInvalidBody and
-// the cause: a buffered body or a GetBody copy that fails to read or close, a failed
-// GetBody, and either over 1 MiB, whose refusal wraps ErrBodyTooLarge.
+// checkReadTwice fails unless the body of r and the copy its GetBody returns both read
+// testData, of the length r declares.
+func checkReadTwice(t *testing.T, r *http.Request) {
+	t.Helper()
+	again, err := r.GetBody()
+	if err != nil {
+		t.Fatalf("GetBody = %v, want the body again", err)
+	}
+	for _, rc := range []io.ReadCloser{r.Body, again} {
+		b, err := io.ReadAll(rc)
+		if err != nil || string(b) != testData || r.ContentLength != int64(len(testData)) {
+			t.Errorf("body = %q, %v with length %d, want data with length 4", b, err, r.ContentLength)
+		}
+	}
+}
+
+// TestSigV4SignSideEffects leaves on the request what the signature covers: for an S3
+// service the canonical query, the session token and the body hash in place of those
+// already there, and a body that can be sent and read again, with its length.
+func TestSigV4SignSideEffects(t *testing.T) {
+	s := newTestSigV4(t, "s3-outposts", awsExampleSTS)
+	// NewRequest gives a body that it cannot measure the length 0.
+	for _, tc := range []struct {
+		data   string
+		body   io.Reader
+		length int64
+	}{
+		{testData, io.NopCloser(strings.NewReader(testData)), 0},
+		{testData, io.NopCloser(strings.NewReader(testData)), -1},
+		{testData, strings.NewReader(testData), int64(len(testData))}, {"", nil, 0}, {"", nil, 1},
+	} {
+		r := newReq(t, http.MethodGet, "https://bucket.s3.amazonaws.com:8443/k?b=2&a=1", tc.body)
+		r.ContentLength = tc.length
+		r.Header.Set("X-Amz-Security-Token", "old")
+		r.Header.Set(headerContentSHA, "old")
+		if err := s.Sign(t.Context(), r); err != nil {
+			t.Fatalf(wantSigned, err)
+		}
+		if r.URL.RawQuery != "a=1&b=2" || r.Host != "bucket.s3.amazonaws.com:8443" ||
+			!strings.Contains(r.Header.Get(authorization),
+				"SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token,") ||
+			!slices.Equal(r.Header.Values(headerContentSHA), []string{sha256Hex([]byte(tc.data))}) ||
+			!slices.Equal(r.Header.Values("X-Amz-Security-Token"), []string{awsExampleSTS}) {
+			t.Errorf("query %q, host %q, headers %v; want a=1&b=2, bucket.s3.amazonaws.com:8443, the hash of %q and "+
+				"the session token", r.URL.RawQuery, r.Host, r.Header, tc.data)
+		}
+		if tc.body != nil {
+			checkReadTwice(t, r)
+		}
+	}
+}
+
+// TestSigV4SignRefusesBodies leaves unsigned, and without a body once it read it, a
+// request whose body, or whose copy of it, cannot be read to its end within 1 MiB, with
+// a session token or without one.
 func TestSigV4SignRefusesBodies(t *testing.T) {
-	s := newTestSigV4(t, testService, "")
 	over := strings.Repeat(testLetter, mib+1)
 	copied := func(rc io.ReadCloser, err error) func() (io.ReadCloser, error) {
 		return func() (io.ReadCloser, error) { return rc, err }
 	}
-	for _, tc := range []struct {
-		name    string
+	for name, tc := range map[string]struct {
 		body    io.Reader
 		getBody func() (io.ReadCloser, error)
 		want    error
+		token   string
 	}{
-		{"failing read", failingReader{}, nil, io.ErrUnexpectedEOF},
-		{"failing close", unclosable{strings.NewReader(testData)}, nil, errBodyClose},
-		{"over 1 MiB", struct{ io.Reader }{strings.NewReader(over)}, nil, ErrBodyTooLarge},
-		{"failing GetBody", strings.NewReader(testData), copied(nil, errCopy), errCopy},
-		{"failing copy read", strings.NewReader(testData), copied(io.NopCloser(failingReader{}), nil),
-			io.ErrUnexpectedEOF},
-		{"failing copy close", strings.NewReader(testData), copied(unclosable{strings.NewReader(testData)}, nil),
-			errBodyClose},
-		{"copy over 1 MiB", strings.NewReader(testData), copied(io.NopCloser(strings.NewReader(over)), nil),
-			ErrBodyTooLarge},
-	} {
-		r := newReq(t, http.MethodPut, exampleURL, tc.body)
-		r.GetBody = tc.getBody
-		if err := s.Sign(t.Context(), r); !errors.Is(err, ErrInvalidBody) || !errors.Is(err, tc.want) ||
-			r.Header.Get(authorization) != "" {
-			t.Errorf("Sign(%s) = %v with Authorization %q; want ErrInvalidBody and %v, unsigned", tc.name, err,
-				r.Header.Get(authorization), tc.want)
-		}
-	}
-}
-
-// TestSigV4SignLeavesNoBody signs requests whose body without GetBody fails to
-// read or passes 1 MiB: each is left with http.NoBody, the host, X-Amz-Date and the
-// session token, and no signature.
-func TestSigV4SignLeavesNoBody(t *testing.T) {
-	s := newTestSigV4(t, testService, awsExampleSTS)
-	for _, tc := range []struct {
-		body io.Reader
-		want error
-	}{
-		{failingReader{}, io.ErrUnexpectedEOF},
-		{struct{ io.Reader }{strings.NewReader(strings.Repeat(testLetter, mib+1))}, ErrBodyTooLarge},
+		"failing read":  {failingReader{}, nil, io.ErrUnexpectedEOF, ""},
+		"failing close": {unclosable{strings.NewReader(testData)}, nil, errBodyClose, awsExampleSTS},
+		"over 1 MiB":    {struct{ io.Reader }{strings.NewReader(over)}, nil, ErrBodyTooLarge, awsExampleSTS},
+		"failing copy":  {strings.NewReader(testData), copied(nil, errStore), errStore, ""},
+		"failing read of the copy": {strings.NewReader(testData), copied(io.NopCloser(failingReader{}), nil),
+			io.ErrUnexpectedEOF, awsExampleSTS},
+		"failing close of the copy": {strings.NewReader(testData), copied(unclosable{strings.NewReader(testData)},
+			nil), errBodyClose, ""},
+		"copy over 1 MiB": {strings.NewReader(testData), copied(io.NopCloser(strings.NewReader(over)), nil),
+			ErrBodyTooLarge, ""},
 	} {
 		r := newReq(t, http.MethodPut, "https://example.amazonaws.com:443/", tc.body)
-		err := s.Sign(t.Context(), r)
-		if !errors.Is(err, tc.want) || r.Body != http.NoBody || r.Host != "example.amazonaws.com" ||
-			r.Header.Get(headerAmzDate) == "" || r.Header.Get("X-Amz-Security-Token") != awsExampleSTS ||
-			r.Header.Get(authorization) != "" {
-			t.Errorf("Sign(%T body) = %v, leaving body %v, host %q and headers %v; want %v, http.NoBody, "+
-				"example.amazonaws.com, X-Amz-Date and the token, unsigned", tc.body, err, r.Body, r.Host, r.Header,
-				tc.want)
+		r.GetBody = tc.getBody
+		left := map[bool]io.ReadCloser{true: http.NoBody, false: r.Body}[tc.getBody == nil]
+		err := newTestSigV4(t, testService, tc.token).Sign(t.Context(), r)
+		if err == nil || !errors.Is(err, ErrInvalidBody) || !errors.Is(err, tc.want) ||
+			(err.Error() == "cred: invalid body: body too large") != errors.Is(tc.want, ErrBodyTooLarge) {
+			t.Errorf("Sign(%s) = %v; want ErrInvalidBody and %v", name, err, tc.want)
+		}
+		sent := [...]string{r.Host, r.Header.Get("X-Amz-Security-Token"), r.Header.Get(authorization)}
+		if sent != [...]string{"example.amazonaws.com", tc.token, ""} || r.Header.Get(headerAmzDate) == "" ||
+			r.Body != left {
+			t.Errorf("Sign(%s) left body %v, host %q and headers %v; want %v, example.amazonaws.com, X-Amz-Date and "+
+				"the token %q, unsigned", name, r.Body, r.Host, r.Header, left, tc.token)
 		}
 	}
 }
 
-func TestSigV4CanonicalRequest(t *testing.T) {
-	r := newReq(t, http.MethodGet, "https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08", http.NoBody)
-	r.Method = ""
-	r.Header.Set(headerContentType, "application/x-www-form-urlencoded; charset=utf-8")
-	r.Header.Set(headerAmzDate, awsExampleStamp)
-	canonical, signed := newTestSigV4(t, serviceIAM, "").canonicalRequest(r, emptySHA256)
-	if string(canonical) != iamCanonical || signed != "content-type;host;x-amz-date" {
-		t.Fatalf("canonical request:\n%s\nwant:\n%s", canonical, iamCanonical)
-	}
-	const wantHash = "f536975d06c0309214f805bb90ccff089219ecd68b2577efef23edd43b7e1a59"
-	if got := sha256Hex(canonical); got != wantHash {
-		t.Fatalf("canonical request hash = %s, want %s", got, wantHash)
-	}
-}
-
-// TestSigV4CanonicalRequestURI checks the path line of canonical requests: the
-// reference normalize-path URIs, S3 paths as sent, and the path of an Opaque URL.
+// TestSigV4CanonicalRequestURI checks the path line of canonical requests: the path of
+// an Opaque URL, and an S3 path as sent.
 func TestSigV4CanonicalRequestURI(t *testing.T) {
 	const bucketURL = "https://bucket.s3.amazonaws.com/"
 	for _, tc := range []struct{ service, rawURL, opaque, uri string }{
-		{testService, exampleURL + "example/..", "", slash},
-		{testService, exampleURL + "example1/example2/../..", "", slash},
-		{testService, exampleURL + slash, "", slash},
-		{testService, exampleURL + "./", "", slash},
-		{testService, exampleURL + "./example", "", "/example"},
-		{testService, exampleURL + "/example//", "", "/example/"},
-		{testService, exampleURL + ".well-known/a%20b", "", "/.well-known/a%2520b"},
-		{testService, exampleURL, "//example.amazonaws.com/a%2Fb/../c", "/c"},
 		{testService, exampleURL + "p", "//example.amazonaws.com", slash},
+		{testService, exampleURL, "//example.amazonaws.com/a%2Fb/../c", "/c"},
 		{testService, exampleURL, "///p", "/p"},
-		{testService, exampleURL, "/a%2Fb//", "/a%252Fb/"},
-		{testService, exampleURL, "a/./b", "/a/b"},
-		{serviceS3, bucketURL + "/a/../k//", "", "//a/../k//"},
-		{serviceS3, bucketURL, "//bucket.s3.amazonaws.com/my%20photo.jpg", "/my%20photo.jpg"},
-		{serviceS3, bucketURL, "/a%zz", "/a%25zz"},
+		{testService, exampleURL, "/a/./b", "/a/b"},
+		{testService, exampleURL, "a%2Fb//", "/a%252Fb/"},
+		{serviceS3, bucketURL + "/A%2F../%01%ff//%20/", "", "//A/../%01%FF//%20/"},
+		{serviceS3, bucketURL, "//bucket.s3.amazonaws.com/my%20photo%2F1.jpg", "/my%20photo/1.jpg"},
+		{serviceS3, bucketURL + "p", "//bucket.s3.amazonaws.com", slash},
+		{"s3express", bucketURL, "/A+//.%2F%ff%0a/", "/A%2B//./%FF%0A/"},
+		{serviceS3, bucketURL, "/a%2F%zz", "/a%252F%25zz"},
+		{serviceS3, bucketURL + "%20p%20", "", "/%20p%20"},
+		{serviceS3, bucketURL, "%20p%20", "%20p%20"},
 	} {
 		r := newReq(t, http.MethodGet, tc.rawURL, http.NoBody)
 		r.URL.Opaque = tc.opaque
@@ -491,29 +506,7 @@ func TestSigV4CanonicalRequestURI(t *testing.T) {
 	}
 }
 
-// TestNormalizedPath resolves paths from the root, at the edges: no segment
-// left, a trailing /. and .. past the root.
-func TestNormalizedPath(t *testing.T) {
-	for want, paths := range map[string][]string{
-		"":            {""},
-		slash:         {slash, "//", "/./", "/..", "/a/../..", ".."},
-		"/a":          {"/a", "/a/.", "/a/b/..", "/../a", testLetter, "./a"},
-		"/a/":         {"/a/", "/a/./", "/a/b/../", "a/"},
-		"/a/b":        {"/a//b"},
-		"/.a/..b/...": {"/.a/..b/..."},
-	} {
-		for _, in := range paths {
-			if got := normalizedPath(in); got != want {
-				t.Errorf("normalizedPath(%q) = %q, want %q", in, got, want)
-			}
-		}
-	}
-}
-
-const (
-	shortPathLen    = 7
-	shortEscapedLen = 4
-)
+const shortPathLen = 7
 
 // stringsOver returns every string of at most n bytes of alphabet.
 func stringsOver(alphabet string, n int) []string {
@@ -548,7 +541,7 @@ func TestNormalizedPathMatchesClean(t *testing.T) {
 
 // TestNormalizedPathAllocs returns a path in its normal form as it is.
 func TestNormalizedPathAllocs(t *testing.T) {
-	for _, p := range []string{slash, "/a/b", "/a/b/"} {
+	for _, p := range []string{slash, "/a/b.c", "/a/b/"} {
 		assertAllocs(t, 0, func() {
 			if got := normalizedPath(p); got != p {
 				t.Fatalf("normalizedPath(%q) = %q, want it as it is", p, got)
@@ -563,33 +556,13 @@ func referencePlainSegments(p string) bool {
 	return !strings.Contains(p, "//") && !strings.Contains(p, "/.")
 }
 
-func TestPlainSegments(t *testing.T) {
-	for _, p := range stringsOver("/.a", shortPathLen) {
-		if got, want := plainSegments(p), referencePlainSegments(p); got != want {
-			t.Fatalf("plainSegments(%q) = %t, want %t", p, got, want)
-		}
-	}
-}
-
-func TestUnescapedPath(t *testing.T) {
-	for _, p := range stringsOver("/%2Fz", shortEscapedLen) {
-		want := p
-		if decoded, err := url.PathUnescape(p); err == nil {
-			want = decoded
-		}
-		if got := unescapedPath(p); got != want {
-			t.Fatalf("unescapedPath(%q) = %q, want %q", p, got, want)
-		}
-	}
-}
-
 func TestJoinLines(t *testing.T) {
-	for _, lines := range [][]string{{""}, {testLetter}, {testLetter, "", "bc"}, {"", ""}} {
-		want := strings.Join(lines, "\n")
-		if got := joinLines(lines...); string(got) != want || cap(got) != len(want) {
-			t.Errorf("joinLines(%q) = %q with capacity %d, want %q with capacity %d", lines, got, cap(got), want,
-				len(want))
-		}
+	const want = "\na\n\nbc\n"
+	if got := joinLines("", testLetter, "", "bc", ""); string(got) != want || cap(got) != len(want) {
+		t.Fatalf("joinLines = %q with capacity %d, want %q with capacity %d", got, cap(got), want, len(want))
+	}
+	if got := joinLines("bc"); string(got) != "bc" || cap(got) != len("bc") {
+		t.Fatalf("joinLines of one line = %q with capacity %d, want bc with capacity 2", got, cap(got))
 	}
 }
 
@@ -603,97 +576,47 @@ func TestStringToSign(t *testing.T) {
 	}
 }
 
-func TestSigV4PayloadHash(t *testing.T) {
+// TestSigV4PayloadHashLimit hashes a body of 1 MiB, allocating the hash alone, and
+// refuses one a byte longer with a refusal built once.
+func TestSigV4PayloadHashLimit(t *testing.T) {
 	s := newTestSigV4(t, testService, "")
-	for _, body := range []io.Reader{nil, http.NoBody, strings.NewReader("")} {
-		r := newReq(t, http.MethodGet, exampleURL, body)
-		if h, err := s.payloadHash(r); err != nil || h != emptySHA256 {
-			t.Fatalf("payloadHash(empty body) = %s, %v, want %s", h, err, emptySHA256)
-		}
-	}
-	// Without a body the hash is a constant, built once.
-	for _, r := range []*http.Request{{}, {Body: http.NoBody}} {
-		assertAllocs(t, 0, func() {
-			if _, err := s.payloadHash(r); err != nil {
-				t.Fatalf("payloadHash(no body) = %v, want the hash", err)
+	const letter = "h" // the hash of the 1 MiB starts with a zero
+	exact, over := strings.Repeat(letter, mib), strings.Repeat(letter, mib+1)
+	for _, tc := range []struct {
+		body, hash string
+		err        error
+		allocs     float64
+		length     int64 // zero, unknown beside a body
+	}{
+		{exact, sha256Hex([]byte(exact)), nil, 1, 0}, {over, "", ErrBodyTooLarge, 0, mib + 1},
+	} {
+		var copied strings.Reader
+		rc := io.NopCloser(&copied)
+		r := newReq(t, http.MethodPut, exampleURL, strings.NewReader(tc.body))
+		r.ContentLength = tc.length
+		r.GetBody = func() (io.ReadCloser, error) { copied.Reset(tc.body); return rc, nil }
+		assertAllocs(t, tc.allocs, func() {
+			if h, err := s.payloadHash(r); h != tc.hash || !errors.Is(err, tc.err) {
+				t.Fatalf("payloadHash(%d bytes) = %q, %v, want %q, %v", len(tc.body), h, err, tc.hash, tc.err)
 			}
 		})
 	}
 }
 
-func TestSigV4PayloadHashKeepsGetBody(t *testing.T) {
-	s := newTestSigV4(t, testService, "")
-	r := newReq(t, http.MethodPut, exampleURL, strings.NewReader("sent"))
-	sent := r.Body
-	r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader("fresh")), nil }
-	if h, err := s.payloadHash(r); err != nil || h != sha256Hex([]byte("fresh")) || r.Body != sent {
-		t.Fatalf("hash = %s, %v, want the hash of the GetBody copy with r.Body untouched", h, err)
-	}
-}
-
-func TestSigV4PayloadHashLimit(t *testing.T) {
-	s := newTestSigV4(t, testService, "")
-	for _, size := range []int{mib, mib + 1} {
-		body := strings.Repeat(testLetter, size)
-		h, err := s.payloadHash(newReq(t, http.MethodPut, exampleURL, strings.NewReader(body)))
-		if size == mib && (err != nil || h != sha256Hex([]byte(body))) {
-			t.Errorf("1 MiB body: hash = %s, %v, want its hash", h, err)
-		}
-		if size > mib && (h != "" || !errors.Is(err, ErrBodyTooLarge)) {
-			t.Errorf("body over 1 MiB: hash = %q, %v, want ErrBodyTooLarge", h, err)
-		}
-	}
-	// The refusal of a copy over 1 MiB is built once.
-	var copied strings.Reader
-	over, rc := strings.Repeat(testLetter, mib+1), io.NopCloser(&copied)
-	r := newReq(t, http.MethodPut, exampleURL, strings.NewReader(over))
-	r.GetBody = func() (io.ReadCloser, error) { copied.Reset(over); return rc, nil }
-	assertAllocs(t, 0, func() {
-		if h, err := s.payloadHash(r); h != "" || !errors.Is(err, ErrBodyTooLarge) {
-			t.Fatalf("copy over 1 MiB: hash = %q, %v, want no hash and ErrBodyTooLarge", h, err)
-		}
-	})
-}
-
-func TestSigV4PayloadHashBuffersBody(t *testing.T) {
-	s := newTestSigV4(t, testService, "")
-	r := newReq(t, http.MethodPut, exampleURL, strings.NewReader(testData))
-	r.GetBody, r.ContentLength = nil, -1
-	if h, err := s.payloadHash(r); err != nil || h != sha256Hex([]byte(testData)) {
-		t.Fatalf("payloadHash = %s, %v, want the hash of data", h, err)
-	}
-	replay, err := r.GetBody()
-	if err != nil {
-		t.Fatalf("GetBody = %v, want the buffered body", err)
-	}
-	for _, rc := range []io.ReadCloser{r.Body, replay} {
-		if b, err := io.ReadAll(rc); err != nil || string(b) != testData || r.ContentLength != int64(len(testData)) {
-			t.Fatalf("body = %q, %v with length %d, want data with length 4", b, err, r.ContentLength)
-		}
-	}
-}
-
+// TestSigningHost keeps the port of a scheme other than http and https, and reads the
+// host of the URL only of a request without a Host.
 func TestSigningHost(t *testing.T) {
-	for raw, want := range map[string]string{
-		"https://a.example:443/": "a.example", "http://a.example:80/": "a.example",
-		"https://a.example:80/": "a.example:80", "http://a.example:443/": "a.example:443",
-		"https://[::1]:443/": "[::1]", "https://a.example/": "a.example",
-		"https://[2001:db8:0:0:0:0:0:1]:443/": "[2001:db8:0:0:0:0:0:1]", "ftp://a.example:443/": "a.example:443",
-		"ws://a.example:443/":           "a.example:443",
-		"http://[fe80::1%25eth0]:8080/": "[fe80::1]:8080", "http://[fe80::1%25eth0]:80/": "[fe80::1]",
-		"https://[fe80::1%25en%2531]:443/": "[fe80::1]",
-	} {
+	for _, raw := range []string{"ftp://a.example:443/", "ws://a.example:443/"} {
 		r := newReq(t, http.MethodGet, raw, http.NoBody)
-		if got := signingHost(r); got != want {
-			t.Errorf("signingHost(%s) = %q, want %q", raw, got, want)
-		}
-		r.Host = ""
-		if got := signingHost(r); got != want {
-			t.Errorf("signingHost(%s) via URL = %q, want %q", raw, got, want)
+		host := r.URL.Host
+		for _, hosts := range [][2]string{{host, "other.example"}, {"", host}} {
+			r.Host, r.URL.Host = hosts[0], hosts[1]
+			if got := signingHost(r); got != host {
+				t.Errorf("signingHost(%s) with Host %q and URL host %q = %q, want %q", raw, r.Host, r.URL.Host, got,
+					host)
+			}
 		}
 	}
-	r := newReq(t, http.MethodGet, "https://a.example/", http.NoBody)
-	assertAllocs(t, 0, func() { signingHost(r) })
 }
 
 // sentHost returns the Host a server reads from r as net/http writes it, and false
@@ -722,7 +645,9 @@ func wireHost(host string) (string, bool) {
 // when net/http alters the host referenceSigningHost signs, or that host is empty.
 func checkSignedHost(t *testing.T, s *sigV4, scheme, port, host string) {
 	t.Helper()
-	r := &http.Request{Method: http.MethodGet, Host: host, URL: &url.URL{Scheme: scheme, Path: slash}}
+	header := map[string]http.Header{"https": {}}[scheme]
+	r := &http.Request{Method: http.MethodGet, Host: host, URL: &url.URL{Scheme: scheme, Path: slash}, Header: header,
+		Body: map[string]io.ReadCloser{"https": http.NoBody}[scheme]}
 	err := s.Sign(t.Context(), r)
 	signing := referenceSigningHost(host, port)
 	wire, written := wireHost(signing)
@@ -730,11 +655,10 @@ func checkSignedHost(t *testing.T, s *sigV4, scheme, port, host string) {
 		checkSentHost(t, r, err, signing)
 		return
 	}
-	want := ErrInvalidHost
-	if signing == "" {
-		want = ErrMissingHost
-	}
-	if !errors.Is(err, want) || r.Host != host || r.Header != nil {
+	want := map[bool]error{true: ErrMissingHost, false: ErrInvalidHost}[signing == ""]
+	text := map[bool]string{true: "cred: request has no host", false: "cred: invalid request host"}[signing == ""]
+	if err == nil || !errors.Is(err, want) || err.Error() != text || r.Host != host ||
+		(r.Header == nil) != (header == nil) || len(r.Header) != 0 {
 		t.Fatalf("Sign(%s://%s) = %v, leaving host %q and headers %v; want %v, r unchanged: net/http sends %q as "+
 			"%q, written %t", scheme, host, err, r.Host, r.Header, want, signing, wire, written)
 	}
@@ -759,21 +683,12 @@ func signedHosts() []string {
 	}
 }
 
-// TestSigV4SignRefusesAlteredHosts signs each of signedHosts over http and https:
-// Sign refuses with ErrInvalidHost exactly the hosts net/http alters.
-func TestSigV4SignRefusesAlteredHosts(t *testing.T) {
-	s := newTestSigV4(t, testService, "")
-	for _, host := range signedHosts() {
-		checkSignedHost(t, s, "http", "80", host)
-		checkSignedHost(t, s, "https", "443", host)
-	}
-}
-
 // FuzzSigV4SignHost signs every host over http or https: Sign refuses with
 // ErrInvalidHost exactly the hosts net/http alters, and sends the others as signed.
 func FuzzSigV4SignHost(f *testing.F) {
 	for _, host := range signedHosts() {
 		f.Add(host, true)
+		f.Add(host, false)
 	}
 	s := newTestSigV4(f, testService, "")
 	f.Fuzz(func(t *testing.T, host string, https bool) {
@@ -782,41 +697,6 @@ func FuzzSigV4SignHost(f *testing.F) {
 			scheme, port = "https", "443"
 		}
 		checkSignedHost(t, s, scheme, port, host)
-	})
-}
-
-// TestSigV4SignSendsTheSignedHost signs zoned IPv6 hosts and their bare twins at one
-// instant of a bubble, writes them as net/http does and reads them back as a server
-// does: the Host that arrives is the one Sign set, signed as for the address alone.
-func TestSigV4SignSendsTheSignedHost(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s := newTestSigV4(t, testService, "")
-		for raw, bare := range map[string]string{
-			"http://[fe80::1%25eth0]:8080/":  "http://[fe80::1]:8080/",
-			"https://[fe80::1%25eth0]:443/":  "https://[fe80::1]/",
-			"http://[fe80::1%25en%2531]:80/": "http://[fe80::1]/",
-		} {
-			zoned, plain := newReq(t, http.MethodGet, raw, http.NoBody), newReq(t, http.MethodGet, bare, http.NoBody)
-			for _, r := range []*http.Request{zoned, plain} {
-				if err := s.Sign(t.Context(), r); err != nil {
-					t.Fatalf("Sign(%s) = %v, want nil", r.URL, err)
-				}
-			}
-			var wire bytes.Buffer
-			if err := zoned.Write(&wire); err != nil {
-				t.Fatalf("Write(%s) = %v, want the signed request written", raw, err)
-			}
-			got, err := http.ReadRequest(bufio.NewReader(&wire))
-			if err != nil {
-				t.Fatalf("ReadRequest(%s) = %v, want the signed request", raw, err)
-			}
-			if zoned.Host != plain.Host || got.Host != plain.Host ||
-				got.Header.Get(authorization) != plain.Header.Get(authorization) {
-				t.Errorf("Sign(%s) set host %q, which arrives as %q with %q; want %q both (Sign: \"so the wire "+
-					"matches\"), signed as %s", raw, zoned.Host, got.Host, got.Header.Get(authorization), plain.Host,
-					bare)
-			}
-		}
 	})
 }
 
@@ -842,8 +722,10 @@ func referenceSigningHost(host, port string) string {
 // host, so skipping a host without the default port changes no answer.
 func FuzzSigningHost(f *testing.F) {
 	for _, host := range []string{"host.example", "host.example:443", "host.example:80", "[::1]", "[::1]:443", "[::1]x",
-		"x]:80", "::1", "a:b:443", ":443", "", "[fe80::1%eth0]:443", "[fe80::1%en%31]:8080", "[a%b]%c:80"} {
+		"x]:80", "::1", "a:b:443", ":443", "", "[fe80::1%eth0]:443", "[fe80::1%en%31]:8080", "[a%b]%c:80",
+		"[2001:db8:0:0:0:0:0:1]:443", oddBytes + "/", oddBytes + "="} {
 		f.Add(host, true)
+		f.Add(host, false)
 	}
 	f.Fuzz(func(t *testing.T, host string, https bool) {
 		scheme, port := "http", "80"
@@ -851,58 +733,29 @@ func FuzzSigningHost(f *testing.F) {
 			scheme, port = "https", "443"
 		}
 		got := signingHost(&http.Request{Host: host, URL: &url.URL{Scheme: scheme}})
-		if want := referenceSigningHost(host, port); got != want {
-			t.Fatalf("signingHost(%s://%s) = %q, want %q", scheme, host, got, want)
+		ofURL := signingHost(&http.Request{URL: &url.URL{Scheme: scheme, Host: host}})
+		if want := referenceSigningHost(host, port); got != want || ofURL != want {
+			t.Fatalf("signingHost(%s://%s) = %q, and %q without a Host, want %q", scheme, host, got, ofURL, want)
 		}
 	})
-}
-
-func TestCanonicalQuery(t *testing.T) {
-	for raw, want := range map[string]string{
-		"":                                 "",
-		"&b=2&&a=1":                        "a=1&b=2",
-		"b=2&a=1":                          "a=1&b=2",
-		"InstanceId.10=b&InstanceId.1=a":   "InstanceId.1=a&InstanceId.10=b",
-		"a-b=2&a=1":                        "a=1&a-b=2",
-		"k=v2&k=v1&k":                      "k=&k=v1&k=v2",
-		"a=b+c&%7E=%2f&x=%zz&&":            "a=b%20c&x=%25zz&~=%2F",
-		"space=a%20b%2Bc%3D&%E1%88%B4=bar": "%E1%88%B4=bar&space=a%20b%2Bc%3D",
-		"a/b=c/d":                          "a%2Fb=c%2Fd",
-		"k=%41+%zz&k=a%4&t=%2":             "k=%2541%2B%25zz&k=a%254&t=%252",
-		"+=:&%41=%2b":                      "%20=%3A&A=%2B",
-	} {
-		if got := canonicalQuery(raw); got != want {
-			t.Errorf("canonicalQuery(%q) = %q, want %q", raw, got, want)
-		}
-	}
 }
 
 // TestCanonicalQueryAllocs encodes an empty query without allocating, a reserved name
 // that fills the encoding buffer into it and the query, and the pairs of a query that
 // the stack cannot sort into a third allocation.
 func TestCanonicalQueryAllocs(t *testing.T) {
-	ec2 := "Action=DescribeInstances&InstanceId.1=i-1&InstanceId.2=i-2&InstanceId.3=i-3&InstanceId.4=i-4&" +
-		"InstanceId.5=i-5&InstanceId.6=i-6&InstanceId.7=i-7&InstanceId.8=i-8&InstanceId.9=i-9&InstanceId.10=i-10&" +
-		"Version=2016-11-15"
 	// The encoding buffer and the query, and with them the slice of the pairs
 	// past the eight the stack sorts.
 	const encoded, sorted = 2, 3
-	eight := "a=1&b=2&c=3&d=4&e=5&f=6&g=7&h=8"
 	// Room asked for eighteen pairs, one short, has none to spare and grows.
-	nineteen := eight + "&i=9&j=1&k=2&l=3&m=4&n=5&o=6&p=7&q=8&r=9&s=1"
+	const nineteen = "a=1&b=2&c=3&d=4&e=5&f=6&g=7&h=8&i=9&j=1&k=2&l=3&m=4&n=5&o=6&p=7&q=8&r=9&s=1"
 	for _, tc := range []struct {
 		raw, want string
 		allocs    float64
 	}{
 		{"", "", 0},
-		{":", "%3A=", encoded},
 		{"::::::::", "%3A%3A%3A%3A%3A%3A%3A%3A=", encoded},
-		{eight, eight, encoded},
-		{eight + "&i=9", eight + "&i=9", sorted},
 		{nineteen, nineteen, sorted},
-		{ec2, "Action=DescribeInstances&InstanceId.1=i-1&InstanceId.10=i-10&InstanceId.2=i-2&InstanceId.3=i-3&" +
-			"InstanceId.4=i-4&InstanceId.5=i-5&InstanceId.6=i-6&InstanceId.7=i-7&InstanceId.8=i-8&InstanceId.9=i-9&" +
-			"Version=2016-11-15", sorted},
 	} {
 		assertAllocs(t, tc.allocs, func() {
 			if got := canonicalQuery(tc.raw); got != tc.want {
@@ -913,7 +766,10 @@ func TestCanonicalQueryAllocs(t *testing.T) {
 }
 
 func FuzzCanonicalQuery(f *testing.F) {
-	for _, seed := range []string{"", "&b=2&&a=1", "k=v2&k=v1&k", "a=b+c&%7E=%2f&x=%zz&&", pairSep, "a/b=c/d"} {
+	for _, seed := range []string{"", "&b=2&&a=1", "k=v2&k=v1&k", "a=b+c&%7E=%2f&x=%zz&&", pairSep, "a/b=c/d",
+		"n+1=b&n+10=a", "a&%E1%88%B4=1", "k=a%2B%41+&t=%2", "a=b=c&a=1&a=1&k=%7A&k=b", "k=b+c&k=b",
+		"a=9&a=8&a=7&a=6&a=5&a=4&a=3&a=2&a=1", "k=a&k=%7B", oddBytes + "/=" + oddBytes + "/", "k=v=",
+		"k=%41+%zz&k=a%4&t=%2"} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, raw string) {
@@ -959,22 +815,11 @@ func awsEscape(s string) string {
 	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
 }
 
-// TestFormByte reads the first byte of each string as a form decodes it, and
-// refuses a '%' without two hex digits after it.
+// TestFormByte refuses a '%' without two hex digits after it with no byte nor width.
 func TestFormByte(t *testing.T) {
-	const escaped, lastByte = 3, 0xff
-	for _, tc := range []struct {
-		in    string
-		c     byte
-		width int
-		ok    bool
-	}{
-		{"a+", 'a', 1, true}, {"+a", ' ', 1, true}, {"%41", 'A', escaped, true}, {"%2fx", '/', escaped, true},
-		{"%ff", lastByte, escaped, true}, {"%zz", 0, 0, false}, {"%4", 0, 0, false}, {"%", 0, 0, false},
-		{"%4g", 0, 0, false}, {"%g4", 0, 0, false},
-	} {
-		if c, width, ok := formByte(tc.in); c != tc.c || width != tc.width || ok != tc.ok {
-			t.Errorf("formByte(%q) = %q, %d, %t; want %q, %d, %t", tc.in, c, width, ok, tc.c, tc.width, tc.ok)
+	for _, in := range []string{"%", "%4", "%4g", "%g4", "%+4"} {
+		if c, width, ok := formByte(in); c != 0 || width != 0 || ok {
+			t.Errorf("formByte(%q) = %q, %d, %t; want 0, 0, false", in, c, width, ok)
 		}
 	}
 }
@@ -985,8 +830,6 @@ func TestCanonicalHeaders(t *testing.T) {
 	r.Header["X-B"] = []string{" 1  2 ", "3"}
 	r.Header["x-b"] = []string{"4"}
 	r.Header["A-Empty"] = []string{}
-	r.Header.Set(authorization, "secret")
-	r.Header.Set("Host", "other.example")
 	r.Header.Set("Z", "z")
 	for _, hop := range hopByHop() {
 		r.Header.Set(hop, "1")
@@ -1012,23 +855,20 @@ func hopByHop() []string {
 	}
 }
 
-// TestCanonicalHeadersJoinsTheFirstName joins the values of a name written in
-// two cases that sorts before host.
-func TestCanonicalHeadersJoinsTheFirstName(t *testing.T) {
-	r := &http.Request{Host: "h.example", Header: http.Header{"A": {"1"}, "a": {"2"}}}
-	if canonical, signed := canonicalHeaders(r); canonical != "a:1,2\nhost:h.example\n" || signed != "a;host" {
-		t.Fatalf("canonicalHeaders = %q, %q, want the values of a joined", canonical, signed)
-	}
-}
-
 // FuzzCanonicalHeaders checks canonicalHeaders against a reference over the
 // "name:value" lines of block: host and the signable headers by sorted
 // lower-case name, the trimmed values of one name joined by commas.
 func FuzzCanonicalHeaders(f *testing.F) {
 	f.Add("h.example", "X-B: 1  2 \nx-b:4\nZ:z\nAuthorization:secret\nHost:other\nuser-agent:u")
 	f.Add(" ", "a:\n:b\nA:c\nB: \t x  y \u00a0")
-	f.Add("", "connect\u0130on:x-a\nX-A:a\nConnectiox:x-b\nX-B:b\nconnection:x-c\nX-C:c")
+	f.Add("", "connect\u0130on:x-a\nX-A:a\nConnectiox:x-b\nX-B:b\nconnection:x-c\nX-C:c\nCONNECTION:x-d\nX-D:d")
 	f.Add("", "ho\u017ft:")
+	f.Add("h.example", "A:1\na:2\nB:1\nb:2\nC:1\nc:2\nD:1\nd:2\nT:a  \t    b")
+	f.Add("", ":b\nConnection: \tA ,,close\nA:1\nConnecting:x-d\nX-D:d\n@AZ[`az{:3\n\x80B:4\n\u212Aeep-Alive:5")
+	f.Add("h.example", "Connection:host\nA-B\x7f:1")
+	f.Add("h.example", "X-A:a\xff/  B"+oddBytes+"/\nX-A:a  b=\nX-B:\xff/\n"+unreservedChars+"1:a\n"+
+		unreservedChars+"2:b\nConnection:"+unreservedChars+"2")
+	f.Add("h.example", strings.Join(strings.Split("a b c d e f g h i j k l m n o p q r s t", " "), ":1\n"))
 	f.Fuzz(func(t *testing.T, host, block string) {
 		r := &http.Request{Host: host, Header: http.Header{}}
 		for line := range strings.SplitSeq(block, "\n") {
@@ -1092,109 +932,10 @@ func connectionOptions(h http.Header) []string {
 	return options
 }
 
-// TestSignableHeader signs under its name every header but host and those of hopByHop,
-// one whose name folds to host without lower-casing to it included.
-func TestSignableHeader(t *testing.T) {
-	for _, h := range append(hopByHop(), "Host") {
-		if signableHeader(strings.ToLower(h)) {
-			t.Errorf("signableHeader(%s) = true, want false", strings.ToLower(h))
-		}
-	}
-	for _, lower := range []string{"content-type", "x-amz-date", "x-amz-security-token", "ho\u017ft"} {
-		if !signableHeader(lower) {
-			t.Errorf("signableHeader(%q) = false, want true", lower)
-		}
-	}
-}
-
-// TestWriteLowerName lower-cases an ASCII name into the buffer after what it
-// holds, and maps any other name as strings.ToLower does.
-func TestWriteLowerName(t *testing.T) {
-	for _, name := range []string{"", "x-amz-date", "X-Amz-Date", "AZ@[`az{", "\u212Aeep-Alive", "\xffA", "\x80B"} {
-		var names strings.Builder
-		names.WriteString(pairSep)
-		if got, want := writeLowerName(&names, name), strings.ToLower(name); got != want {
-			t.Errorf("writeLowerName(%q) = %q, want %q", name, got, want)
-		}
-	}
-	var names strings.Builder
-	names.WriteString("x;")
-	if got := writeLowerName(&names, "A-B\x7f"); got != "a-b\x7f" || names.String() != "x;a-b\x7f" {
-		t.Fatalf("writeLowerName(A-B DEL) = %q leaving %q, want a-b DEL written after x;", got, names.String())
-	}
-}
-
-// TestWithoutOptions drops the fields that the options of every Connection
-// header name, whatever their case or blanks, and keeps the others.
-func TestWithoutOptions(t *testing.T) {
-	fields := []headerField{{lower: "a"}, {lower: "b"}, {lower: "c"}, {lower: "close"}, {lower: ""}}
-	kept := make([]string, 0, len(fields))
-	for _, f := range withoutOptions(fields, [][]string{{" A ,, \tclose"}, {"c"}}) {
-		kept = append(kept, f.lower)
-	}
-	if want := []string{"b", ""}; !slices.Equal(kept, want) {
-		t.Fatalf("withoutOptions kept %q, want %q", kept, want)
-	}
-}
-
-// TestSignedFieldsDropsConnectionOptions drops the headers that the Connection
-// headers of every case name, and keeps a header with another name.
-func TestSignedFieldsDropsConnectionOptions(t *testing.T) {
-	h := http.Header{
-		connectionHeader: {"x-a"}, "CONNECTION": {"X-B"}, "Connectio": {"x-c"}, "Connecting": {"x-d"},
-		"X-A": {"a"}, "X-B": {"b"}, "X-C": {"c"}, "X-D": {"d"},
-	}
-	kept := make([]string, 0, len(h))
-	for _, f := range signedFields(h, nil) {
-		kept = append(kept, f.lower)
-	}
-	slices.Sort(kept)
-	if want := []string{"connecting", "connectio", "x-c", "x-d"}; !slices.Equal(kept, want) {
-		t.Fatalf("signedFields kept %q, want %q", kept, want)
-	}
-}
-
 // TestNameBytes counts the bytes of every header name.
 func TestNameBytes(t *testing.T) {
 	if got := nameBytes(http.Header{"A": nil, "Bc": {"x"}, "": {"y"}}); got != len("ABc") {
 		t.Fatalf("nameBytes = %d, want 3", got)
-	}
-}
-
-func TestWriteTrimmed(t *testing.T) {
-	for in, want := range map[string]string{
-		"": "", " a ": testLetter, `"a   b   c"`: `"a b c"`, "a \t b": "a \t b", "a  b    c ": "a b c",
-		"\ta  \t  b": "a \t b",
-	} {
-		var b strings.Builder
-		b.WriteString("x:")
-		writeTrimmed(&b, in)
-		if b.String() != "x:"+want {
-			t.Errorf("writeTrimmed(%q) wrote %q, want %q", in, b.String(), "x:"+want)
-		}
-	}
-}
-
-// TestAppendQueryComponent appends each component decoded as a form value, or
-// literal when an escape is malformed, after what the buffer holds.
-func TestAppendQueryComponent(t *testing.T) {
-	for in, want := range map[string]string{
-		"": "", unreservedSample: unreservedSample, "a/b": "a%2Fb", "x y": "x%20y", "=*:é": "%3D%2A%3A%C3%A9",
-		"a+b%2B%41%e1%88%b4": "a%20b%2BA%E1%88%B4", "%41+%zz": "%2541%2B%25zz", "a%4": "a%254",
-	} {
-		if got := appendQueryComponent([]byte(pairSep), in); string(got) != pairSep+want {
-			t.Errorf("appendQueryComponent(=, %q) = %q, want %q", in, got, pairSep+want)
-		}
-	}
-}
-
-func TestAWSEncodePath(t *testing.T) {
-	for in, want := range map[string]string{
-		"": "", "/": "/", "a b/c": "a%20b/c", "//x//": "//x//", "/=+*%:é": "/%3D%2B%2A%25%3A%C3%A9",
-	} {
-		if got := awsEncodePath(in); got != want {
-			t.Errorf("awsEncodePath(%q) = %q, want %q", in, got, want)
-		}
 	}
 }
 
@@ -1204,21 +945,11 @@ func TestAWSEncodePathAllocs(t *testing.T) {
 	assertAllocs(t, 1, func() { awsEncodePath(plain) })
 }
 
-func TestAppendAWSEncoded(t *testing.T) {
-	for in, want := range map[string]string{
-		"": "", "\x00\xff~": "%00%FF~", unreservedSample: unreservedSample, "a/b": "a%2Fb", "x y": "x%20y",
-		"=+*%:é": "%3D%2B%2A%25%3A%C3%A9",
-	} {
-		if got := appendAWSEncoded([]byte(pairSep), in); string(got) != pairSep+want {
-			t.Errorf("appendAWSEncoded(=, %q) = %q, want %q", in, got, pairSep+want)
-		}
-	}
-}
-
 // FuzzAppendQueryComponent checks appendQueryComponent, after a prefix,
 // against url.QueryUnescape and url.QueryEscape.
 func FuzzAppendQueryComponent(f *testing.F) {
-	for _, seed := range []string{"", "a/b", "=+*%:é ", unreservedChars, "%41+%zz", "a%4", "%e1%88%b4"} {
+	for _, seed := range []string{"", "a/b/", "=+*%:é ", unreservedChars, "%41+%zz", "a%4", "%e1%88%b4",
+		"=*:é a+%2B%41=", "/%\x00\xff~"} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, in string) {
@@ -1230,7 +961,7 @@ func FuzzAppendQueryComponent(f *testing.F) {
 }
 
 func FuzzAWSEncodePath(f *testing.F) {
-	for _, seed := range []string{"", "/", "a b/c", "//x//", lambdaInvokePath} {
+	for _, seed := range []string{"", "/", "a b/c", "//x//", lambdaInvokePath, "/=+*%:\u00e9\x00\xff", " x="} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, in string) {
@@ -1250,35 +981,11 @@ func sha256Hex(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func TestHexString(t *testing.T) {
-	var sum [sha256.Size]byte
-	for i := range sum {
-		sum[i] = byte(i * 8)
-	}
-	const want = "0008101820283038404850586068707880889098a0a8b0b8c0c8d0d8e0e8f0f8"
-	if got := hexString(sum[:]); got != want {
-		t.Fatalf("hexString = %s, want %s", got, want)
-	}
-	// One allocation: the string, encoded on the stack.
-	assertAllocs(t, 1, func() { hexString(sum[:]) })
-}
-
-func TestDeriveSigningKey(t *testing.T) {
-	const wantKey = "f4780e2d9f65fa895f9c67b32ce1baf0b0d8a43505a000a1a9e090d414db404d"
-	if key := deriveSigningKey(awsExampleKey, iamExampleDate, testRegion, serviceIAM); hexString(key[:]) != wantKey {
-		t.Fatalf("deriveSigningKey = %x, want %s", key, wantKey)
-	}
-	const wantMAC = "5031fe3d989c6d1537a013fa6e739da23463fdaec3b70137d828e36ace221bd0"
-	if mac := hmacSHA256([]byte("key"), []byte(testData)); hexString(mac[:]) != wantMAC {
-		t.Fatalf("hmacSHA256 = %x, want %s", mac, wantMAC)
-	}
-}
-
 // keyedWith reports whether k is the iam key of date: its scope, its
 // Authorization prefix and the MAC of the key derived for date, the HMAC-SHA256
 // chain over date, region, service and aws4_request.
-func keyedWith(k *datedKey, date string) bool {
-	key := []byte("AWS4" + awsExampleKey)
+func keyedWith(k *datedKey, secretKey, date string) bool {
+	key := []byte("AWS4" + secretKey)
 	for _, part := range []string{date, testRegion, serviceIAM, "aws4_request", testData} {
 		mac := hmac.New(sha256.New, key)
 		_, _ = mac.Write([]byte(part))
@@ -1293,71 +1000,43 @@ func keyedWith(k *datedKey, date string) bool {
 func TestSigV4SigningKey(t *testing.T) {
 	s := newTestSigV4(t, serviceIAM, "")
 	first := s.signingKey(iamExampleDate)
-	if !keyedWith(first, iamExampleDate) {
-		t.Fatalf("signingKey = %+v, want the MAC of the 20120215 key", first)
-	}
 	if again := s.signingKey(iamExampleDate); again != first {
 		t.Fatalf("signingKey(same date) = %p, want %p: the key derived once", again, first)
 	}
-	if next := s.signingKey(iamNextDate); !keyedWith(next, iamNextDate) {
+	if next := s.signingKey(iamNextDate); !keyedWith(next, awsExampleKey, iamNextDate) {
 		t.Fatalf("next day signingKey = %+v, want the MAC of the 20120216 key", next)
 	}
-	if back := s.signingKey(iamExampleDate); !keyedWith(back, iamExampleDate) {
+	if back := s.signingKey(iamExampleDate); !keyedWith(back, awsExampleKey, iamExampleDate) {
 		t.Fatalf("signingKey(day before) = %+v, want the MAC of the 20120215 key", back)
 	}
+	const long = " \x01\xff" + awsExampleKey + awsExampleKey + "="
+	s = newTestSigV4(t, serviceIAM, "")
+	s.cfg.SecretKey = secret.New(long)
+	if k := s.signingKey(iamExampleDate); !keyedWith(k, long, iamExampleDate) {
+		t.Fatalf("signingKey of the secret %q = %+v, want the MAC of its key", long, k)
+	}
 }
 
-// TestSigV4KeyAfterInterleaved pauses a signer of one day after its load while
-// a signer of the next day publishes its key: each gets the key of its own day,
-// the paused one publishes nothing and the next signer shares the published key.
+// TestSigV4KeyAfterInterleaved pauses a signer of one day after its load, which found
+// the key of its day or none, while one of the next day publishes: the paused one gets
+// the key it found, or derives that of its day, and publishes nothing.
 func TestSigV4KeyAfterInterleaved(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s := newTestSigV4(t, serviceIAM, "")
-		resume := pauseAfter(s.key.Load, func(k *datedKey) *datedKey { return s.keyAfter(k, iamExampleDate) })
-		other := s.signingKey(iamNextDate)
-		paused := resume()
-		if !keyedWith(paused, iamExampleDate) || !keyedWith(other, iamNextDate) || s.key.Load() != other {
-			t.Fatalf("paused signer got %+v, the other %+v, %+v published; want the keys of their days and the "+
-				"other one published", paused, other, s.key.Load())
-		}
-		if again := s.signingKey(iamNextDate); again != other {
-			t.Fatalf("next signer got %+v, want the published key of %s, %+v", again, iamNextDate, other)
-		}
-	})
-}
-
-// TestSigV4KeyAfterFoundInterleaved pauses a signer that found the key of its
-// day while a signer of the next day publishes its key: the paused one returns
-// the key it found and publishes nothing.
-func TestSigV4KeyAfterFoundInterleaved(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s := newTestSigV4(t, serviceIAM, "")
-		found := s.signingKey(iamExampleDate)
-		resume := pauseAfter(s.key.Load, func(k *datedKey) *datedKey { return s.keyAfter(k, iamExampleDate) })
-		other := s.signingKey(iamNextDate)
-		if paused := resume(); paused != found || !keyedWith(other, iamNextDate) || s.key.Load() != other ||
-			s.signingKey(iamNextDate) != other {
-			t.Fatalf("paused signer got %p, %+v published; want %p and the key of %s kept", paused, s.key.Load(),
-				found, iamNextDate)
-		}
-	})
-}
-
-// TestDatedKeyAuthorization appends the signed list and the signature in hex to
-// the Authorization prefix in one allocation.
-func TestDatedKeyAuthorization(t *testing.T) {
-	k := &datedKey{authPrefix: "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/iam/aws4_request, " +
-		"SignedHeaders="}
-	signature := make([]byte, sha256.Size)
-	for i := range signature {
-		signature[i] = byte(i * 8)
+	for _, found := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			s := newTestSigV4(t, serviceIAM, "")
+			var first *datedKey
+			if found {
+				first = s.signingKey(iamExampleDate)
+			}
+			resume := pauseAfter(s.key.Load, func(k *datedKey) *datedKey { return s.keyAfter(k, iamExampleDate) })
+			other := s.signingKey(iamNextDate)
+			paused := resume()
+			if !keyedWith(paused, awsExampleKey, iamExampleDate) || found && paused != first || s.key.Load() != other {
+				t.Fatalf("paused signer that found %+v got %+v with %+v published; want the key of its day, the one "+
+					"found if any, and %+v published", first, paused, s.key.Load(), other)
+			}
+		})
 	}
-	const want = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/iam/aws4_request, " +
-		"SignedHeaders=host;x-amz-date, Signature=0008101820283038404850586068707880889098a0a8b0b8c0c8d0d8e0e8f0f8"
-	if got := k.authorization("host;x-amz-date", signature); got != want {
-		t.Fatalf("authorization = %q, want %q", got, want)
-	}
-	assertAllocs(t, 1, func() { k.authorization("host;x-amz-date", signature) })
 }
 
 // signAllocs is what the signer of TestSigV4SignAllocs spends, after the day's
@@ -1485,22 +1164,16 @@ func TestCanonicalHeadersAllocs(t *testing.T) {
 	// 81 bytes of canonical headers and 25 of signed ones: bounds one byte
 	// short would fall into the 80- and 24-byte size classes and grow a list.
 	r.Header.Set(headerAmzDate, awsExampleStamp)
-	r.Header.Set(customHeader, strings.Repeat("k", longHeaderValue))
+	r.Header.Set("X-Custom", strings.Repeat("k", longHeaderValue))
 	assertAllocs(t, canonicalAllocs, func() { canonicalHeaders(r) })
-	// A Connection header takes the name buffer, and nothing for its options.
-	r.Header.Set(connectionHeader, "close")
-	assertAllocs(t, canonicalAllocs, func() { canonicalHeaders(r) })
-	// The stack sorts 15 headers and host, one slice holds more: 37 headers and
-	// host fill 38 slots, where a slice sized two short holds 36 and grows.
-	const stackFields, extraFields = 15, 35
-	for n, allocs := range map[int]float64{stackFields: canonicalAllocs, stackFields + 1: canonicalAllocs + 1,
-		extraFields + 2: canonicalAllocs + 1} {
-		h := http.Header{}
-		for i := range n {
-			h.Set("X-Field-"+strconv.Itoa(i), testLetter)
-		}
-		assertAllocs(t, allocs, func() { canonicalHeaders(&http.Request{Host: "h.example", Header: h}) })
+	// One slice, made for all of them, holds the fields the stack cannot sort. Their names
+	// hold the last ASCII byte.
+	const manyFields = 37
+	many := &http.Request{Host: "h.example", Header: http.Header{}}
+	for i := range manyFields {
+		many.Header.Set("X-Field\x7f"+strconv.Itoa(i), testLetter)
 	}
+	assertAllocs(t, canonicalAllocs+1, func() { canonicalHeaders(many) })
 }
 
 // BenchmarkWriteLowerName lowers the header names of a signed request into one

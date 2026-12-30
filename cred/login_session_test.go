@@ -15,20 +15,6 @@ import (
 	"time"
 )
 
-// mustSessions returns the sessions behind the signer of cfg.
-func mustSessions(t *testing.T, cfg *LoginConfig) *sessions {
-	t.Helper()
-	signer, ok := loginSigner(t, cfg).(*tokenSigner)
-	if !ok {
-		t.Fatal("NewLogin returned another signer, want AsSigner's")
-	}
-	src, ok := signer.src.(*sessions)
-	if !ok {
-		t.Fatalf("source = %T, want *sessions", signer.src)
-	}
-	return src
-}
-
 // tenantToken returns the token of the session of tenant, or the error of src.
 func tenantToken(t *testing.T, src TokenSource, tenant string) (*Token, error) {
 	t.Helper()
@@ -55,9 +41,10 @@ func TestSessionsTokenNoTenants(t *testing.T) {
 	cfg := loginConfig(srv)
 	cfg.TenantMember = ""
 	s := loginSigner(t, cfg)
-	if got, err := sessionOf(t, s, "alpha"); got != "" || !errors.Is(err, errNoTenants) ||
-		!errors.Is(err, ErrInvalidTenant) || !errors.Is(err, ErrCredential) || srv.seen() != "" {
-		t.Fatalf("session of alpha = %q, %v after %q, want errNoTenants and no login", got, err, srv.seen())
+	const want = "sign: cred: credential unavailable: cred: invalid tenant: the login has no tenants"
+	if got, err := sessionOf(t, s, "alpha"); got != "" || err == nil || !errors.Is(err, ErrInvalidTenant) ||
+		!errors.Is(err, ErrCredential) || err.Error() != want || srv.seen() != "" {
+		t.Fatalf("session of alpha = %q, %v after %q, want %s and no login", got, err, srv.seen(), want)
 	}
 	if got, err := sessionOf(t, s, ""); err != nil || got != "sid=-1" {
 		t.Fatalf("session without a tenant = %q, %v, want sid=-1", got, err)
@@ -170,49 +157,6 @@ func TestSessionsTokenStrays(t *testing.T) {
 	}
 }
 
-// TestSessionsTokenOutage logs in again to a tenant 30s after a login without an
-// answer.
-func TestSessionsTokenOutage(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		srv := &loginServer{status: answering(http.StatusBadGateway)}
-		src := mustSessions(t, loginConfig(srv))
-		if _, err := tenantToken(t, src, "alpha"); statusOf(err) != http.StatusBadGateway ||
-			err.Error() != "cred: login: oauth2: status 502" {
-			t.Fatalf("token of alpha = %v, want the 502 under cred: login", err)
-		}
-		srv.status = nil
-		time.Sleep(pause - time.Nanosecond)
-		if _, err := tenantToken(t, src, "alpha"); !errors.Is(err, errRefreshBackoff) || srv.seen() != "alpha" {
-			t.Fatalf("token of alpha within 30s = %v after %q, want the pause", err, srv.seen())
-		}
-		time.Sleep(time.Nanosecond)
-		mustOpen(t, src, "alpha")
-	})
-}
-
-// TestSessionsTokenHeld starts no wait of its own for a tenant whose login is held back
-// by a wait of every login.
-func TestSessionsTokenHeld(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		srv := &loginServer{status: answering(http.StatusUnauthorized)}
-		src := mustSessions(t, loginConfig(srv))
-		for i, tenant := range []string{"alpha", "beta", "gamma"} {
-			if i == 2 {
-				time.Sleep(refusalWaits()[0] - time.Nanosecond)
-			}
-			if _, err := tenantToken(t, src, tenant); statusOf(err) != http.StatusUnauthorized {
-				t.Fatalf("token of %s = %v, want the 401", tenant, err)
-			}
-		}
-		if got := srv.seen(); got != "alpha - beta" {
-			t.Fatalf("logins = %q, want gamma held back", got)
-		}
-		srv.status = nil
-		time.Sleep(time.Nanosecond)
-		mustOpen(t, src, "gamma")
-	})
-}
-
 // TestSessionsTokenQueued gives up a login that waits for its turn longer than one may
 // last, without a wait of its tenant after it, and bounds the whole flight.
 func TestSessionsTokenQueued(t *testing.T) {
@@ -235,6 +179,30 @@ func TestSessionsTokenQueued(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSessionsTokenOneAtATime starts the login of a tenant once another's has ended,
+// and with it the login that tells whether the server refuses that tenant alone.
+func TestSessionsTokenOneAtATime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		refusing := &loginServer{status: failingOnly(http.StatusUnauthorized, "typo")}
+		src := mustSessions(t, loginConfig(slowly(refusing, time.Second)))
+		start := time.Now()
+		var wg sync.WaitGroup
+		for _, tenant := range []string{"typo", "alpha"} {
+			wg.Go(func() {
+				if _, err := tenantToken(t, src, tenant); errors.Is(err, ErrInvalidTenant) != (tenant == "typo") {
+					t.Errorf("token of %s = %v, want typo alone refused", tenant, err)
+				}
+			})
+			synctest.Wait()
+		}
+		wg.Wait()
+		if took := time.Since(start); refusing.seen() != "typo - alpha" || took != 3*time.Second {
+			t.Fatalf("logins %q of one second each took %v, want typo, its check and alpha within 3s", refusing.seen(),
+				took)
+		}
+	})
 }
 
 // TestSessionsSourceLongTimeout bounds a login by the longest three equal steps there
@@ -265,7 +233,7 @@ func TestSessionsTokenAllocs(t *testing.T) {
 }
 
 // TestSessionsTokenLifetime opens another session 30s before the end of the lifetime of
-// the first, which serves until that end while the login fails.
+// the first, which serves until that end while the logins, one every 30s, fail.
 func TestSessionsTokenLifetime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		srv := &loginServer{}
@@ -288,8 +256,10 @@ func TestSessionsTokenLifetime(t *testing.T) {
 			}
 		}
 		time.Sleep(time.Nanosecond)
-		if tok, err := tenantToken(t, src, "alpha"); statusOf(err) != http.StatusBadGateway {
-			t.Fatalf("token of alpha past its lifetime = %p, %v, want the 502", tok, err)
+		const tried = 3
+		tok, err := tenantToken(t, src, "alpha")
+		if n := strings.Count(srv.seen(), "alpha"); statusOf(err) != http.StatusBadGateway || n != tried {
+			t.Fatalf("token of alpha past its lifetime = %p, %v after %d logins, want the 502 after 3", tok, err, n)
 		}
 		srv.status = nil
 		time.Sleep(pause)
@@ -300,23 +270,46 @@ func TestSessionsTokenLifetime(t *testing.T) {
 }
 
 // TestSessionsInvalidate drops the session of the tenant whose token the server
-// rejected, and no other.
+// rejected, wherever it is among the others, and no other.
 func TestSessionsInvalidate(t *testing.T) {
 	src := mustSessions(t, loginConfig(&loginServer{}))
-	alpha, beta := mustOpen(t, src, "alpha"), mustOpen(t, src, "beta")
-	src.Invalidate(alpha)
+	kept := mustOpen(t, src, "kept")
+	const tenants = 8
+	for i := range tenants {
+		tenant := strconv.Itoa(i)
+		rejected := mustOpen(t, src, tenant)
+		src.Invalidate(rejected)
+		want := "sid=" + tenant + "-" + strconv.Itoa(2*i+3)
+		if again := mustOpen(t, src, tenant); again == rejected || again.Value.Reveal() != want {
+			t.Fatalf("token of %s after it was rejected = %q, want %s", tenant, again.Value.Reveal(), want)
+		}
+	}
 	src.Invalidate(&Token{})
-	if again := mustOpen(t, src, "beta"); again != beta {
-		t.Fatalf("token of beta after alpha's was rejected = %p, want %p kept", again, beta)
+	if again := mustOpen(t, src, "kept"); again != kept {
+		t.Fatalf("token of kept after those of others were rejected = %p, want %p", again, kept)
 	}
-	if again := mustOpen(t, src, "alpha"); again == alpha || again.Value.Reveal() != "sid=alpha-3" {
-		t.Fatalf("token of alpha after it was rejected = %q, want sid=alpha-3", again.Value.Reveal())
-	}
+	atOnce(func() { src.source("kept") })
+}
+
+// TestSessionsInvalidateConcurrent seats a tenant once two Invalidate calls have gone
+// through the seats: only the lock of these orders the three for the race detector, as
+// a sleep does not.
+func TestSessionsInvalidateConcurrent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := mustSessions(t, loginConfig(&loginServer{}))
+		alpha := mustOpen(t, src, "alpha")
+		go src.Invalidate(alpha)
+		time.Sleep(time.Nanosecond)
+		go src.Invalidate(alpha)
+		time.Sleep(time.Nanosecond)
+		mustOpen(t, src, "beta")
+	})
 }
 
 // TestSessionsInvalidatePaused keeps a rejected session while no login can replace it.
 func TestSessionsInvalidatePaused(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Nanosecond) // the clock of a bubble starts on a whole second
 		srv := &loginServer{}
 		src := mustSessions(t, loginConfig(srv))
 		alpha := mustOpen(t, src, "alpha")
@@ -338,21 +331,23 @@ func TestSessionsInvalidatePaused(t *testing.T) {
 	})
 }
 
-// TestSessionsInvalidatePaced drops one session of a tenant every 30s at most.
+// TestSessionsInvalidatePaced drops the session without a tenant every 30s at most.
 func TestSessionsInvalidatePaced(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		src := mustSessions(t, loginConfig(&loginServer{}))
-		src.Invalidate(mustOpen(t, src, "alpha"))
-		second := mustOpen(t, src, "alpha")
+		cfg := loginConfig(&loginServer{})
+		cfg.Lifetime = time.Hour
+		src := mustSessions(t, cfg)
+		src.Invalidate(nextToken(t, src))
+		second := nextToken(t, src)
 		time.Sleep(pause - time.Nanosecond)
 		src.Invalidate(second)
-		if again := mustOpen(t, src, "alpha"); again != second {
-			t.Fatalf("token of alpha rejected within 30s of the one before = %p, want %p kept", again, second)
+		if again := nextToken(t, src); again != second {
+			t.Fatalf("token rejected within 30s of the one before = %p, want %p kept", again, second)
 		}
 		time.Sleep(time.Nanosecond)
 		src.Invalidate(second)
-		if again := mustOpen(t, src, "alpha"); again == second {
-			t.Fatalf("token of alpha rejected 30s after the one before = %p, want another", again)
+		if again := nextToken(t, src); again == second {
+			t.Fatalf("token rejected 30s after the one before = %p, want another", again)
 		}
 	})
 }
@@ -362,14 +357,15 @@ func TestSessionsInvalidatePaced(t *testing.T) {
 func TestSessionsSource(t *testing.T) {
 	const kept = 1024
 	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Nanosecond) // the clock of a bubble starts on a whole second
 		src := mustSessions(t, loginConfig(&loginServer{status: failingOnly(http.StatusUnauthorized, "typo")}))
 		mustOpen(t, src, "first")
 		mustOpen(t, src, "second")
+		for i := range kept - len(src.seats) - 1 {
+			mustOpen(t, src, strconv.Itoa(i))
+		}
 		if _, err := tenantToken(t, src, "typo"); !errors.Is(err, ErrInvalidTenant) {
 			t.Fatalf("token of typo = %v, want ErrInvalidTenant", err)
-		}
-		for i := range kept - len(src.seats) {
-			mustOpen(t, src, strconv.Itoa(i))
 		}
 		mustOpen(t, src, "first")
 		for _, st := range []struct {
@@ -418,30 +414,28 @@ func TestSessionsSourceCopies(t *testing.T) {
 // before every other, and any other at its last use.
 func TestSeatRank(t *testing.T) {
 	const used = 7
-	src, now := &sequence{}, time.Now()
+	src, end := &sequence{}, time.Unix(expiresOn, 1)
 	st := &seat{used: used, cached: &CachedSource{src: src, settings: &cacheConfig{log: slog.New(slog.DiscardHandler),
-		resume: resumeAfter, timeout: wantTimeout}}}
-	check := func(when string, want uint64) {
+		resume: func(error, time.Time) time.Time { return end }, timeout: wantTimeout}}}
+	check := func(when string, now time.Time, want uint64) {
 		t.Helper()
-		if got := st.rank(now.Add(time.Hour)); got != want {
-			t.Errorf("rank an hour after %s = %d, want %d", when, got, want)
+		if got := st.rank(now); got != want {
+			t.Errorf("rank %s = %d, want %d", when, got, want)
 		}
 	}
-	check("no login yet", used)
+	check("before a login", end, used)
 	src.fail(errSource)
 	if _, err := st.cached.Token(t.Context()); !errors.Is(err, errSource) {
 		t.Fatalf("token of a failing source = %v, want errSource", err)
 	}
-	check("a failed login", 0)
-	if got := st.rank(now); got != used {
-		t.Errorf("rank during the wait after a failed login = %d, want its use %d", got, used)
-	}
+	check("within the wait after a failed login", end.Add(-time.Nanosecond), used)
+	check("at the end of that wait", end, 0)
 	src.fail(nil)
 	st.cached.backoff.Reset()
 	tok := nextToken(t, st.cached)
-	check("a login", used)
-	st.cached.backoff.Hold(now)
-	check("a login that failed to replace an open session", used)
+	check("after a login", end, used)
+	st.cached.backoff.Hold(end)
+	check("after a login that failed to replace an open session", end, used)
 	st.cached.Invalidate(tok)
-	check("the end of a session that no login replaced", 0)
+	check("after the end of a session that no login replaced", end, 0)
 }

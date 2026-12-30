@@ -9,16 +9,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ubyte-source/go-authware/v2/secret"
-)
-
-// clientCredentialsProblems is the number of problems an empty config joins.
-const (
-	clientCredentialsProblems = 4
 )
 
 func clientCredentialsFor(t *testing.T, tokenURL string, mutate func(*ClientCredentialsConfig)) TokenSource {
@@ -40,17 +36,16 @@ func TestNewClientCredentials(t *testing.T) {
 	if _, err := NewClientCredentials(nil); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("NewClientCredentials(nil) = %v, want ErrInvalidConfig", err)
 	}
-	plain := strings.Replace(idpEndpoint, "https", "http", 1)
+	want := "cred: invalid config: " + strings.Join([]string{
+		"insecure token URL: userinfo not allowed", "missing client ID", "unknown auth style 7",
+		`scope "read write" is not a scope token`, "timeout is negative",
+	}, newline+"cred: invalid config: ")
+	withUser := strings.Replace(idpEndpoint, "//", "//user@", 1)
 	_, err := NewClientCredentials(&ClientCredentialsConfig{ClientConfig: ClientConfig{
-		TokenURL: plain, AuthStyle: 7, Timeout: -time.Second,
+		TokenURL: withUser, AuthStyle: 7, Scopes: []string{"read write"}, Timeout: -time.Second,
 	}})
-	for _, want := range []error{ErrInsecureTokenURL, ErrInvalidConfig} {
-		if !errors.Is(err, want) {
-			t.Errorf("err = %v, want %v", err, want)
-		}
-	}
-	if strings.Count(err.Error(), newline) != clientCredentialsProblems-1 {
-		t.Errorf("err = %q, want four joined problems", err)
+	if !errors.Is(err, ErrInsecureTokenURL) || !errors.Is(err, ErrInvalidConfig) || err.Error() != want {
+		t.Fatalf("NewClientCredentials = %v, want every problem: %s", err, want)
 	}
 }
 
@@ -68,16 +63,12 @@ func TestClientCredentialsConfigValidate(t *testing.T) {
 	if err := cfg.Validate(); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), `"read write"`) {
 		t.Fatalf("spaced scope Validate() = %v, want ErrInvalidConfig naming the scope", err)
 	}
-	if _, err := NewClientCredentials(cfg); !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("NewClientCredentials err = %v, want the Validate problem", err)
-	}
 }
 
 func TestClientCredentialsToken(t *testing.T) {
 	rec := newRecording(t, answer(http.StatusOK, okToken))
 	src := clientCredentialsFor(t, rec.srv.URL, func(c *ClientCredentialsConfig) {
-		c.ClientID, c.ClientSecret = "tenant:app", secret.New("p+s%&w")
-		c.Scopes, c.Audience = []string{"read", "write"}, "api"
+		c.Scopes, c.Audience = []string{"Api://X/.default", "https://mail.google.com/"}, oddText+"/"
 	})
 	before := time.Now()
 	tok := nextToken(t, src)
@@ -88,20 +79,24 @@ func TestClientCredentialsToken(t *testing.T) {
 	if tok.Expires.Before(before.Add(time.Hour)) || tok.Expires.After(after.Add(time.Hour)) {
 		t.Fatalf("Expires = %v, want an hour after a time in [%v, %v]", tok.Expires, before, after)
 	}
-	got := rec.requests()[0]
-	want := "audience=api&grant_type=client_credentials&scope=read+write"
-	if got.form.Encode() != want {
-		t.Fatalf("form = %v, want %v", got.form, want)
-	}
-	r := &http.Request{Header: got.requestHeader}
-	user, pass, ok := r.BasicAuth()
-	if !ok || user != url.QueryEscape("tenant:app") || pass != url.QueryEscape("p+s%&w") {
-		t.Fatalf("BasicAuth = %q, %q, %v, want the form-escaped client ID and secret", user, pass, ok)
+	nextToken(t, clientCredentialsFor(t, rec.srv.URL, func(c *ClientCredentialsConfig) {
+		c.AuthStyle, c.Audience = AuthStyleParams, oddText+"="
+	}))
+	nextToken(t, clientCredentialsFor(t, rec.srv.URL, nil))
+	grant := []string{"client_credentials"}
+	for i, want := range []url.Values{
+		{"grant_type": grant, "audience": {oddText + "/"}, "scope": {"Api://X/.default https://mail.google.com/"}},
+		{"grant_type": grant, "audience": {oddText + "="}, "client_id": {testClientID}, "client_secret": {"s"}},
+		{"grant_type": grant},
+	} {
+		if got := rec.requests()[i].form; !reflect.DeepEqual(got, want) {
+			t.Errorf("form %d = %v, want %v", i, got, want)
+		}
 	}
 }
 
 // TestClientCredentialsTokenPassesTheContext posts the grant under the context
-// Token gets.
+// Token gets, for several goroutines at once.
 func TestClientCredentialsTokenPassesTheContext(t *testing.T) {
 	transport := &markedTransport{}
 	src, err := NewClientCredentials(&ClientCredentialsConfig{ClientConfig: ClientConfig{
@@ -110,81 +105,42 @@ func TestClientCredentialsTokenPassesTheContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewClientCredentials = %v, want a source", err)
 	}
-	if _, err := src.Token(markedContext(t)); err != nil || transport.marked.Load() != 1 {
-		t.Fatalf("Token = %v after %d marked requests, want nil after 1", err, transport.marked.Load())
-	}
-}
-
-func TestClientCredentialsTokenAuthStyles(t *testing.T) {
-	tests := []struct {
-		name     string
-		style    AuthStyle
-		secret   secret.Value
-		wantForm string
-	}{
-		{"params", AuthStyleParams, secret.New("s"),
-			"client_id=client-id&client_secret=s&grant_type=client_credentials"},
-		{"public", AuthStyleHeader, secret.Value{}, "client_id=client-id&grant_type=client_credentials"},
-	}
-	for _, tt := range tests {
-		rec := newRecording(t, answer(http.StatusOK, okToken))
-		src := clientCredentialsFor(t, rec.srv.URL, func(c *ClientCredentialsConfig) {
-			c.ClientSecret, c.AuthStyle = tt.secret, tt.style
-		})
-		if _, err := src.Token(t.Context()); err != nil {
-			t.Fatalf("Token = %v, want a token", err)
+	atOnce(func() {
+		if _, err := src.Token(markedContext(t)); err != nil {
+			t.Errorf("Token = %v, want nil", err)
 		}
-		got := rec.requests()[0]
-		if got.form.Encode() != tt.wantForm || got.requestHeader.Get(authorization) != "" {
-			t.Errorf("%s: form %v, Authorization %q, want %s and none", tt.name, got.form,
-				got.requestHeader.Get(authorization),
-				tt.wantForm)
-		}
+	})
+	if n := transport.marked.Load(); n != racers {
+		t.Fatalf("marked requests = %d, want one for each of %d callers", n, racers)
 	}
 }
 
 func TestClientCredentialsTokenErrors(t *testing.T) {
-	tests := []struct {
-		status    int
-		body      string
-		want      error
-		transient bool
-	}{
-		{http.StatusUnauthorized, `{"error":"invalid_client"}`, nil, false},
-		{http.StatusServiceUnavailable, `{"error":"temporarily_unavailable"}`, nil, true},
-		{http.StatusOK, `{"token_type":"Bearer"}`, ErrInvalidTokenResponse, false},
-		{http.StatusOK, okToken + `{}`, ErrInvalidTokenResponse, false},
-		{http.StatusOK, `{"access_token":"at","token_type":"Be arer"}`, ErrInvalidTokenResponse, false},
-	}
-	for _, tt := range tests {
-		rec := newRecording(t, answer(tt.status, tt.body))
+	who := strings.Repeat("Who? ", 20) + "Nobody/"
+	for body, want := range map[string]OAuth2Error{
+		`{"error":"invalid_client","error_description":"` + who + `"}`: {http.StatusUnauthorized, "invalid_client",
+			who},
+		`{"error":"temporarily_unavailable"}`:           {http.StatusServiceUnavailable, "temporarily_unavailable", ""},
+		`{"error":"Denied=","error_description":"no="}`: {http.StatusForbidden, "Denied=", "no="},
+	} {
+		rec := newRecording(t, answer(want.Status, body))
 		_, err := clientCredentialsFor(t, rec.srv.URL, nil).Token(t.Context())
-		if tt.want != nil {
-			if !errors.Is(err, tt.want) || !strings.HasPrefix(err.Error(), "cred: client credentials: ") {
-				t.Errorf("%s: err = %v, want %v named after the grant", tt.body, err, tt.want)
-			}
-			continue
-		}
 		var oe *OAuth2Error
-		if !errors.As(err, &oe) || oe.Status != tt.status || oe.Transient() != tt.transient {
-			t.Errorf("%s: Token = %v, want an *OAuth2Error of status %d, transient %t", tt.body, err, tt.status,
-				tt.transient)
+		if !errors.As(err, &oe) || *oe != want || oe.Transient() != (want.Status == http.StatusServiceUnavailable) ||
+			!strings.HasPrefix(err.Error(), "cred: client credentials: ") {
+			t.Errorf("%s: Token = %v, want the *OAuth2Error of the answer, transient only after a 503, named after "+
+				"the grant", body, err)
 		}
 	}
-}
-
-func TestClientCredentialsTokenRefusesRedirect(t *testing.T) {
-	sink := newRecording(t, answer(http.StatusOK, okToken))
-	redirect := serve(t, func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, sink.srv.URL, http.StatusTemporaryRedirect)
-	})
-	_, err := clientCredentialsFor(t, redirect.URL, nil).Token(t.Context())
-	var oe *OAuth2Error
-	if !errors.As(err, &oe) || oe.Status != http.StatusTemporaryRedirect {
-		t.Fatalf("Token(redirect) = %v, want an *OAuth2Error of status 307", err)
-	}
-	if n := len(sink.requests()); n != 0 {
-		t.Fatalf("redirect target requests = %d, want 0", n)
+	for _, body := range []string{
+		`{"token_type":"Bearer"}`, `{"access_token":" at"}`,
+		`{"access_token":"at","token_type":"` + spacedScheme + `"}`, okToken + "{}",
+	} {
+		rec := newRecording(t, answer(http.StatusOK, body))
+		_, err := clientCredentialsFor(t, rec.srv.URL, nil).Token(t.Context())
+		if !errors.Is(err, ErrInvalidTokenResponse) || !strings.HasPrefix(err.Error(), "cred: client credentials: ") {
+			t.Errorf("%s: Token = %v, want ErrInvalidTokenResponse named after the grant", body, err)
+		}
 	}
 }
 

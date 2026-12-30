@@ -15,103 +15,8 @@ const loopbackOctet = 127
 // errInsecure is the error the tests pass for a refused URL.
 var errInsecure = errors.New("test: insecure URL")
 
-func TestCheckAccepts(t *testing.T) {
-	t.Parallel()
-	for _, raw := range []string{
-		"https://idp.example.com/.well-known/jwks.json",
-		"HTTPS://IDP.example.com/x",
-		"https://10.0.0.1:8443/keys",
-		"http://localhost:8080/token",
-		"http://LocalHost/token",
-		"http://127.0.0.1/x",
-		"http://127.255.0.9:1/x",
-		"http://[::1]:9000/x",
-	} {
-		u, err := Check(raw, errInsecure)
-		if err != nil {
-			t.Fatalf("Check(%q) = %v, want nil", raw, err)
-		}
-		if u == nil || u.Host == "" {
-			t.Fatalf("Check(%q) = %v, want a URL with a host", raw, u)
-		}
-	}
-}
-
-func TestCheckRejects(t *testing.T) {
-	t.Parallel()
-	for _, raw := range []string{
-		"",
-		"/relative/path",
-		"//idp.example.com/x",
-		"https://",
-		"https://:443/x",
-		"https:opaque",
-		"ftp://idp.example.com/x",
-		"ftp://localhost/x",
-		"ws://localhost/x",
-		"wss://idp.example.com/x",
-		"http://idp.example.com/x",
-		"http://10.0.0.1/x",
-		"http://0.0.0.0/x",
-		"http://[::ffff:127.0.0.1]/x",
-		"http://[::1%25lo]/x",
-		"http://127.1/x",
-		"http://2130706433/x",
-		"http://localhost.evil.test/x",
-		"http://localhost./x",
-		"https://user@idp.example.com/x",
-		"https://user:pw@idp.example.com/x",
-		"http://@localhost/x",
-		"http://:pw@127.0.0.1/x",
-		"http://@@localhost/x",
-		"https://idp.example.com:bad/x",
-		"%zz",
-	} {
-		if _, err := Check(raw, errInsecure); !errors.Is(err, errInsecure) {
-			t.Fatalf("Check(%q) err = %v, want errInsecure", raw, err)
-		}
-	}
-}
-
-func TestCheckHidesUserinfo(t *testing.T) {
-	t.Parallel()
-	for _, raw := range []string{
-		"https://svc:S3cr3tP4ss@idp.example.com/x",
-		"http://svc:S3cr3tP4ss@idp.example.com/x",
-		"https://svc:S3cr3tP4ss@idp.example.com:bad/x",
-		"https://svc:S3cr3tP4ss@@idp.example.com/x",
-	} {
-		_, err := Check(raw, errInsecure)
-		if err == nil || !errors.Is(err, errInsecure) {
-			t.Fatalf("Check(%q) = %v, want errInsecure", raw, err)
-		}
-		if msg := err.Error(); strings.Contains(msg, "S3cr3tP4ss") || strings.Contains(msg, "svc") {
-			t.Fatalf("Check error = %s, want no userinfo", msg)
-		}
-	}
-}
-
-func TestIsLoopback(t *testing.T) {
-	t.Parallel()
-	cases := map[string]bool{
-		"localhost":        true,
-		"LOCALHOST":        true,
-		"127.0.0.1":        true,
-		"127.10.20.30":     true,
-		"::1":              true,
-		"::1%lo":           false,
-		"::ffff:127.0.0.1": false,
-		"128.0.0.1":        false,
-		"::2":              false,
-		"example.com":      false,
-		"":                 false,
-	}
-	for host, want := range cases {
-		if got := isLoopback(host); got != want {
-			t.Fatalf("isLoopback(%q) = %v, want %v", host, got, want)
-		}
-	}
-}
+// longLabel is a text longer than the 64 bytes that a cut might keep.
+const longLabel = "a-label-longer-than-the-63-bytes-of-a-name-in-dns-and-than-any-cut"
 
 func TestSameOrigin(t *testing.T) {
 	t.Parallel()
@@ -125,13 +30,15 @@ func TestSameOrigin(t *testing.T) {
 		{"http://localhost/x", "http://LOCALHOST:80/y", true},
 		{"http://[::1]:81/x", "http://[::1]:81/y", true},
 		{idp, "https://idp.example:8443/keys", false},
-		{idp, "https://other.example/keys", false},
 		{idp, "https://idp.example.evil/keys", false},
+		{idp, "https://my-idp.example/keys", false},
+		{idp, "https://other.example/keys", false},
 		{idp, "http://idp.example/keys", false},
+		{idp, "http://idp.example:443/x", false},
 		{"https://idp.example:80/x", "http://idp.example/x", false},
-		{"http://idp.example:443/x", "https://idp.example/x", false},
 		{"http://localhost/x", "http://localhost:443/x", false},
 		{"http://localhost:8080/x", "http://127.0.0.1:8080/x", false},
+		{"https://" + longLabel + "1.example/x", "https://" + longLabel + "2.example/x", false},
 	}
 	for _, tc := range tests {
 		a, errA := url.Parse(tc.a)
@@ -141,30 +48,6 @@ func TestSameOrigin(t *testing.T) {
 		}
 		if got, rev := SameOrigin(a, b), SameOrigin(b, a); got != tc.same || rev != tc.same {
 			t.Errorf("SameOrigin(%s, %s) = %v (reversed %v), want %v", tc.a, tc.b, got, rev, tc.same)
-		}
-	}
-}
-
-func TestDefaultPort(t *testing.T) {
-	t.Parallel()
-	for scheme, want := range map[string]string{SchemeHTTP: "80", SchemeHTTPS: "443"} {
-		if got := DefaultPort(scheme); got != want {
-			t.Errorf("DefaultPort(%q) = %q, want %q", scheme, got, want)
-		}
-	}
-}
-
-func TestEffectivePort(t *testing.T) {
-	t.Parallel()
-	for raw, want := range map[string]string{
-		"https://a.example": "443", "HTTP://localhost": "80", "https://a.example:8443": "8443", "http://[::1]:81": "81",
-	} {
-		u, err := url.Parse(raw)
-		if err != nil {
-			t.Fatalf("Parse(%q) = %v, want a URL", raw, err)
-		}
-		if got := effectivePort(u); got != want {
-			t.Errorf("effectivePort(%q) = %q, want %q", raw, got, want)
 		}
 	}
 }
@@ -207,10 +90,15 @@ func referenceCheck(raw string) (want *url.URL, text string) {
 
 func FuzzCheck(f *testing.F) {
 	for _, raw := range []string{
-		"https://idp.example.com/x", "http://localhost:8080/t", "http://127.0.0.2/x", "http://[::1]/x",
+		"https://Idp.example.com/X", "http://localhost:8080/t", "http://127.0.0.2/x", "http://[::1]/x",
 		"http://[::ffff:127.0.0.1]/x", "http://[0:0:0:0:0:0:0:1]/x", "http://[::1%25lo]/x", "http://127.1/x",
 		"https://u:p@idp.example.com/x", "http://@localhost/x", "ftp://h/x", "ftp://localhost/x", "https://:443/x",
-		"%zz", "", "http://LocalHost/X",
+		"%zz", "", "https://10.0.0.1:8443/x", "http://LocalHost/X", "ws://localhost/x", "//h/x", "http://u:p@h/x",
+		"HTTPS://h/x", "https:opaque", "http://10.0.0.1/x", "http://0.0.0.0/x", "http://128.0.0.1/x", "http://[::2]/x",
+		"http://2130706433/x", "http://localhost./x", "http://localhost.evil.test/x", "http://127.255.0.9:1/x",
+		"http://:pw@127.0.0.1/x", "http://[::1]:9000/x", "https://u:p@h:bad/x", "http://localhos/x",
+		"http://ocalhost/x", "http://my-localhost/x", "http://169.254.169.254/x",
+		"wss://h/x", "https://u@h/x", "http://x.localhost/x", "http://126.0.0.1/x",
 	} {
 		f.Add(raw)
 	}
@@ -231,9 +119,9 @@ func FuzzCheck(f *testing.F) {
 func TestWirePath(t *testing.T) {
 	t.Parallel()
 	for _, u := range []*url.URL{
-		{Path: ""}, {Path: "/a b/./c"}, {Path: "/a/b", RawPath: "/a%2Fb"},
-		{Opaque: "//h"}, {Opaque: "//h/a%2Fb/../c"}, {Opaque: "///p"}, {Opaque: "//u@h:443/x"},
-		{Opaque: "/a%2Fb//"}, {Opaque: "a/./b"},
+		{Path: ""}, {Path: "/a b/./c"}, {Path: "/a/b", RawPath: "/a%2Fb"}, {Path: "/" + longLabel + "/"},
+		{Opaque: "//h"}, {Opaque: "//h/a%2Fb/../c"}, {Opaque: "///p"}, {Opaque: "/a%2Fb//"}, {Opaque: "a/./b"},
+		{Opaque: "//u@h:443/x"}, {Opaque: "//h/" + longLabel + "/"}, {Opaque: "/" + longLabel + "="},
 	} {
 		u.Scheme = SchemeHTTPS
 		want := u.EscapedPath()

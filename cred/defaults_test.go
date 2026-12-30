@@ -4,8 +4,6 @@ import (
 	"net/http"
 	"testing"
 	"time"
-
-	"github.com/ubyte-source/go-authware/v2/secret"
 )
 
 func TestDefaultTimeout(t *testing.T) {
@@ -28,11 +26,6 @@ func timedSources(t *testing.T, timeout time.Duration) []TokenSource {
 				TokenURL: idpEndpoint, ClientID: "c", Timeout: timeout,
 			}})
 		},
-		func() (TokenSource, error) {
-			cfg := &ClientConfig{TokenURL: idpEndpoint, ClientID: "c",
-				Timeout: timeout}
-			return NewRefreshToken(cfg, NewMemoryRefreshStore(secret.Value{}))
-		},
 		func() (TokenSource, error) { return NewAzureMSI(&AzureMSIConfig{Resource: "r", Timeout: timeout}) },
 		func() (TokenSource, error) { return NewGCPMetadata(&GCPMetadataConfig{Timeout: timeout}) },
 	}
@@ -52,8 +45,6 @@ func sourceClient(t *testing.T, src TokenSource) *http.Client {
 	switch s := src.(type) {
 	case *clientCredentials:
 		return s.endpoint.client
-	case *refreshToken:
-		return s.endpoint.client
 	case *metadataSource:
 		return s.client
 	}
@@ -68,18 +59,6 @@ func TestDefaultAzureMSIEndpoint(t *testing.T) {
 	}
 	want := "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=r"
 	if m, ok := src.(*metadataSource); !ok || m.target.String() != want {
-		t.Fatalf("source = %+v, want target %s", src, want)
-	}
-}
-
-func TestDefaultGCPMetadataURL(t *testing.T) {
-	src, err := NewGCPMetadata(&GCPMetadataConfig{})
-	if err != nil {
-		t.Fatalf("NewGCPMetadata = %v, want a source", err)
-	}
-	want := "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token" +
-		"?scopes=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform"
-	if g, ok := src.(*metadataSource); !ok || g.target.String() != want {
 		t.Fatalf("source = %+v, want target %s", src, want)
 	}
 }

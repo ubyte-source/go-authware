@@ -3,7 +3,7 @@ package cred
 import (
 	"errors"
 	"net/http"
-	"strconv"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -16,10 +16,24 @@ func TestAzureMSIConfigValidate(t *testing.T) {
 	if err := (&AzureMSIConfig{Resource: "r"}).Validate(); err != nil {
 		t.Fatalf("valid Validate() = %v, want nil", err)
 	}
-	err := (&AzureMSIConfig{Endpoint: "http://imds.example/token", Timeout: -time.Second}).Validate()
-	if !errors.Is(err, ErrInsecureTokenURL) || !errors.Is(err, ErrInvalidConfig) || strings.Count(err.Error(),
-		"\n") != 2 {
-		t.Fatalf("Validate() = %v, want the insecure URL, the missing resource and the negative timeout", err)
+	const (
+		insecure = `insecure token URL: scheme "http" to host "imds.example"`
+		resource = "missing Azure resource"
+		negative = "timeout is negative"
+	)
+	for _, tc := range []struct {
+		cfg      *AzureMSIConfig
+		problems []string
+	}{
+		{&AzureMSIConfig{Endpoint: "http://imds.example/?a=%zz", Timeout: -1}, []string{insecure, resource, negative}},
+		{&AzureMSIConfig{Endpoint: "http://imds.example/", Resource: "r"}, []string{insecure}},
+		{&AzureMSIConfig{Endpoint: "http://169.254.169.254/?a=%zz", Resource: "r"},
+			[]string{`metadata URL query: invalid URL escape "%zz"`}},
+		{&AzureMSIConfig{}, []string{resource}},
+		{&AzureMSIConfig{Resource: "r", Timeout: -1}, []string{negative}},
+	} {
+		_, err := NewAzureMSI(tc.cfg)
+		checkProblems(t, err, tc.cfg.Validate(), tc.problems...)
 	}
 }
 
@@ -27,153 +41,55 @@ func TestNewAzureMSI(t *testing.T) {
 	if _, err := NewAzureMSI(nil); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("NewAzureMSI(nil) = %v, want ErrInvalidConfig", err)
 	}
-	_, err := NewAzureMSI(&AzureMSIConfig{Endpoint: "http://imds.example/token"})
-	if !errors.Is(err, ErrInsecureTokenURL) || !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("err = %v, want insecure URL and missing resource", err)
-	}
-	_, err = NewAzureMSI(&AzureMSIConfig{Endpoint: "http://imds.example/token", Resource: "r"})
-	if !errors.Is(err, ErrInsecureTokenURL) || !errors.Is(err, ErrInvalidConfig) ||
-		strings.Contains(err.Error(), "\n") {
-		t.Fatalf("err = %v, want insecure URL alone", err)
-	}
-	_, err = NewAzureMSI(&AzureMSIConfig{Timeout: -time.Second})
-	if !errors.Is(err, ErrInvalidConfig) || strings.Count(err.Error(), "\n") != 1 {
-		t.Fatalf("err = %v, want missing resource and negative timeout", err)
-	}
 }
 
-// TestNewAzureMSIEndpointQuery keeps the query of Endpoint with the parameters
-// the source sets overriding it, and refuses a query url.ParseQuery refuses.
-func TestNewAzureMSIEndpointQuery(t *testing.T) {
-	const endpoint = "http://169.254.169.254/token?x=1&resource=old&api-version=1"
-	src, err := NewAzureMSI(&AzureMSIConfig{Endpoint: endpoint, Resource: "r", ClientID: "c"})
-	if err != nil {
-		t.Fatalf("NewAzureMSI = %v, want a source", err)
-	}
-	const want = "api-version=2018-02-01&client_id=c&resource=r&x=1"
-	if m, ok := src.(*metadataSource); !ok || m.target.RawQuery != want {
-		t.Fatalf("NewAzureMSI = %+v, want the query %s", src, want)
-	}
-	cfg := &AzureMSIConfig{Endpoint: "http://169.254.169.254/token?a=%zz", Resource: "r"}
-	const refused = `cred: invalid config: metadata URL query: invalid URL escape "%zz"`
-	if _, err := NewAzureMSI(cfg); !errors.Is(err, ErrInvalidConfig) || err.Error() != refused {
-		t.Fatalf("NewAzureMSI(a=%%zz) = %v, want %q", err, refused)
-	}
-	if err := cfg.Validate(); !errors.Is(err, ErrInvalidConfig) || err.Error() != refused {
-		t.Fatalf("Validate(a=%%zz) = %v, want %q", err, refused)
-	}
-}
-
+// TestNewAzureMSIToken asks with the client of the config and keeps the query of
+// Endpoint, the parameters the source sets overriding those it holds.
 func TestNewAzureMSIToken(t *testing.T) {
-	rec := newRecording(t, answer(http.StatusOK,
-		`{"access_token":"at","token_type":"Bearer","expires_in":"86399","expires_on":"1700000000"}`))
-	src, err := NewAzureMSI(&AzureMSIConfig{
-		Endpoint: rec.srv.URL + "/token?x=1", Resource: "https://vault", ClientID: "uai",
-	})
-	if err != nil {
-		t.Fatalf("NewAzureMSI = %v, want a source", err)
-	}
-	tok := nextToken(t, src)
-	if tok.Value.Reveal() != wantAccess || !tok.Expires.Equal(time.Unix(expiresOn, 0)) {
-		t.Fatalf("token = %q expiring %v, want %s expiring at 1700000000", tok.Value.Reveal(), tok.Expires, wantAccess)
-	}
-	got := rec.requests()[0]
-	want := "api-version=2018-02-01&client_id=uai&resource=https%3A%2F%2Fvault&x=1"
-	if got.query.Encode() != want || got.requestHeader.Get("Metadata") != "true" || got.path != "/token" {
-		t.Fatalf("request = %+v, want %s on /token with Metadata: true", got, want)
+	client, last := clientOf(`{"access_token":"` + wantAccess + `","expires_in":"9","expires_on":"1700000000"}`)
+	const query = "?x&client_id=old&=d&resource=old&api-version=1&x=%41+b=c="
+	for _, tc := range []struct{ clientID, sent, resource string }{
+		{"", "old", oddText + "/"}, {oddText + "/", oddText + "/", oddText + "="}, {oddText + "=", oddText + "=", "r"},
+	} {
+		src, err := NewAzureMSI(&AzureMSIConfig{HTTPClient: client, Endpoint: "https://imds.example/token" + query,
+			Resource: tc.resource, ClientID: tc.clientID})
+		if err != nil {
+			t.Fatalf("NewAzureMSI = %v, want a source", err)
+		}
+		tok := nextToken(t, src)
+		if tok.Value.Reveal() != wantAccess || !tok.Expires.Equal(time.Unix(expiresOn, 0)) {
+			t.Errorf("token = %q expiring %v, want %s expiring at 1700000000", tok.Value.Reveal(), tok.Expires,
+				wantAccess)
+		}
+		want := "https://imds.example/token?=d&api-version=2018-02-01&client_id=" + url.QueryEscape(tc.sent) +
+			"&resource=" + url.QueryEscape(tc.resource) + "&x=&x=A+b%3Dc%3D"
+		checkGet(t, last(), want, "Metadata", "true")
 	}
 }
 
-// newMSIFor returns an Azure managed identity source whose metadata service
-// answers status and body.
-func newMSIFor(t *testing.T, status int, body string) TokenSource {
-	t.Helper()
-	rec := newRecording(t, answer(status, body))
+func TestNewAzureMSITokenErrors(t *testing.T) {
+	rec := newRecording(t, answer(http.StatusBadRequest, `{"error":"invalid_resource","error_description":"unknown"}`))
 	src, err := NewAzureMSI(&AzureMSIConfig{Endpoint: rec.srv.URL, Resource: "r"})
 	if err != nil {
 		t.Fatalf("NewAzureMSI = %v, want a source", err)
 	}
-	return src
-}
-
-func TestNewAzureMSITokenErrors(t *testing.T) {
-	for _, body := range []string{
-		`{"access_token":"at","expires_on":"soon"}`, `{"expires_on":"1700000000"}`, `{"access_token":"a\nb"}`,
-	} {
-		_, err := newMSIFor(t, http.StatusOK, body).Token(t.Context())
-		if !errors.Is(err, ErrInvalidTokenResponse) || !strings.HasPrefix(err.Error(),
-			"cred: azure managed identity: ") {
-			t.Errorf("%s: err = %v, want ErrInvalidTokenResponse named after the service", body, err)
-		}
-	}
-	_, err := newMSIFor(t, http.StatusBadRequest, `{"error":"invalid_resource"}`).Token(t.Context())
 	var oe *OAuth2Error
-	if !errors.As(err, &oe) || oe.Status != http.StatusBadRequest || oe.Code != "invalid_resource" ||
+	if _, err := src.Token(t.Context()); !errors.As(err, &oe) || oe.Status != http.StatusBadRequest ||
+		oe.Code != "invalid_resource" || oe.Description != "unknown" ||
 		!strings.HasPrefix(err.Error(), "cred: azure managed identity: ") {
-		t.Fatalf("err = %v, want the 400 invalid_resource answer named after the service", err)
-	}
-}
-
-func TestParseMSIResponse(t *testing.T) {
-	before := time.Now()
-	tok, err := parseMSIResponse(`{"access_token":"at","expires_in":"3600"}`)
-	after := time.Now()
-	if err != nil {
-		t.Fatalf("parseMSIResponse = %v, want a token", err)
-	}
-	if tok.Expires.Before(before.Add(time.Hour)) || tok.Expires.After(after.Add(time.Hour)) {
-		t.Fatalf("Expires = %v, want an hour from the parse", tok.Expires)
-	}
-	tok, err = parseMSIResponse(`{"access_token":"at","expires_in":3600,"expires_on":null}`)
-	if err != nil || tok.Expires.Before(before.Add(time.Hour)) {
-		t.Fatalf("parseMSIResponse(null expires_on) = %v, %v, want expires_in to count", tok, err)
-	}
-	_, err = parseMSIResponse(`{"access_token":"at"} trailing`)
-	if !errors.Is(err, ErrInvalidTokenResponse) {
-		t.Fatalf("parseMSIResponse(trailing data) = %v, want ErrInvalidTokenResponse", err)
+		t.Fatalf("Token = %v, want the 400 invalid_resource answer named after the service", err)
 	}
 }
 
 // TestParseMSIResponseNamesTheFault reports why an answer was refused.
 func TestParseMSIResponseNamesTheFault(t *testing.T) {
-	tok, err := parseMSIResponse(`{"access_token":"at","expires_in":"soon"}`)
-	if want := "invalid token response: expires_in is not a positive number"; tok != nil || !errors.Is(err,
-		ErrInvalidTokenResponse) || err.Error() != want {
-		t.Fatalf("parseMSIResponse(bad expires_in) = %v, %v, want %q", tok, err, want)
-	}
-}
-
-// TestParseMSIResponseFarExpiresOn caps at a year an expires_on beyond it, and
-// one beyond int64 too.
-func TestParseMSIResponseFarExpiresOn(t *testing.T) {
-	for _, far := range []string{`99999999999`, `"99999999999999999999"`} {
-		before := time.Now()
-		tok, err := parseMSIResponse(`{"access_token":"at","expires_on":` + far + `}`)
-		if err != nil || tok.Expires.Before(before.Add(maxLifetime)) || tok.Expires.After(time.Now().Add(maxLifetime)) {
-			t.Errorf("parseMSIResponse(expires_on %s) = %v, %v, want the expiry capped at a year", far, tok, err)
-		}
-	}
-}
-
-func TestParseMSIResponseExpiresOn(t *testing.T) {
-	on := time.Now().Add(2 * time.Hour).Truncate(time.Second)
-	epoch := strconv.FormatInt(on.Unix(), decimalBase)
-	for _, body := range []string{
-		`{"access_token":"at","client_id":"c","expires_in":"60","expires_on":"` + epoch +
-			`","ext_expires_in":"60","not_before":"1","resource":"https://vault.azure.net","token_type":"Bearer"}`,
-		`{"expires_on":` + epoch + `,"expires_in":"60","access_token":"at"}`,
+	for member, reason := range map[string]string{
+		"expires_in": "expires_in is not a positive number", "expires_on": "expires_on is not a positive integer",
 	} {
-		if tok, err := parseMSIResponse(body); err != nil || !tok.Expires.Equal(on) {
-			t.Errorf("parseMSIResponse(%s) = %v, %v; want the expiry of expires_on", body, tok, err)
-		}
-	}
-	for _, body := range []string{
-		`{"access_token":"at","expires_on":"soon"}`,
-		`{"access_token":"at","expires_on":0}`,
-		`{"access_token":"at","expires_on":"1","expires_on":"2"}`,
-	} {
-		if tok, err := parseMSIResponse(body); tok != nil || !errors.Is(err, ErrInvalidTokenResponse) {
-			t.Errorf("parseMSIResponse(%s) = %v, %v; want ErrInvalidTokenResponse", body, tok, err)
+		tok, err := parseMSIResponse(`{"access_token":"at","` + member + `":"soon"}`)
+		if want := "invalid token response: " + reason; tok != nil || !errors.Is(err, ErrInvalidTokenResponse) ||
+			err.Error() != want {
+			t.Errorf("parseMSIResponse(bad %s) = %v, %v, want %q", member, tok, err, want)
 		}
 	}
 }
@@ -184,8 +100,16 @@ func FuzzParseMSIResponse(f *testing.F) {
 		`{"access_token":"at","expires_on":null}`, `{"access_token":"at","expires_in":1e-700000000}`,
 		`{"access_token":"a\nb"}`, `{"access_token":"at","token_type":"Be arer"}`, `{"access_token":"at"} x`, `[]`,
 		`{"access_token":"at","ACCESS_TOKEN":"zz"}`, `{"access_token":"at","expires_on":"99999999999999999999"}`,
+		`{"access_token":"at","expires_in":3600,"expires_on":null}`, `{"access_token":"at","expires_on":"soon"}`,
+		`{"access_token":"at","expires_on":0}`, `{"access_token":"at","expires_on":"-5"}`,
+		`{"expires_on":99999999999,"expires_in":"60","ext_expires_in":"60","access_token":"at","not_before":"1"}`,
 	} {
 		f.Add(seed)
+	}
+	for _, full := range []string{okToken, `{"access_token":"at","expires_in":60,"expires_on":99999999999}`} {
+		for _, body := range variations(f, full) {
+			f.Add(body)
+		}
 	}
 	f.Fuzz(func(t *testing.T, body string) {
 		before := time.Now()

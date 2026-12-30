@@ -3,6 +3,7 @@ package authware
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -12,18 +13,22 @@ import (
 
 const frameDeny = "DENY"
 
-// An HSTS max-age and a header the security headers set.
+// headerFrameOptions is a header the security headers set, testCSP the text of another.
 const (
-	hstsAge            = 60
 	headerFrameOptions = "X-Frame-Options"
+	testCSP            = "default-src 'self'; script-src 'sha256-B2yPHKaXnvFWtRChIbabYmUBFZdVfKKXHbWtWidDVF8='"
 )
 
+// TestSecurityHeaders writes each header in place of one already there, whatever the
+// method, and gives every response values of its own.
 func TestSecurityHeaders(t *testing.T) {
-	mw := SecurityHeaders(&SecurityHeadersConfig{
-		HSTSMaxAge: 31536000, HSTSIncludeSubDomains: true, HSTSPreload: true, CSP: "default-src 'self'",
+	cfg := SecurityHeadersConfig{
+		HSTSMaxAge: 31536000, HSTSIncludeSubDomains: true, HSTSPreload: true, CSP: testCSP,
 		FrameOptions: frameDeny, ContentTypeNosniff: true, ReferrerPolicy: "no-referrer",
 		PermissionsPolicy: "geolocation=()",
-	})
+	}
+	mw := SecurityHeaders(&cfg)
+	cfg = SecurityHeadersConfig{}
 	first := true
 	h := mw(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if first {
@@ -33,13 +38,14 @@ func TestSecurityHeaders(t *testing.T) {
 	}))
 	want := map[string]string{
 		"Strict-Transport-Security": "max-age=31536000; includeSubDomains; preload",
-		"Content-Security-Policy":   "default-src 'self'",
+		"Content-Security-Policy":   testCSP,
 		headerFrameOptions:          frameDeny,
 		"X-Content-Type-Options":    "nosniff",
 		"Referrer-Policy":           "no-referrer",
 		"Permissions-Policy":        "geolocation=()",
 	}
-	h.ServeHTTP(httptest.NewRecorder(), newReq(t, http.MethodGet, pathRoot, http.NoBody))
+	edited := httptest.NewRecorder()
+	h.ServeHTTP(edited, newReq(t, http.MethodPost, pathRoot, http.NoBody))
 	appended := mw(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		for k := range want {
 			w.Header().Add(k, "added")
@@ -54,25 +60,19 @@ func TestSecurityHeaders(t *testing.T) {
 	}
 	for range 2 {
 		w := httptest.NewRecorder()
+		w.Header().Set(headerFrameOptions, "SAMEORIGIN")
 		h.ServeHTTP(w, newReq(t, http.MethodGet, pathRoot, http.NoBody))
 		if len(w.Header()) != len(want) {
 			t.Fatalf("headers = %v, want %v", w.Header(), want)
 		}
 		for k, v := range want {
-			if got := w.Header().Get(k); got != v {
-				t.Fatalf("%s = %q, want %q", k, got, v)
+			if got := w.Header().Values(k); !slices.Equal(got, []string{v}) {
+				t.Fatalf("%s = %q, want only %q", k, got, v)
 			}
 		}
 	}
-}
-
-func TestSecurityHeadersReplaces(t *testing.T) {
-	h := SecurityHeaders(&SecurityHeadersConfig{FrameOptions: frameDeny})(http.NotFoundHandler())
-	w := httptest.NewRecorder()
-	w.Header().Set(headerFrameOptions, "SAMEORIGIN")
-	h.ServeHTTP(w, newReq(t, http.MethodGet, pathRoot, http.NoBody))
-	if got := w.Header().Values(headerFrameOptions); !slices.Equal(got, []string{frameDeny}) {
-		t.Fatalf("X-Frame-Options = %q, want only %q", got, frameDeny)
+	if got := edited.Header().Get(headerFrameOptions); got != "SAMEORIGIN" {
+		t.Fatalf("%s of an earlier response = %q, want the SAMEORIGIN its handler wrote", headerFrameOptions, got)
 	}
 }
 
@@ -85,29 +85,25 @@ func TestSecurityHeadersPassthrough(t *testing.T) {
 	}
 }
 
-func TestPassthrough(t *testing.T) {
-	next := http.NotFoundHandler()
-	if got := passthrough(next); fmt.Sprint(got) != fmt.Sprint(next) {
-		t.Fatalf("passthrough(next) = %v, want next", got)
-	}
-}
-
-// TestBuildSecurityHeadersShortestHSTS writes HSTS from a max age of one second.
-func TestBuildSecurityHeadersShortestHSTS(t *testing.T) {
-	got := buildSecurityHeaders(&SecurityHeadersConfig{HSTSMaxAge: 1})
-	if len(got) != 1 || got[0] != (headerKV{"Strict-Transport-Security", "max-age=1"}) {
-		t.Fatalf("buildSecurityHeaders(1s HSTS) = %v, want max-age=1", got)
-	}
-}
-
-func TestBuildHSTS(t *testing.T) {
-	for cfg, want := range map[SecurityHeadersConfig]string{
-		{HSTSMaxAge: hstsAge}:                              "max-age=60",
-		{HSTSMaxAge: hstsAge, HSTSIncludeSubDomains: true}: "max-age=60; includeSubDomains",
-		{HSTSMaxAge: hstsAge, HSTSPreload: true}:           "max-age=60; preload",
+// TestSecurityHeadersAlone writes each header without the others, HSTS from a max age
+// of one second and with each directive that is set.
+func TestSecurityHeadersAlone(t *testing.T) {
+	const hsts = "Strict-Transport-Security"
+	for cfg, want := range map[SecurityHeadersConfig]http.Header{
+		{HSTSMaxAge: 1}: {hsts: {"max-age=1"}},
+		{HSTSMaxAge: 1, HSTSIncludeSubDomains: true}:                  {hsts: {"max-age=1; includeSubDomains"}},
+		{HSTSMaxAge: 1, HSTSPreload: true}:                            {hsts: {"max-age=1; preload"}},
+		{HSTSMaxAge: -1, HSTSPreload: true, ContentTypeNosniff: true}: {"X-Content-Type-Options": {"nosniff"}},
+		{CSP: " c="}:              {"Content-Security-Policy": {" c="}},
+		{FrameOptions: frameDeny}: {headerFrameOptions: {frameDeny}},
+		{ReferrerPolicy: "r"}:     {"Referrer-Policy": {"r"}},
+		{PermissionsPolicy: "p"}:  {"Permissions-Policy": {"p"}},
 	} {
-		if got := buildHSTS(&cfg); got != want {
-			t.Errorf("buildHSTS = %q, want %q", got, want)
+		w := httptest.NewRecorder()
+		SecurityHeaders(&cfg)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(w,
+			newReq(t, http.MethodGet, pathRoot, http.NoBody))
+		if !maps.EqualFunc(w.Header(), want, slices.Equal) {
+			t.Errorf("SecurityHeaders(%+v) wrote %v, want %v", cfg, w.Header(), want)
 		}
 	}
 }
@@ -148,17 +144,9 @@ func BenchmarkSecurityHeaders(b *testing.B) {
 // dirtyTail is long enough that a builder not grown first would reallocate.
 const dirtyTail = 62
 
+// TestSanitizeHeaderValue returns a clean value as it is, and blanks another in one
+// allocation.
 func TestSanitizeHeaderValue(t *testing.T) {
-	for in, want := range map[string]string{
-		"a\r\nb\x00c\x1f\x7fd é~": "a  b c  d é~",
-		"clean é~":                "clean é~",
-		"\x7f":                    " ",
-		"":                        "",
-	} {
-		if got := sanitizeHeaderValue(in); got != want {
-			t.Errorf("sanitizeHeaderValue(%q) = %q, want %q", in, got, want)
-		}
-	}
 	assertAllocs(t, 0, func() { sanitizeHeaderValue("clean value") })
 	dirty := "a\n" + strings.Repeat("b", dirtyTail)
 	assertAllocs(t, 1, func() { sanitizeHeaderValue(dirty) })
@@ -167,7 +155,7 @@ func TestSanitizeHeaderValue(t *testing.T) {
 // FuzzSanitizeHeaderValue checks every control byte becomes a space and every
 // other byte is kept.
 func FuzzSanitizeHeaderValue(f *testing.F) {
-	for _, seed := range []string{"clean", "with\rCR", "with\nLF", "\x00null", "\x1f\x7f\xff"} {
+	for _, seed := range []string{"", "clean", "with\rCR", "a\r\nb", "\x00null", "\x1f\x7f\xff", "\x7f", "é~\n~é"} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, in string) {

@@ -5,14 +5,17 @@ import (
 	"testing"
 )
 
-// testClient is the client of the parameter tests.
-const testClient = "app"
+// The client of the parameter tests, and its credential.
+const (
+	testClient    = oddText + "/"
+	testClientKey = oddText + "="
+)
 
 func TestSetClientParams(t *testing.T) {
 	t.Parallel()
 	for secret, want := range map[string]url.Values{
-		"s3cret": {"client_id": {testClient}, "client_secret": {"s3cret"}, ParamScope: {"a"}},
-		"":       {"client_id": {testClient}, ParamScope: {"a"}},
+		testClientKey: {"client_id": {testClient}, "client_secret": {testClientKey}, ParamScope: {"a"}},
+		"":            {"client_id": {testClient}, ParamScope: {"a"}},
 	} {
 		form := url.Values{ParamScope: {"a"}, ParamClientID: {"stale"}}
 		SetClientParams(form, testClient, secret)

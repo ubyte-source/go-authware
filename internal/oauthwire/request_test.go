@@ -25,25 +25,25 @@ func TestNewGetRequest(t *testing.T) {
 	}
 }
 
-// TestNewPostRequest builds a request whose payload is sent whole each time it is sent.
+// TestNewPostRequest builds a request whose payload, empty or not, is sent whole each
+// time it is sent.
 func TestNewPostRequest(t *testing.T) {
 	t.Parallel()
-	const payload = `{"name":"api"}`
 	u := &url.URL{Scheme: "https", Host: "idp.example.com", Path: "/login"}
-	req := NewPostRequest(t.Context(), u, "text/x-login", payload)
-	want := http.Header{"Content-Type": {"text/x-login"}, "Accept": {"application/json"}}
-	if req.Method != http.MethodPost || req.URL.String() != u.String() || req.URL == u ||
-		!reflect.DeepEqual(req.Header, want) || req.ContentLength != int64(len(payload)) {
-		t.Fatalf("NewPostRequest = %s %v %+v of %d bytes, want a POST of the payload to a copy of %v", req.Method,
-			req.URL, req.Header, req.ContentLength, u)
-	}
-	again, err := req.GetBody()
-	if err != nil {
-		t.Fatalf("GetBody = %v, want the body again", err)
-	}
-	for _, body := range []io.ReadCloser{req.Body, again} {
-		if sent, err := io.ReadAll(body); err != nil || string(sent) != payload {
-			t.Fatalf("body = %q, %v, want %q", sent, err, payload)
+	for payload, mediaType := range map[string]string{oddText + "/": oddText + "=", "": oddText + "/"} {
+		req := NewPostRequest(t.Context(), u, mediaType, payload)
+		want := http.Header{"Content-Type": {mediaType}, "Accept": {"application/json"}}
+		if req.Method != http.MethodPost || req.URL.String() != u.String() || req.URL == u ||
+			!reflect.DeepEqual(req.Header, want) || req.ContentLength != int64(len(payload)) {
+			t.Fatalf("NewPostRequest = %s %v %+v of %d bytes, want a POST of the payload to a copy of %v", req.Method,
+				req.URL, req.Header, req.ContentLength, u)
+		}
+		again, err := req.GetBody()
+		if err != nil {
+			t.Fatalf("GetBody = %v, want the body again", err)
+		}
+		if sent, err := io.ReadAll(io.MultiReader(req.Body, again)); err != nil || string(sent) != payload+payload {
+			t.Fatalf("body and its copy = %q, %v, want %q each", sent, err, payload)
 		}
 	}
 }

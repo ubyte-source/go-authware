@@ -1,26 +1,22 @@
 package authware
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/ubyte-source/go-authware/v2/internal/problems"
 	"github.com/ubyte-source/go-authware/v2/secret"
 )
 
 func TestConfigValidate(t *testing.T) {
 	if err := (*Config)(nil).Validate(); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("nil Validate() = %v, want ErrInvalidConfig", err)
-	}
-	short := &Config{Mode: ModeBearer, Bearer: BearerConfig{Token: secret.New("short")}}
-	if err := short.Validate(); !errors.Is(err, ErrInvalidConfig) ||
-		!strings.Contains(err.Error(), "bearer token is shorter") {
-		t.Fatalf("short token Validate() = %v, want ErrInvalidConfig naming the bearer token", err)
 	}
 	ok := &Config{Mode: ModeAPIKey, APIKey: APIKeyConfig{Key: secret.New(testLongSecret)}}
 	if err := ok.Validate(); err != nil {
@@ -31,9 +27,13 @@ func TestConfigValidate(t *testing.T) {
 	}
 }
 
-// TestConfigValidateSecret reports every problem of a token, a key and an HMAC secret,
-// and the length alone of a token and a key that are not set.
-func TestConfigValidateSecret(t *testing.T) {
+// TestConfigValidateEveryProblem names every problem of a configuration, in order, each
+// one an ErrInvalidConfig, and the length alone of a token and a key that are not set.
+func TestConfigValidateEveryProblem(t *testing.T) {
+	long := secret.New(testLongSecret)
+	ftp := func(what, host string) string {
+		return what + `: insecure URL: scheme "ftp" to host "` + host + `"`
+	}
 	for _, tc := range []struct {
 		cfg  *Config
 		want []string
@@ -44,24 +44,49 @@ func TestConfigValidateSecret(t *testing.T) {
 		{&Config{Mode: ModeAPIKey}, []string{"API key is shorter than 32 bytes"}},
 		{&Config{Mode: ModeAPIKey, APIKey: APIKeyConfig{Key: secret.New("a\n")}}, []string{
 			"API key is shorter than 32 bytes", "API key is not a header value"}},
+		{&Config{Mode: ModeAPIKey, APIKey: APIKeyConfig{Key: secret.New(testLongSecret + "\x01x"), Header: "X Key"}},
+			[]string{"API key is not a header value", `API key header "X Key" is not a valid header name`}},
 		{&Config{Mode: ModeOAuth, OAuth: OAuthConfig{Issuer: testIssuerURL, Audience: testAudience,
 			HMACSecret: secret.New("a"), JWKSURL: "ftp://idp.test"}}, []string{
-			"oauth HMAC secret is shorter than 32 bytes",
-			`oauth JWKS URL: insecure URL: scheme "ftp" to host "idp.test"`,
+			"oauth HMAC secret is shorter than 32 bytes", ftp("oauth JWKS URL", "idp.test"),
 			"oauth HMAC secret and JWKS URL are exclusive"}},
+		{&Config{Mode: ModeOAuth, OAuth: OAuthConfig{Issuer: "ftp://idp.test", HMACSecret: long, JWKSURL: testJWKSURL,
+			Facade: FacadeConfig{ClientID: testClientID}}}, []string{
+			"oauth audience is required", "oauth HMAC secret and JWKS URL are exclusive",
+			ftp("oauth issuer", "idp.test")}},
+		{&Config{Mode: ModeOAuth, OAuth: OAuthConfig{Audience: testAudience,
+			Facade: FacadeConfig{ClientID: testClientID}}}, []string{"oauth issuer is required"}},
+		{&Config{Mode: ModeOAuth, Bearer: BearerConfig{Token: secret.New("x")}, APIKey: APIKeyConfig{Header: "X-Key"},
+			OAuth: OAuthConfig{JWKSURL: testJWKSURL, RequiredScopes: []string{scopeA, scopeB, "a b"},
+				ClockSkew: -1, KeysCacheTTL: -1, FetchTimeout: -1, PublicURL: "x", Resource: ResourceConfig{
+					Identifier:           "ftp://r.test",
+					AuthorizationServers: []string{"ftp://a.test", testIssuerURL, "ftp://b.test"},
+				}}}, []string{
+			"Bearer settings require mode bearer", "APIKey settings require mode apikey", "oauth issuer is required",
+			"oauth audience is required", `scope "a b" is not a scope token`, "oauth clock skew is negative",
+			"oauth keys cache TTL is negative", "oauth fetch timeout is negative",
+			"public URL: insecure URL: missing host", ftp("resource identifier", "r.test"),
+			ftp("authorization server", "a.test"), ftp("authorization server", "b.test")}},
+		{&Config{Mode: ModeMTLS, MTLS: MTLSConfig{AllowedSubjects: []string{testCN, "", `CN=svc\`},
+			AllowedSPKIPins: [][]byte{make([]byte, 31), make([]byte, 32), nil, make([]byte, 33)}}}, []string{
+			"mtls allowed subject is empty", `mtls allowed subject "CN=svc\\" is not written as a subject renders`,
+			"mtls SPKI pin 0 is not a 32-byte SHA-256", "mtls SPKI pin 2 is not a 32-byte SHA-256",
+			"mtls SPKI pin 3 is not a 32-byte SHA-256"}},
 	} {
 		prefix := ErrInvalidConfig.Error() + ": "
 		want := prefix + strings.Join(tc.want, "\n"+prefix)
-		if err := tc.cfg.Validate(); !errors.Is(err, ErrInvalidConfig) || err.Error() != want {
-			t.Errorf("Validate() of a mode %s = %v, want %s", tc.cfg.Mode, err, want)
+		err := tc.cfg.Validate()
+		var joined interface{ Unwrap() []error }
+		if !errors.As(err, &joined) || err.Error() != want || slices.ContainsFunc(joined.Unwrap(), func(e error) bool {
+			return !errors.Is(e, ErrInvalidConfig)
+		}) {
+			t.Errorf("Validate() of a mode %s = %v, want %s, each problem ErrInvalidConfig", tc.cfg.Mode, err, want)
 		}
 	}
 }
 
 func TestConfigPrepareRejects(t *testing.T) {
 	long := secret.New(testLongSecret)
-	short := secret.New(strings.Repeat(anyValue, secretFloor-1))
-	pin := make([]byte, 32)
 	tests := []struct {
 		name string
 		cfg  *Config
@@ -69,44 +94,28 @@ func TestConfigPrepareRejects(t *testing.T) {
 	}{
 		{"nil config", nil, "nil config"},
 		{"empty mode", &Config{}, "mode is required"},
+		{"no mode, a token set", &Config{Bearer: BearerConfig{Token: long}},
+			"Bearer settings require mode bearer\nauthware: invalid config: mode is required"},
 		{"unknown mode", &Config{Mode: "Bearer"}, `unknown mode "Bearer"`},
-		{"short bearer", &Config{Mode: ModeBearer, Bearer: BearerConfig{Token: short}}, "bearer token is shorter"},
-		{"short key", &Config{Mode: ModeAPIKey, APIKey: APIKeyConfig{Key: short}}, "API key is shorter"},
-		{"bad header", &Config{Mode: ModeAPIKey, APIKey: APIKeyConfig{Key: long, Header: "X Key"}},
-			"not a valid header"},
-		{"empty mtls", &Config{Mode: ModeMTLS}, "mtls needs"},
-		{"empty subject", &Config{Mode: ModeMTLS, MTLS: MTLSConfig{AllowedSubjects: []string{""}}}, "subject is empty"},
-		{"short pin", &Config{Mode: ModeMTLS, MTLS: MTLSConfig{AllowedSPKIPins: [][]byte{pin[:sha256.Size-1]}}},
-			"pin 0 is not"},
-		{"long pin", &Config{Mode: ModeMTLS, MTLS: MTLSConfig{AllowedSPKIPins: [][]byte{make([]byte, 33)}}},
-			"pin 0 is not"},
-		{"unrendered cn", &Config{Mode: ModeMTLS, MTLS: MTLSConfig{AllowedSubjects: []string{"a;b"}}}, `"a;b" is not`},
-		{"lone backslash cn", &Config{Mode: ModeMTLS, MTLS: MTLSConfig{AllowedSubjects: []string{`svc\`}}},
-			"is not written"},
-		{"lone backslash dn", &Config{Mode: ModeMTLS, MTLS: MTLSConfig{AllowedSubjects: []string{`CN=svc\`}}},
-			"is not written"},
-		{"bearer space", &Config{Mode: ModeBearer, Bearer: BearerConfig{Token: secret.New(testLongSecret + " x")}},
-			"bearer token is not a header value"},
+		{"empty mtls", &Config{Mode: ModeMTLS}, "mtls needs allowed subjects or SPKI pins"},
 		{"bearer tab", &Config{Mode: ModeBearer, Bearer: BearerConfig{Token: secret.New(testLongSecret + "\tx")}},
-			"bearer token is not a header value"},
+			"bearer token is not a header value without space or tab"},
 		{"bearer newline", &Config{Mode: ModeBearer, Bearer: BearerConfig{Token: secret.New(testLongSecret + "\n")}},
-			"bearer token is not a header value"},
-		{"key newline", &Config{Mode: ModeAPIKey, APIKey: APIKeyConfig{Key: secret.New(testLongSecret + "\n")}},
-			"API key is not a header value"},
+			"bearer token is not a header value without space or tab"},
 		{"key padded", &Config{Mode: ModeAPIKey, APIKey: APIKeyConfig{Key: secret.New(" " + testLongSecret)}},
 			"API key is not a header value"},
-		{"foreign section", &Config{Mode: ModeNone, Bearer: BearerConfig{Token: long}},
-			"Bearer settings require mode bearer"},
+		{"key space last", &Config{Mode: ModeAPIKey, APIKey: APIKeyConfig{Key: secret.New(testLongSecret + " ")}},
+			"API key is not a header value"},
 		{"no issuer", &Config{Mode: ModeOAuth, OAuth: OAuthConfig{Audience: testAudience, HMACSecret: long}},
-			"issuer is required"},
-		{"no audience", &Config{Mode: ModeOAuth, OAuth: OAuthConfig{Issuer: "i", HMACSecret: long}},
-			"audience is required"},
+			"oauth issuer is required"},
+		{"discovery without audience", &Config{Mode: ModeOAuth, OAuth: OAuthConfig{Issuer: testIssuerURL}},
+			"oauth audience is required"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := tc.cfg.prepare()
-			if got != nil || !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("prepare = %+v, %v, want nil, ErrInvalidConfig with %q", got, err, tc.want)
+			if got != nil || !errors.Is(err, ErrInvalidConfig) || err.Error() != ErrInvalidConfig.Error()+": "+tc.want {
+				t.Fatalf("prepare = %+v, %v, want nil, ErrInvalidConfig: %s", got, err, tc.want)
 			}
 		})
 	}
@@ -115,22 +124,8 @@ func TestConfigPrepareRejects(t *testing.T) {
 func TestConfigPrepareAccepts(t *testing.T) {
 	long := secret.New(testLongSecret)
 	tests := map[string]*Config{
-		"none":   {Mode: ModeNone},
-		"bearer": {Mode: ModeBearer, Bearer: BearerConfig{Token: long}},
-		"apikey": {Mode: ModeAPIKey, APIKey: APIKeyConfig{Key: long, Header: "x-custom-key"}},
-		"mtls cn": {Mode: ModeMTLS, MTLS: MTLSConfig{
-			AllowedSubjects: []string{testCN, `semi\;colon`, `\#hash`, `CN=a\\`},
-		}},
-		"key space":  {Mode: ModeAPIKey, APIKey: APIKeyConfig{Key: secret.New("key " + testLongSecret)}},
-		"mtls pin":   {Mode: ModeMTLS, MTLS: MTLSConfig{AllowedSPKIPins: [][]byte{make([]byte, 32)}}},
-		"oauth hmac": validOAuth(),
-		"oauth jwks": {Mode: ModeOAuth, OAuth: OAuthConfig{
-			Issuer: "urn:idp", Audience: testAudience, JWKSURL: testJWKSURL,
-			Resource: ResourceConfig{AuthorizationServers: []string{testIssuerURL}},
-		}},
-		"oauth hmac name issuer": {Mode: ModeOAuth, OAuth: OAuthConfig{
-			Issuer: testNameIssuer, Audience: testAudience, HMACSecret: long,
-		}},
+		"none, empty list": {Mode: ModeNone, MTLS: MTLSConfig{AllowedSubjects: []string{}}},
+		"mtls pin":         {Mode: ModeMTLS, MTLS: MTLSConfig{AllowedSPKIPins: [][]byte{make([]byte, 32)}}},
 		"oauth jwks plain issuer": {Mode: ModeOAuth, OAuth: OAuthConfig{
 			Issuer: "http://idp.internal", Audience: testAudience, JWKSURL: testJWKSURL,
 		}},
@@ -154,21 +149,40 @@ func TestConfigPrepareAccepts(t *testing.T) {
 	}
 }
 
-func TestConfigPrepareJoinsEveryProblem(t *testing.T) {
-	cfg := &Config{Mode: ModeOAuth, OAuth: OAuthConfig{ClockSkew: -1, RequiredScopes: []string{"a b"}}}
-	got, err := cfg.prepare()
-	var joined interface{ Unwrap() []error }
-	if got != nil || !errors.Is(err, ErrInvalidConfig) || !errors.As(err, &joined) {
-		t.Fatalf("prepare = %+v, %v, want nil, joined %v", got, err, ErrInvalidConfig)
-	}
-	for _, problem := range joined.Unwrap() {
-		if !errors.Is(problem, ErrInvalidConfig) {
-			t.Errorf("problem %q, want one wrapping %v", problem, ErrInvalidConfig)
+// TestConfigPrepareAcceptsEverySetting keeps every optional setting of OAuth as it is,
+// all at once, beside each source of the keys, with authorization servers and with a
+// facade.
+func TestConfigPrepareAcceptsEverySetting(t *testing.T) {
+	for source, o := range map[string]OAuthConfig{
+		"HMAC secret": {Issuer: testNameIssuer, HMACSecret: secret.New(testLongSecret)},
+		"JWKS URL":    {Issuer: testNameIssuer, JWKSURL: testJWKSURL},
+		"discovery":   {Issuer: testIssuerURL},
+	} {
+		o.Audience, o.RequiredScopes, o.RequireAccessTokenType = testMCPServer, []string{testRead, testWrite}, true
+		o.ClockSkew, o.KeysCacheTTL, o.FetchTimeout = time.Minute, 48*time.Hour, time.Second
+		o.PublicURL, o.TrustForwardedProto = testPublicURL, true
+		o.Resource = ResourceConfig{Identifier: testMCPResource, Name: "API", Documentation: "https://docs.example"}
+		withServers, withFacade := o, o
+		withServers.Resource.AuthorizationServers = []string{"https://servers.example"}
+		withFacade.Issuer, withFacade.Facade = testIssuerURL, FacadeConfig{ClientID: testFacadeClient,
+			ClientSecret: secret.New(testFacadeSecret), ScopePrefix: testScopePrefix, UpstreamResource: testUpstreamRes}
+		for _, want := range []OAuthConfig{withServers, withFacade} {
+			got, err := (&Config{Mode: ModeOAuth, OAuth: want}).prepare()
+			if err != nil || !reflect.DeepEqual(got.OAuth, want) {
+				t.Errorf("prepare(every setting, %s, facade client %q) = %+v, %v, want the settings as they are",
+					source, want.Facade.ClientID, got, err)
+			}
 		}
 	}
-	for _, want := range []string{"issuer is required", "audience is required", "clock skew", "scope"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("prepare error = %v, want it to name %q", err, want)
+}
+
+// TestConfigPrepareAcceptsEveryMode keeps the settings of no section in every mode.
+func TestConfigPrepareAcceptsEveryMode(t *testing.T) {
+	for mode, cfg := range staticConfigs() {
+		cfg.Realm, cfg.HTTPClient, cfg.ErrorLog = "api", &http.Client{}, slog.New(slog.DiscardHandler)
+		got, err := cfg.prepare()
+		if err != nil || got.Realm != "api" || got.HTTPClient != cfg.HTTPClient || got.ErrorLog != cfg.ErrorLog {
+			t.Errorf("prepare(mode %s) = %+v, %v, want the realm, the client and the log as they are", mode, got, err)
 		}
 	}
 }
@@ -200,24 +214,6 @@ func TestConfigApplyDefaults(t *testing.T) {
 	}
 }
 
-func TestConfigApplyDefaultsFacade(t *testing.T) {
-	c := &Config{OAuth: OAuthConfig{Issuer: testIssuerURL, Facade: FacadeConfig{ClientID: testClientID}}}
-	c.applyDefaults()
-	if c.OAuth.Resource.AuthorizationServers != nil {
-		t.Fatalf("AuthorizationServers = %v, want nil with a facade", c.OAuth.Resource.AuthorizationServers)
-	}
-}
-
-func TestConfigApplyDefaultsInsecureIssuer(t *testing.T) {
-	for _, issuerURL := range []string{"", testNameIssuer, "http://idp.internal"} {
-		c := &Config{OAuth: OAuthConfig{Issuer: issuerURL}}
-		c.applyDefaults()
-		if c.OAuth.Resource.AuthorizationServers != nil {
-			t.Fatalf("AuthorizationServers(issuer %q) = %v, want nil", issuerURL, c.OAuth.Resource.AuthorizationServers)
-		}
-	}
-}
-
 func TestAdvertisable(t *testing.T) {
 	for issuerURL, want := range map[string]bool{
 		testIssuerURL: true, "http://localhost:8080/": true, "": false, testNameIssuer: false,
@@ -229,68 +225,40 @@ func TestAdvertisable(t *testing.T) {
 	}
 }
 
-func TestConfigPrepareKeepsIssuerExact(t *testing.T) {
-	const auth0 = "https://tenant.auth0.com/"
-	cfg := validOAuth()
-	cfg.OAuth.Issuer = auth0
-	got, err := cfg.prepare()
-	if err != nil {
-		t.Fatalf("prepare = %v, want nil", err)
-	}
-	if got.OAuth.Issuer != auth0 {
-		t.Fatalf("Issuer = %q, want %q", got.OAuth.Issuer, auth0)
-	}
-}
-
+// TestConfigCloneIsIndependent copies every value of the lists of c, which its caller
+// then edits.
 func TestConfigCloneIsIndependent(t *testing.T) {
-	pin := make([]byte, 32)
-	scopes := []string{testAudience}
-	servers := []string{testIssuerURL}
-	subjects := []string{"s"}
-	pins := [][]byte{pin}
-	c := &Config{
-		OAuth: OAuthConfig{RequiredScopes: scopes, Resource: ResourceConfig{AuthorizationServers: servers}},
-		MTLS:  MTLSConfig{AllowedSubjects: subjects, AllowedSPKIPins: pins},
-	}
-	out := c.clone()
-	scopes[0], servers[0], subjects[0], pin[0], pins[0] = anyValue, anyValue, anyValue, 1, []byte{1}
-	if out.OAuth.RequiredScopes[0] != testAudience || out.OAuth.Resource.AuthorizationServers[0] != testIssuerURL ||
-		out.MTLS.AllowedSubjects[0] != "s" || out.MTLS.AllowedSPKIPins[0][0] != 0 {
-		t.Fatalf("clone = %+v, want copies unchanged by edits of the original", out)
-	}
-}
-
-func TestConfigRefuseForeign(t *testing.T) {
-	long := secret.New(testLongSecret)
-	sections := map[Mode]*Config{
-		ModeBearer: {Bearer: BearerConfig{Token: long}},
-		ModeAPIKey: {APIKey: APIKeyConfig{Header: "X-Key"}},
-		ModeOAuth:  {OAuth: OAuthConfig{Facade: FacadeConfig{ScopePrefix: "api://x"}}},
-		ModeMTLS:   {MTLS: MTLSConfig{AllowedSubjects: []string{testCN}}},
-	}
-	names := map[Mode]string{ModeBearer: "Bearer", ModeAPIKey: "APIKey", ModeOAuth: "OAuth", ModeMTLS: "MTLS"}
-	for owner, cfg := range sections {
-		for _, mode := range []Mode{ModeNone, ModeBearer, ModeAPIKey, ModeOAuth, ModeMTLS, "", anyValue} {
-			c := *cfg
-			c.Mode = mode
-			p := problems.New(ErrInvalidConfig)
-			c.refuseForeign(p)
-			want := fmt.Sprintf("%s settings require mode %s", names[owner], owner)
-			got := recorded(p)
-			switch {
-			case mode == owner && len(got) != 0:
-				t.Errorf("refuseForeign(%s section, mode %q) = %v, want none", owner, mode, got)
-			case mode != owner && (len(got) != 1 || !errors.Is(got[0], ErrInvalidConfig) ||
-				!strings.HasSuffix(got[0].Error(), want)):
-				t.Errorf("refuseForeign(%s section, mode %q) = %v, want %q", owner, mode, got, want)
-			}
+	config := func() *Config {
+		return &Config{
+			OAuth: OAuthConfig{
+				RequiredScopes: []string{testRead, testScopeMemory},
+				Resource:       ResourceConfig{AuthorizationServers: []string{testIssuerURL, testNameIssuer}},
+			},
+			MTLS: MTLSConfig{
+				AllowedSubjects: []string{testUser, testAdmin},
+				AllowedSPKIPins: [][]byte{[]byte(testRealm), []byte("pin\n")},
+			},
 		}
+	}
+	c := config()
+	out := c.clone()
+	for _, list := range [][]string{
+		c.OAuth.RequiredScopes, c.OAuth.Resource.AuthorizationServers, c.MTLS.AllowedSubjects,
+	} {
+		list[0], list[1] = anyValue, anyValue
+	}
+	for _, pin := range c.MTLS.AllowedSPKIPins {
+		pin[0] = 'x'
+	}
+	clear(c.MTLS.AllowedSPKIPins)
+	if want := config(); !reflect.DeepEqual(out, want) {
+		t.Fatalf("clone = %+v, want %+v after edits of the original", out, want)
 	}
 }
 
 // TestConfigRefuseForeignEveryField sets each field of each mode section
 // alone, down to the fields of nested structs: each is a setting that a
-// Config of another mode refuses.
+// Config of any other mode refuses, once, and that its own mode does not.
 func TestConfigRefuseForeignEveryField(t *testing.T) {
 	for _, section := range []struct {
 		mode  Mode
@@ -298,12 +266,22 @@ func TestConfigRefuseForeignEveryField(t *testing.T) {
 	}{
 		{ModeBearer, "Bearer"}, {ModeAPIKey, "APIKey"}, {ModeOAuth, "OAuth"}, {ModeMTLS, "MTLS"},
 	} {
+		want := fmt.Sprintf("invalid config: %s settings require mode %s", section.field, section.mode)
 		for _, path := range leafFields(reflect.TypeFor[Config](), section.field) {
-			cfg := &Config{Mode: ModeNone}
+			cfg := &Config{}
 			setField(t, reflect.ValueOf(cfg).Elem(), path)
-			if err := cfg.Validate(); !errors.Is(err, ErrInvalidConfig) ||
-				!strings.Contains(err.Error(), section.field+" settings require mode "+string(section.mode)) {
-				t.Errorf("Validate(mode none, %s set) = %v, want the %s section refused", path, err, section.field)
+			for _, mode := range []Mode{ModeNone, ModeBearer, ModeAPIKey, ModeOAuth, ModeMTLS, "", anyValue} {
+				cfg.Mode = mode
+				err := cfg.Validate()
+				got := fmt.Sprintf("Validate(mode %q, %s set) = %v", mode, path, err)
+				refused := strings.Count(got, "settings require mode")
+				switch {
+				case mode == section.mode && refused != 0:
+					t.Errorf("%s, want its own section accepted", got)
+				case mode != section.mode &&
+					(refused != 1 || !errors.Is(err, ErrInvalidConfig) || !strings.Contains(got, want)):
+					t.Errorf("%s, want only %q refused", got, want)
+				}
 			}
 		}
 	}
@@ -348,19 +326,6 @@ func setField(t *testing.T, v reflect.Value, path string) {
 		*value = secret.New(anyValue)
 	default:
 		t.Fatalf("setField(%s) of type %s = no value, want a non-zero value of every settable type", path, f.Type())
-	}
-}
-
-func TestCheckLength(t *testing.T) {
-	p := problems.New(ErrInvalidConfig)
-	checkLength(p, "token", secret.New(testLongSecret))
-	if found := recorded(p); len(found) != 0 {
-		t.Fatalf("checkLength(32 bytes) = %v, want no problem", found)
-	}
-	checkLength(p, "token", secret.New(strings.Repeat(anyValue, secretFloor-1)))
-	want := ErrInvalidConfig.Error() + ": token is shorter than 32 bytes"
-	if found := recorded(p); len(found) != 1 || found[0].Error() != want {
-		t.Fatalf("checkLength(31 bytes) = %v, want only %q", found, want)
 	}
 }
 

@@ -33,7 +33,15 @@ import (
 // A token longer than a stack buffer, and a token value.
 const (
 	longToken   = 1536
-	testPayload = "abc"
+	testPayload = oddValue + "="
+)
+
+// oddText is a text that a trim, a change of case, a repair of its UTF-8, a dropped
+// control byte and a cut at 64 bytes all alter, and oddValue one of a header; a test
+// ends them in "/" or in "=".
+const (
+	oddText  = " \x01\xffOdd bytes, and more of them than the 64 that a cut might keep of a text"
+	oddValue = "Odd\t\xff bytes, and more of them than the 64 that a cut might keep of a value"
 )
 
 // decimalBase is the base of the numbers the reference parsers read.
@@ -60,6 +68,56 @@ const (
 	driftNanos     = 8
 	jsonNull       = "null"
 )
+
+// near returns texts that only a loose comparison takes for s: s and its first letter
+// in the other case, then s a byte shorter or longer, that byte a space, "/" or "=".
+func near(s string) []string {
+	folded := strings.ToUpper(s)
+	if folded == s {
+		folded = strings.ToLower(s)
+	}
+	return []string{folded, folded[:1] + s[1:], s[1:], s[:len(s)-1], "x" + s, s + "x", " " + s, s + " ", s + "/",
+		s + "="}
+}
+
+// variations returns the JSON object doc with one member changed at a time: left out,
+// under each name near its own, and with a value of each kind.
+func variations(tb testing.TB, doc string) []string {
+	tb.Helper()
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(doc), &members); err != nil {
+		tb.Fatalf("Unmarshal(%s) = %v, want an object", doc, err)
+	}
+	const deepest = 31 // the object is a level of the 32
+	arrays := func(n int) string { return strings.Repeat("[", n) + strings.Repeat("]", n) }
+	docs := []string{"\ufeff" + doc, doc + "x", doc + "/", doc + "="}
+	for _, value := range []string{
+		"\"\xff\"", `"\ud800"`, `{"a":1,"a":1}`, "[1e400]", arrays(deepest), arrays(deepest + 1),
+	} {
+		docs = append(docs, `{"x":`+value+","+strings.TrimPrefix(doc, "{"))
+	}
+	for name, value := range members {
+		var others strings.Builder
+		for other, v := range members {
+			if other != name {
+				others.WriteString(strconv.Quote(other) + ":" + string(v) + ",")
+			}
+		}
+		add := func(name, value string) { docs = append(docs, "{"+others.String()+strconv.Quote(name)+":"+value+"}") }
+		add("left out", jsonNull)
+		for _, other := range near(name) {
+			add(other, string(value))
+		}
+		for _, kind := range []string{
+			jsonNull, "true", "false", "0", "-1", "1.5", "1e400", `""`, `" "`, `"1"`, `"a b"`, "[]", "[null]",
+			`["a",1]`, "{}", `{"a":1}`,
+		} {
+			add(name, kind)
+		}
+	}
+	slices.Sort(docs)
+	return docs
+}
 
 // canonicalEpoch returns raw, a JSON number or string, as positive Unix
 // seconds of any size when its text is written the way math/big writes them.
@@ -273,6 +331,24 @@ func moduleStacks() string {
 	return strings.Join(ours, stackGap)
 }
 
+// racers is how many goroutines atOnce runs.
+const racers = 64
+
+// atOnce runs f in racers goroutines that start together, so that the race detector
+// sees what they share unguarded.
+func atOnce(f func()) {
+	var start, end sync.WaitGroup
+	start.Add(racers)
+	for range racers {
+		end.Go(func() {
+			start.Done()
+			start.Wait()
+			f()
+		})
+	}
+	end.Wait()
+}
+
 // allocRuns is how many runs assertAllocs averages.
 const allocRuns = 100
 
@@ -308,28 +384,25 @@ const (
 // and a token expiry in seconds.
 const (
 	wantTimeout   = 10 * time.Second
-	customTimeout = 3 * time.Second
+	customTimeout = 300*time.Millisecond + time.Nanosecond
 	expiresOn     = 1_700_000_000
 )
 
 const (
-	testClientID = "client-id"
-	idpEndpoint  = "https://idp.example/token"
-	wantAccess   = "at"
+	testClientID = oddText + "/"
+	idpEndpoint  = "https://idp.example/Token/?Api-Version=2="
+	wantAccess   = "At \u00e9, and more of it than the 64 bytes that a cut might keep of a token/="
 	seq1         = "t1"
+	seq2         = "t2"
 	seq3         = "t3"
 	bearerSeq1   = "Bearer t1"
-	okToken      = `{"access_token":"at","token_type":"Bearer","expires_in":3600}`
-	firstRT      = "rt-0"
-	// dpop is a scheme other than Bearer, and dpopABC its header of the value abc.
-	dpop    = "DPoP"
-	dpopABC = dpop + " abc"
+	okToken      = `{"access_token":"` + wantAccess + `","token_type":"Bearer","expires_in":3600}`
+	// dpop is a scheme other than Bearer, and dpopHeader its header of testPayload.
+	dpop       = "DPoP"
+	dpopHeader = dpop + " " + testPayload
 	// customHeader is a request header other than Authorization.
 	customHeader = "X-Api-Key"
 )
-
-// rotatedRT is the refresh token that a rotation of firstRT yields.
-const rotatedRT = "rt-1"
 
 var (
 	// errSource is the failure of a token source, a signer or a parser.
@@ -344,6 +417,11 @@ type nilSource struct{}
 func (nilSource) Token(context.Context) (*Token, error) {
 	var none *Token
 	return none, nil
+}
+
+// tokenWithError yields a token together with err.
+func tokenWithError(err error) TokenSource {
+	return TokenSourceFunc(func(context.Context) (*Token, error) { return &Token{Value: secret.New(seq1)}, err })
 }
 
 // mustToken returns the value of the next token of src.
@@ -399,21 +477,6 @@ func writeJSON(tb testing.TB, w http.ResponseWriter, status int, body string) {
 	}
 }
 
-// hugeAnswer starts a server answering status and a body over 1 MiB in 4 KiB
-// writes, which end once the client hangs up.
-func hugeAnswer(tb testing.TB, status int) *httptest.Server {
-	tb.Helper()
-	chunk := strings.Repeat("x", 4<<10)
-	return serve(tb, func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(status)
-		for range mib/len(chunk) + 1 {
-			if _, err := io.WriteString(w, chunk); err != nil {
-				return
-			}
-		}
-	})
-}
-
 // serve starts a test server for h and closes it with the test.
 func serve(tb testing.TB, h http.HandlerFunc) *httptest.Server {
 	tb.Helper()
@@ -449,6 +512,17 @@ func (s *sequence) fail(err error) {
 		return
 	}
 	s.failure.Store(&err)
+}
+
+// newCache returns a CachedSource of a sequence whose tokens live ttl.
+func newCache(t *testing.T, ttl time.Duration, opts ...CacheOption) (*CachedSource, *sequence) {
+	t.Helper()
+	src := &sequence{ttl: ttl}
+	c, err := NewCachedSource(src, opts...)
+	if err != nil {
+		t.Fatalf(wantCache, err)
+	}
+	return c, src
 }
 
 // captured is one request seen by a recording server.
@@ -511,115 +585,92 @@ func guarded(c *http.Client) bool {
 	return reflect.TypeOf(c.Transport) == reflect.TypeOf(netguard.Client(nil, 0).Transport)
 }
 
-// rotatingServer issues rt-(n+1) for rt-n and fails on any reuse.
-func rotatingServer(t *testing.T) *recording {
+// invalidConfig is the text of a refused config with these problems, one a line.
+func invalidConfig(problems ...string) string {
+	const prefix = "cred: invalid config: "
+	return prefix + strings.Join(problems, newline+prefix)
+}
+
+// eachInvalid reports whether err joins problems that each wrap ErrInvalidConfig.
+func eachInvalid(err error) bool {
+	var joined interface{ Unwrap() []error }
+	return errors.As(err, &joined) &&
+		!slices.ContainsFunc(joined.Unwrap(), func(e error) bool { return !errors.Is(e, ErrInvalidConfig) })
+}
+
+// checkProblems fails unless built, the error of a constructor, and validated, that of
+// Validate for the same config, name these problems and nothing else.
+func checkProblems(t *testing.T, built, validated error, problems ...string) {
 	t.Helper()
-	var mu sync.Mutex
-	used := map[string]bool{}
-	next := 1
-	return newRecording(t, func(c captured) (int, string) {
-		mu.Lock()
-		defer mu.Unlock()
-		rt := c.form.Get("refresh_token")
-		if used[rt] || rt != "rt-"+strconv.Itoa(next-1) {
-			t.Errorf("refresh token = %q, want rt-%d, each presented once", rt, next-1)
-			return http.StatusBadRequest, `{"error":"invalid_grant"}`
+	want := invalidConfig(problems...)
+	insecure := strings.Contains(want, "insecure token URL")
+	for _, err := range []error{built, validated} {
+		if !eachInvalid(err) || err.Error() != want || errors.Is(err, ErrInsecureTokenURL) != insecure {
+			t.Errorf("err = %v, want %s", err, want)
 		}
-		used[rt] = true
-		n := strconv.Itoa(next)
-		next++
-		return http.StatusOK, `{"access_token":"at-` + n + `","refresh_token":"rt-` + n + `","expires_in":60}`
-	})
+	}
 }
 
-// fakeStore records saved tokens and can fail Load or Save.
-type fakeStore struct {
-	initial string
-	loadErr error
-	saveErr error
-	saved   chan string
-	loads   atomic.Int32
+// clientOf returns a client that answers every request with body, and the last request
+// it sent.
+func clientOf(body string) (client *http.Client, last func() *http.Request) {
+	var sent atomic.Pointer[http.Request]
+	return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		sent.Store(r)
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Request: r,
+			Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}, sent.Load
 }
 
-func (s *fakeStore) Load(context.Context) (secret.Value, error) {
-	s.loads.Add(1)
-	return secret.New(s.initial), s.loadErr
-}
-
-func (s *fakeStore) Save(_ context.Context, v secret.Value) error {
-	s.saved <- v.Reveal()
-	return s.saveErr
-}
-
-func newRefresh(t *testing.T, client *http.Client, tokenURL string, st RefreshTokenStore) TokenSource {
+// checkGet fails unless r is a GET of target with one value of the header name.
+func checkGet(t *testing.T, r *http.Request, target, name, value string) {
 	t.Helper()
-	src, err := NewRefreshToken(&ClientConfig{
-		HTTPClient: client, TokenURL: tokenURL, ClientID: testClientID,
-	}, st)
-	if err != nil {
-		t.Fatalf("NewRefreshToken = %v, want a source", err)
+	want, err := url.Parse(target)
+	if err != nil || r.Method != http.MethodGet || !reflect.DeepEqual(r.URL, want) ||
+		!slices.Equal(r.Header.Values(name), []string{value}) {
+		t.Errorf("request = %s %#v with %v, want a GET of %s with %s: %s", r.Method, r.URL, r.Header, target, name,
+			value)
 	}
-	return src
-}
-
-// tokenWithError yields t1, t2, ... together with err and counts its calls.
-func tokenWithError(calls *atomic.Int32, err error) TokenSource {
-	return TokenSourceFunc(func(context.Context) (*Token, error) {
-		return &Token{Value: secret.New("t" + strconv.Itoa(int(calls.Add(1))))}, err
-	})
-}
-
-// drained closes saved and returns what it held.
-func drained(saved chan string) []string {
-	close(saved)
-	var out []string
-	for s := range saved {
-		out = append(out, s)
+	if _, limited := r.Context().Deadline(); !limited {
+		t.Errorf("request of %s has no deadline, want the timeout of the source", target)
 	}
-	return out
-}
-
-// getStatus sends a GET of target through client and requires status when
-// the request succeeds.
-func getStatus(t *testing.T, client *http.Client, target string, status int) error {
-	t.Helper()
-	resp, err := client.Do(newReq(t, http.MethodGet, target, http.NoBody))
-	if err != nil {
-		return fmt.Errorf("get %s: %w", target, err)
-	}
-	closeResponse(t, resp)
-	if resp.StatusCode != status {
-		t.Fatalf("status = %d, want %d", resp.StatusCode, status)
-	}
-	return nil
 }
 
 // ctxKey keys the mark that a test puts on the context it passes.
 type ctxKey struct{}
 
-// mark is the value of the mark.
-const mark = "marked"
-
-// markedContext returns the context of tb carrying the mark.
+// markedContext returns a context of tb marked with the function that cancels it.
 func markedContext(tb testing.TB) context.Context {
 	tb.Helper()
-	return context.WithValue(tb.Context(), ctxKey{}, mark)
+	ctx, cancel := context.WithCancel(tb.Context())
+	tb.Cleanup(cancel)
+	return context.WithValue(ctx, ctxKey{}, cancel)
 }
 
 // isMarked reports whether ctx carries the mark.
 func isMarked(ctx context.Context) bool {
-	return ctx != nil && ctx.Value(ctxKey{}) == mark
+	return ctx != nil && ctx.Value(ctxKey{}) != nil
 }
 
-// markedTransport answers every request with the token okToken, counting the
-// requests whose context carries the mark.
+// endsWithMark cancels the marked context that ctx derives from, and reports whether
+// ctx ends with it.
+func endsWithMark(ctx context.Context) bool {
+	cancel, marked := ctx.Value(ctxKey{}).(context.CancelFunc)
+	if marked {
+		cancel()
+	}
+	return marked && ctx.Err() != nil
+}
+
+// markedTransport answers every request with the token okToken, counting those whose
+// context ends with a marked one.
 type markedTransport struct {
 	marked, requests atomic.Int32
 }
 
 func (m *markedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	m.requests.Add(1)
-	if isMarked(r.Context()) {
+	if endsWithMark(r.Context()) {
 		m.marked.Add(1)
 	}
 	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Request: r,
@@ -661,8 +712,12 @@ func pauseAfter[L, R any](load func() L, finish func(L) R) (resume func() R) {
 	}
 }
 
-// loginURL is the endpoint of the logins that a loginServer answers.
-const loginURL = "https://api.example/login"
+// loginURL is the endpoint of the logins that a loginServer answers, and testTenant a
+// tenant that a change of case and a cut at 64 bytes alter.
+const (
+	loginURL   = "https://api.example/login"
+	testTenant = "a Ten\u00e1nt whose name is longer than the 64 bytes that a cut might keep"
+)
 
 // longest is the documented bound of the waits between the logins of an account.
 const longest = 256 * time.Minute
@@ -707,7 +762,8 @@ func (s *loginServer) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	header := http.Header{}
 	if status == http.StatusOK {
-		header.Set("Set-Cookie", "sid="+form.Tenant+"-"+strconv.Itoa(len(s.asked))+"; HttpOnly")
+		header.Set("Set-Cookie", "sid="+url.QueryEscape(form.Tenant)+"-"+strconv.Itoa(len(s.asked))+
+			"; HttpOnly; Expires=Fri, 01 Jan 2100 00:00:00 GMT")
 	}
 	return &http.Response{StatusCode: status, Header: header, Request: r,
 		Body: io.NopCloser(strings.NewReader("{}"))}, nil
@@ -791,6 +847,20 @@ func loginSigner(t *testing.T, cfg *LoginConfig) Signer {
 		t.Fatalf("NewLogin = %v, want a signer", err)
 	}
 	return s
+}
+
+// mustSessions returns the sessions behind the signer of cfg.
+func mustSessions(t *testing.T, cfg *LoginConfig) *sessions {
+	t.Helper()
+	signer, ok := loginSigner(t, cfg).(*tokenSigner)
+	if !ok {
+		t.Fatal("NewLogin returned another signer, want AsSigner's")
+	}
+	src, ok := signer.src.(*sessions)
+	if !ok {
+		t.Fatalf("source = %T, want *sessions", signer.src)
+	}
+	return src
 }
 
 // sessionOf signs a request that names tenant, none when it is empty, and returns its

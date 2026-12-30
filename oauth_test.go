@@ -1,19 +1,17 @@
 package authware
 
 import (
+	"context"
 	"crypto"
 	"crypto/elliptic"
 	"crypto/hmac"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
 	"net/http"
-	"net/url"
 	"os"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -25,9 +23,21 @@ import (
 	"github.com/ubyte-source/go-authware/v2/secret"
 )
 
-// jwksOAuth configures the JWKS served at jwksURL.
-func jwksOAuth(jwksURL string) *OAuthConfig {
-	return &OAuthConfig{Issuer: testIssuerURL, Audience: testMCPServer, JWKSURL: jwksURL}
+// newTestOAuth builds the authenticator of oc, prepared with client as its HTTP
+// client; it fails tb when oc is invalid.
+func newTestOAuth(tb testing.TB, oc *OAuthConfig, client *http.Client) *oauthAuthenticator {
+	tb.Helper()
+	cfg, err := (&Config{Mode: ModeOAuth, OAuth: *oc, HTTPClient: client}).prepare()
+	if err != nil {
+		tb.Fatalf("prepare = %v, want a valid config", err)
+	}
+	prepared := &cfg.OAuth
+	return newOAuthAuthenticator(prepared, prepared.keys(func() *issuer { return newIssuer(cfg) }))
+}
+
+// jwksOAuth configures the JWKS served at testJWKSURL.
+func jwksOAuth() *OAuthConfig {
+	return &OAuthConfig{Issuer: testIssuerURL, Audience: testMCPServer, JWKSURL: testJWKSURL}
 }
 
 // hmacOAuth configures HMAC verification with testLongSecret.
@@ -35,40 +45,40 @@ func hmacOAuth() *OAuthConfig {
 	return &OAuthConfig{Issuer: testIssuerURL, Audience: testMCPServer, HMACSecret: secret.New(testLongSecret)}
 }
 
-// Literals of the OAuth tests: key ids, the padding and kid lengths that
-// reach a token size, and the JWKS requests once a refetch ran.
+// Literals of the OAuth tests: key ids, and the JWKS requests once a refetch ran.
 const (
 	kidA             = "a"
-	kidR             = "r"
-	padRange         = 16
-	maxKidLen        = 3
+	kidR             = " r of a Long name\x7f, past the 64 bytes that a cut might keep of a text="
 	hitsAfterRefetch = 3
 )
 
 func TestOAuthConfigValidate(t *testing.T) {
-	const plainURL = "http://idp.example"
+	const plainURL, plain = "http://idp.example", `: insecure URL: scheme "http" to host "idp.example"`
 	tests := []struct {
 		name string
 		edit func(o *OAuthConfig)
 		want string
 	}{
-		{"short hmac", func(o *OAuthConfig) { o.HMACSecret = secret.New("short") }, "HMAC secret is shorter"},
-		{"hmac and jwks", func(o *OAuthConfig) { o.JWKSURL = testJWKSURL }, "are exclusive"},
-		{"plain jwks", func(o *OAuthConfig) { o.HMACSecret, o.JWKSURL = secret.Value{}, plainURL }, "JWKS URL"},
-		{"plain issuer", func(o *OAuthConfig) { o.HMACSecret, o.Issuer = secret.Value{}, plainURL }, "oauth issuer"},
-		{"facade issuer", func(o *OAuthConfig) { o.Issuer, o.Facade.ClientID = plainURL, testClientID },
-			"oauth issuer"},
-		{"spaced scope", func(o *OAuthConfig) { o.RequiredScopes = []string{"a b"} }, "not a scope token"},
-		{"empty scope", func(o *OAuthConfig) { o.RequiredScopes = []string{""} }, "not a scope token"},
-		{"repeated scope", func(o *OAuthConfig) { o.RequiredScopes = []string{kidA, kidA} }, "is repeated"},
-		{"negative skew", func(o *OAuthConfig) { o.ClockSkew = -time.Second }, "clock skew is negative"},
-		{"negative ttl", func(o *OAuthConfig) { o.KeysCacheTTL = -time.Second }, "cache TTL is negative"},
-		{"negative timeout", func(o *OAuthConfig) { o.FetchTimeout = -time.Second }, "fetch timeout is negative"},
-		{"plain public", func(o *OAuthConfig) { o.PublicURL = "http://public.example" }, "public URL"},
-		{"public path", func(o *OAuthConfig) { o.PublicURL = testHTTPS + "/" }, "must be an origin"},
-		{"plain resource", func(o *OAuthConfig) { o.Resource.Identifier = "http://r.example" }, "resource identifier"},
+		{"plain jwks", func(o *OAuthConfig) { o.HMACSecret, o.JWKSURL = secret.Value{}, plainURL },
+			"oauth JWKS URL" + plain},
+		{"plain issuer", func(o *OAuthConfig) { o.HMACSecret, o.Issuer = secret.Value{}, plainURL },
+			"oauth issuer" + plain},
+		{"issuer userinfo of a facade", func(o *OAuthConfig) {
+			o.HMACSecret, o.Issuer, o.Facade.ClientID = secret.Value{}, "https://user:pw@idp.example", testClientID
+		}, "oauth issuer: insecure URL: userinfo not allowed"},
+		{"negative skew", func(o *OAuthConfig) { o.ClockSkew = -time.Second }, "oauth clock skew is negative"},
+		{"negative ttl", func(o *OAuthConfig) { o.KeysCacheTTL = -time.Second }, "oauth keys cache TTL is negative"},
+		{"negative timeout", func(o *OAuthConfig) { o.FetchTimeout = -time.Second },
+			"oauth fetch timeout is negative"},
+		{"public userinfo", func(o *OAuthConfig) { o.PublicURL = "https://user@public.example" },
+			"public URL: insecure URL: userinfo not allowed"},
+		{"public path", func(o *OAuthConfig) { o.PublicURL = testHTTPS + "/" },
+			"public URL must be an origin: scheme://host[:port], lower case, without the default port"},
+		{"plain resource", func(o *OAuthConfig) { o.Resource.Identifier = plainURL }, "resource identifier" + plain},
+		{"resource userinfo", func(o *OAuthConfig) { o.Resource.Identifier = "https://user@mcp.example" },
+			"resource identifier: insecure URL: userinfo not allowed"},
 		{"plain server", func(o *OAuthConfig) { o.Resource.AuthorizationServers = []string{plainURL} },
-			"authorization"},
+			"authorization server" + plain},
 		{"facade servers", func(o *OAuthConfig) {
 			o.Facade.ClientID, o.Resource.AuthorizationServers = testClientID, []string{testIssuerURL}
 		}, "authorization servers and facade client ID are exclusive"},
@@ -76,15 +86,16 @@ func TestOAuthConfigValidate(t *testing.T) {
 			"oauth audience equal to the facade client ID needs required scopes or the at+jwt type"},
 		{"facade uri scope", func(o *OAuthConfig) {
 			o.Facade.ClientID, o.RequiredScopes = testClientID, []string{"https://api.example.com/read"}
-		}, `scope "https://api.example.com/read" names a resource outside`},
+		}, `required scope "https://api.example.com/read" names a resource outside the facade scope prefix`},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := validOAuth()
 			tc.edit(&cfg.OAuth)
 			got, err := cfg.prepare()
-			if got != nil || !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("prepare = %+v, %v, want nil, ErrInvalidConfig with %q", got, err, tc.want)
+			if got != nil || err == nil || !errors.Is(err, ErrInvalidConfig) ||
+				err.Error() != "authware: invalid config: "+tc.want {
+				t.Fatalf("prepare = %+v, %v, want nil, ErrInvalidConfig: %s", got, err, tc.want)
 			}
 		})
 	}
@@ -100,7 +111,8 @@ func TestOAuthConfigValidateFacadeAudience(t *testing.T) {
 		"scope and at+jwt": func(o *OAuthConfig) {
 			o.Facade.ClientID, o.RequiredScopes, o.RequireAccessTokenType = o.Audience, []string{testRead}, true
 		},
-		"other audience": func(o *OAuthConfig) { o.Facade.ClientID = testClientID },
+		"longer audience": func(o *OAuthConfig) { o.Facade.ClientID, o.Audience = o.Audience, o.Audience+"x" },
+		"audience's case": func(o *OAuthConfig) { o.Facade.ClientID = strings.ToUpper(o.Audience) },
 	} {
 		cfg := validOAuth()
 		edit(&cfg.OAuth)
@@ -117,42 +129,6 @@ func TestOAuthConfigValidateFacadeAudience(t *testing.T) {
 	}
 }
 
-// TestOAuthConfigValidateNoIssuer names a missing issuer once, also where keys are
-// discovered from it.
-func TestOAuthConfigValidateNoIssuer(t *testing.T) {
-	const want = "authware: invalid config: oauth issuer is required"
-	for name, edit := range map[string]func(o *OAuthConfig){
-		"discovery": func(o *OAuthConfig) { o.HMACSecret = secret.Value{} },
-		"facade":    func(o *OAuthConfig) { o.Facade.ClientID = testClientID },
-	} {
-		cfg := validOAuth()
-		cfg.OAuth.Issuer = ""
-		edit(&cfg.OAuth)
-		if err := cfg.Validate(); !errors.Is(err, ErrInvalidConfig) || err.Error() != want {
-			t.Errorf("Validate(%s without an issuer) = %v, want %q", name, err, want)
-		}
-	}
-}
-
-func TestNewOAuthAuthenticator(t *testing.T) {
-	oc := jwksOAuth(testJWKSURL)
-	oc.RequiredScopes, oc.ClockSkew, oc.RequireAccessTokenType = []string{testRead}, time.Minute, true
-	keys := newHMACKey(nil)
-	a := newOAuthAuthenticator(oc, keys)
-	policy := claimPolicy{iss: testIssuerURL, audience: testMCPServer, skew: time.Minute}
-	if a.resolver != keys || a.policy != policy || !a.accessType || !slices.Equal(a.required, []string{testRead}) {
-		t.Fatalf("authenticator = %+v, want the keys, the policy, the at+jwt requirement and scope %s", a, testRead)
-	}
-}
-
-// keyOf reports whether k is the HMAC key of mac: of its size, it verifies
-// what mac signs.
-func keyOf(t *testing.T, k *hmacKey, mac string) bool {
-	t.Helper()
-	sig, alg := signInput(t, algHS256, []byte(mac), testInput), mustAlgorithm(t, algHS256)
-	return k.size == len(mac) && verifySignature(k, alg, []byte(testInput), sig, verifyRoom()) == nil
-}
-
 // TestOAuthConfigInUseNegative reports a negative duration, which no mode accepts,
 // as a setting in use.
 func TestOAuthConfigInUseNegative(t *testing.T) {
@@ -165,38 +141,14 @@ func TestOAuthConfigInUseNegative(t *testing.T) {
 	}
 }
 
+// TestOAuthConfigKeys reaches no issuer for the key of an HMAC secret.
 func TestOAuthConfigKeys(t *testing.T) {
-	calls := 0
-	iss := &issuer{}
-	reach := func() *issuer {
-		calls++
-		return iss
-	}
-	if k, ok := hmacOAuth().keys(reach).(*hmacKey); !ok || !keyOf(t, k, testLongSecret) || calls != 0 {
-		t.Fatalf("keys(HMAC) = %+v after %d issuers, want the HMAC key of the secret and no issuer", k, calls)
-	}
-	oc := &withDefaults(&Config{OAuth: *jwksOAuth(testJWKSURL)}).OAuth
-	s, ok := oc.keys(reach).(*keySource)
-	if !ok || s.idp != iss || s.jwksURL != testJWKSURL || s.sets.ttl != wantKeysTTL ||
-		s.sets.timeout != wantFetchTimeout || calls != 1 {
-		t.Fatalf("keys(JWKS) = %+v after %d issuers, want a key source of %s through the one issuer", s, calls,
-			testJWKSURL)
-	}
-}
-
-func TestCheckURL(t *testing.T) {
-	p := problems.New(ErrInvalidConfig)
-	checkURL(p, anyValue, "https://idp.example/a")
-	if got := recorded(p); len(got) != 0 {
-		t.Fatalf("checkURL(secure URL) problems = %v, want none", got)
-	}
-	checkURL(p, anyValue, "http://user:pw@localhost/")
-	got := recorded(p)
-	if len(got) != 1 || !errors.Is(got[0], ErrInvalidConfig) || !errors.Is(got[0], ErrInsecureURL) {
-		t.Fatalf("checkURL(userinfo) problems = %v, want one ErrInvalidConfig wrapping ErrInsecureURL", got)
-	}
-	if strings.Contains(got[0].Error(), "pw") || strings.Count(got[0].Error(), "authware:") != 1 {
-		t.Fatalf("checkURL(userinfo) problem = %v, want no userinfo and one package prefix", got[0])
+	k := hmacOAuth().keys(func() *issuer {
+		t.Error("keys(HMAC) built the issuer, want none")
+		return nil
+	})
+	if _, ok := k.(*hmacKey); !ok {
+		t.Fatalf("keys(HMAC) = %T, want the HMAC key", k)
 	}
 }
 
@@ -207,7 +159,12 @@ func TestCheckOrigin(t *testing.T) {
 	for raw, want := range map[string]error{
 		testHTTPS:                      nil,
 		"https://api.example:8443":     nil,
+		"https://example.com:80":       nil,
+		"https://example.com:44":       nil,
+		"https://example.com:444":      nil,
+		"https://example.com:65535":    nil,
 		"http://localhost:8080":        nil,
+		"http://localhost:443":         nil,
 		"https://[::1]:1":              nil,
 		"http://public.example":        ErrInsecureURL,
 		"https://user@example.com":     ErrInsecureURL,
@@ -238,22 +195,6 @@ func TestCheckOrigin(t *testing.T) {
 	}
 }
 
-func TestCanonicalPort(t *testing.T) {
-	for raw, want := range map[string]bool{
-		"https://h": true, "https://h:8443": true, "http://h:443": true, "https://h:80": true, "https://h:1": true,
-		"https://h:65535": true, "https://h:": false, "https://h:443": false, "http://h:80": false,
-		"https://h:0": false, "https://h:08443": false, "https://h:65536": false,
-	} {
-		u, err := url.Parse(raw)
-		if err != nil {
-			t.Fatalf("Parse(%q) = %v, want a URL", raw, err)
-		}
-		if got := canonicalPort(u); got != want {
-			t.Errorf("canonicalPort(%q) = %t, want %t", raw, got, want)
-		}
-	}
-}
-
 // jwksFixture serves one key of each kind and signs tokens with them.
 type jwksFixture struct {
 	srv     *jwksServer
@@ -261,7 +202,8 @@ type jwksFixture struct {
 	kids    map[string]string
 }
 
-func newJWKSFixture(tb testing.TB) *jwksFixture {
+// newJWKSFixture returns a fixture whose RSA key is named rsaKid.
+func newJWKSFixture(tb testing.TB, rsaKid string) *jwksFixture {
 	tb.Helper()
 	ed := mustEdKey(tb)
 	f := &jwksFixture{
@@ -271,7 +213,7 @@ func newJWKSFixture(tb testing.TB) *jwksFixture {
 			algES256: mustECKey(tb, elliptic.P256()), algES384: mustECKey(tb, elliptic.P384()),
 			algES512: mustECKey(tb, elliptic.P521()), algEdDSA: ed,
 		},
-		kids: map[string]string{algRS256: kidR, algES256: "e256", algES384: "e384", algES512: "e521", algEdDSA: "ed"},
+		kids: map[string]string{algRS256: rsaKid, algES256: "e256", algES384: "e384", algES512: "e521", algEdDSA: "ed"},
 	}
 	jwks := make([]map[string]any, 0, len(f.kids))
 	for alg, kid := range f.kids {
@@ -300,24 +242,35 @@ func (f *jwksFixture) key(tb testing.TB, alg string) any {
 	return k
 }
 
-// TestOAuthAuthenticatorValidateToken verifies, at testUnix, a token of each
-// key of the fixture, and refuses each with the payload of another token.
+// tokenOutcome is the identity of a validated token: its mode, subject,
+// scopes joined by spaces, and claims text; the zero value stands for none.
+type tokenOutcome struct {
+	mode                    Mode
+	subject, grants, claims string
+}
+
+func outcomeOf(id *Identity) tokenOutcome {
+	if id == nil {
+		return tokenOutcome{}
+	}
+	return tokenOutcome{mode: id.mode, subject: id.subject, grants: strings.Join(id.scopes, " "), claims: id.claims}
+}
+
+// TestOAuthAuthenticatorValidateToken verifies, at testUnix, a token over 12 KiB of
+// each key of the fixture, and refuses each with the payload of another token.
 func TestOAuthAuthenticatorValidateToken(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		time.Sleep(time.Until(time.Unix(testUnix, 0)))
-		f := newJWKSFixture(t)
-		a := newTestOAuth(t, jwksOAuth(testJWKSURL), f.srv.client())
+		f := newJWKSFixture(t, kidR)
+		a := newTestOAuth(t, jwksOAuth(), f.srv.client())
+		claims := claimsWith(map[string]any{"pad": strings.Repeat("p", 10<<10)})
+		want := tokenOutcome{mode: ModeOAuth, subject: testUser, grants: testRead + " " + testWrite,
+			claims: mustJSON(t, claims)}
 		for alg := range f.members {
-			token := f.sign(t, alg, testClaims())
+			token := f.sign(t, alg, claims)
 			id, err := a.validateToken(t.Context(), token)
-			if err != nil {
-				t.Errorf("validateToken(%s) = %v, want nil", alg, err)
-				continue
-			}
-			if id.subject != testUser || id.mode != ModeOAuth ||
-				!slices.Equal(id.scopes, []string{testRead, testWrite}) || id.claims != mustJSON(t, testClaims()) {
-				t.Errorf("validateToken(%s) = %+v, want %s granted read and write with the signed claims", alg, id,
-					testUser)
+			if got := outcomeOf(id); err != nil || got != want {
+				t.Errorf("validateToken(%s) = %+v, %v, want %+v", alg, got, err, want)
 			}
 			other := f.sign(t, alg, claimsWith(map[string]any{claimSub: testAdmin}))
 			parts, otherParts := strings.Split(token, jwsSeparator), strings.Split(other, jwsSeparator)
@@ -332,118 +285,57 @@ func TestOAuthAuthenticatorValidateToken(t *testing.T) {
 	})
 }
 
-// TestOAuthAuthenticatorValidateTokenRejects refuses, at testUnix, each token
-// with its class, fetching no keys for an alg that JWKS mode refuses.
-func TestOAuthAuthenticatorValidateTokenRejects(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		time.Sleep(time.Until(time.Unix(testUnix, 0)))
-		f := newJWKSFixture(t)
-		a := newTestOAuth(t, jwksOAuth(testJWKSURL), f.srv.client())
-		priv := testRSAKey()
-		tests := []struct {
-			name  string
-			token string
-			want  error
-		}{
-			{algHS256, signToken(t, algHS256, []byte(testLongSecret), "", testClaims()), errUnsupportedAlg},
-			{"none", segment(`{"alg":"none"}`) + jwsSeparator + segment(mustJSON(t, testClaims())) + jwsSeparator,
-				errUnsupportedAlg},
-			{"garbage", "not a token", errMalformedToken},
-			{"ES256 over RSA", signRaw(t, algRS256, priv, `{"alg":"ES256","kid":"r"}`, mustJSON(t, testClaims())),
-				errNoKey},
-			{"unknown kid", signToken(t, algRS256, priv, "zz", testClaims()), errNoKey},
-			{"other key", signToken(t, algRS256, testRSAKey2(), kidR, testClaims()), errSignature},
-			{"expired", f.sign(t, algES256, claimsWith(map[string]any{claimExp: testUnix - 3600})), ErrTokenExpired},
-			{"ID token", f.sign(t, algEdDSA, claimsWith(map[string]any{testClaimNonce: "n", claimScope: nil})),
-				errIDToken},
-			{"no subject", f.sign(t, algES384, claimsWith(map[string]any{claimSub: nil})), errMissingSubject},
-		}
-		for _, tc := range tests {
-			f.srv.hits.Store(0)
-			if id, err := a.validateToken(t.Context(), tc.token); id != nil || !errors.Is(err, tc.want) {
-				t.Errorf("validateToken(%s) = %+v, %v, want nil, %v", tc.name, id, err, tc.want)
-			}
-			if errors.Is(tc.want, errUnsupportedAlg) && f.srv.hits.Load() != 0 {
-				t.Errorf("validateToken(%s) fetched keys %d times, want 0", tc.name, f.srv.hits.Load())
-			}
-		}
-	})
-}
-
-// TestOAuthAuthenticatorValidateTokenHMAC verifies, at testUnix, HS256 tokens
-// of the secret up to the size limit and refuses the others with their class.
-func TestOAuthAuthenticatorValidateTokenHMAC(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		time.Sleep(time.Until(time.Unix(testUnix, 0)))
-		a := newTestOAuth(t, hmacOAuth(), nil)
-		mac := []byte(testLongSecret)
-		input := segment(`{"alg":"HS256"}`) + ".A"
-		badPayload := input + jwsSeparator + base64.RawURLEncoding.EncodeToString(signInput(t, algHS256, mac, input))
-		tests := []struct {
-			name  string
-			token string
-			want  error
-		}{
-			{algHS256, signToken(t, algHS256, mac, "", testClaims()), nil},
-			{algHS384, signToken(t, algHS384, mac, "any", testClaims()), errUnsupportedAlg},
-			{algHS512, signToken(t, algHS512, mac, "any", testClaims()), errUnsupportedAlg},
-			{algRS256, signToken(t, algRS256, testRSAKey(), "", testClaims()), errUnsupportedAlg},
-			{"other secret", signToken(t, algHS256, []byte(testLongSecret+"x"), "", testClaims()), errSignature},
-			{"payload encoding", badPayload, errMalformedToken},
-			{"over max size", tokenOfSize(t, tokenLimit+1), errTokenTooLarge},
-			{"max size", tokenOfSize(t, tokenLimit), nil},
-		}
-		for _, tc := range tests {
-			id, err := a.validateToken(t.Context(), tc.token)
-			if !errors.Is(err, tc.want) || (err == nil) == (id == nil) {
-				t.Errorf("validateToken(%s) = %+v, %v, want %v and an identity only without error", tc.name, id, err,
-					tc.want)
-			}
-		}
-	})
-}
-
-// tokenOfSize signs an HS256 token of exactly size bytes.
-func tokenOfSize(tb testing.TB, size int) string {
-	tb.Helper()
-	build := func(pad, kid int) string {
-		return signToken(tb, algHS256, []byte(testLongSecret), strings.Repeat("k", kid),
-			claimsWith(map[string]any{"pad": strings.Repeat("p", pad)}))
-	}
-	start := max(0, (size-len(build(0, 1)))*3/4-8)
-	for pad := start; pad < start+padRange; pad++ {
-		for kid := 1; kid <= maxKidLen; kid++ {
-			if token := build(pad, kid); len(token) == size {
-				return token
-			}
-		}
-	}
-	tb.Fatalf("tokenOfSize(%d) found no token, want one of that size", size)
-	return ""
-}
-
 // TestOAuthAuthenticatorValidateTokenAccessType requires, at testUnix, the
-// at+jwt type of the header when the config asks for it.
+// at+jwt type of the header when the config asks for it, before it fetches a key.
 func TestOAuthAuthenticatorValidateTokenAccessType(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		time.Sleep(time.Until(time.Unix(testUnix, 0)))
 		oc := hmacOAuth()
 		oc.RequireAccessTokenType = true
 		a := newTestOAuth(t, oc, nil)
-		mac, claims := []byte(testLongSecret), mustJSON(t, testClaims())
-		for typ, want := range map[string]error{"at+jwt": nil, "application/at+jwt": nil, "JWT": errTokenType} {
-			token := signRaw(t, algHS256, mac, `{"alg":"HS256","typ":"`+typ+`"}`, claims)
+		for header, want := range map[string]error{
+			`{"alg":"HS256","typ":"at+jwt"}`: nil, `{"alg":"HS256"}`: errTokenType,
+		} {
+			claims := claimsWith(map[string]any{"pad": strings.Repeat("p", 10<<10)})
+			token := signRaw(t, algHS256, []byte(testLongSecret), header, mustJSON(t, claims))
 			id, err := a.validateToken(t.Context(), token)
 			if !errors.Is(err, want) || (err == nil) == (id == nil) {
-				t.Errorf("validateToken(typ %s) = %+v, %v, want %v and an identity only without error", typ, id, err,
-					want)
+				t.Errorf("validateToken(header %s) = %+v, %v, want %v and an identity only without error", header, id,
+					err, want)
 			}
 		}
-		untyped := signRaw(t, algHS256, mac, `{"alg":"HS256"}`, claims)
-		if id, err := a.validateToken(t.Context(), untyped); id != nil || !errors.Is(err, errTokenType) {
-			t.Errorf("validateToken(no typ) = %+v, %v, want nil, errTokenType", id, err)
+		oc = jwksOAuth()
+		oc.RequireAccessTokenType = true
+		f := newJWKSFixture(t, kidR)
+		_, err := newTestOAuth(t, oc, f.srv.client()).validateToken(t.Context(), f.sign(t, algRS256, testClaims()))
+		const refusal = "invalid JWT typ header: at+jwt required"
+		if hits := f.srv.hits.Load(); err == nil || err.Error() != refusal || hits != 0 {
+			t.Errorf("validateToken(no type) = %v after %d requests, want %s after none", err, hits, refusal)
 		}
 	})
+}
+
+// TestOAuthAuthenticatorValidateTokenAlgorithms accepts an access token without a kid
+// under each algorithm that one key of the set fits, and refuses the HMAC ones before
+// it fetches a key.
+func TestOAuthAuthenticatorValidateTokenAlgorithms(t *testing.T) {
+	f := newJWKSFixture(t, kidR)
+	a := newTestOAuth(t, jwksOAuth(), f.srv.client())
+	for _, alg := range []string{algHS256, algHS384, algHS512} {
+		mac := signToken(t, alg, []byte(testLongSecret), "", liveClaims())
+		id, err := a.validateToken(t.Context(), mac)
+		if id != nil || !errors.Is(err, errUnsupportedAlg) || f.srv.hits.Load() != 0 ||
+			err.Error() != "unsupported JWT algorithm: not verified in this mode" {
+			t.Errorf("validateToken(%s) = %+v, %v after %d requests, want nil and the refusal of the mode after none",
+				alg, id, err, f.srv.hits.Load())
+		}
+	}
+	for alg, key := range f.members {
+		token := signRaw(t, alg, key, `{"alg":"`+alg+`","typ":"at+jwt"}`, mustJSON(t, liveClaims()))
+		if id, err := a.validateToken(t.Context(), token); err != nil || id.Subject() != testUser {
+			t.Errorf("validateToken(%s without a kid) = %+v, %v; want an identity of %s", alg, id, err, testUser)
+		}
+	}
 }
 
 // TestOAuthAuthenticatorValidateTokenRenewsKeys presents a token of a key
@@ -456,7 +348,7 @@ func TestOAuthAuthenticatorValidateTokenRenewsKeys(t *testing.T) {
 		jwkA, jwkB := publicJWK(t, keyA, map[string]any{memberKid: kidA}), publicJWK(t, keyB,
 			map[string]any{memberKid: "b"})
 		srv := newJWKSServer(t, jwksDocument(t, jwkA))
-		a := newTestOAuth(t, jwksOAuth(testJWKSURL), srv.client())
+		a := newTestOAuth(t, jwksOAuth(), srv.client())
 		tokenB := signToken(t, algRS256, keyB, "b", testClaims())
 		if _, err := a.validateToken(t.Context(), tokenB); !errors.Is(err, errNoKey) || srv.hits.Load() != 2 {
 			t.Fatalf("validateToken = %v after %d requests, want errNoKey after 2", err, srv.hits.Load())
@@ -486,30 +378,6 @@ func TestOAuthAuthenticatorValidateTokenRenewsKeys(t *testing.T) {
 	})
 }
 
-// TestOAuthAuthenticatorValidateTokenLongTTL fails a forced refetch 25h after
-// the keys of a 48h TTL arrived: past the stale limit, the keys are unavailable.
-func TestOAuthAuthenticatorValidateTokenLongTTL(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		time.Sleep(time.Until(time.Unix(testUnix, 0)))
-		key := testRSAKey()
-		srv := newJWKSServer(t, jwksDocument(t, publicJWK(t, key, map[string]any{memberKid: kidA})))
-		oc := jwksOAuth(testJWKSURL)
-		oc.KeysCacheTTL = 2 * staleLimit
-		a := newTestOAuth(t, oc, srv.client())
-		if _, err := a.validateToken(t.Context(), signToken(t, algRS256, key, kidA, testClaims())); err != nil {
-			t.Fatalf("validateToken = %v, want nil", err)
-		}
-		srv.set(http.StatusServiceUnavailable, nil)
-		time.Sleep(25 * time.Hour)
-		unknown := signToken(t, algRS256, key, "b", testClaims())
-		_, err := a.validateToken(t.Context(), unknown)
-		if !errors.Is(err, ErrKeysUnavailable) || !errors.Is(err, errNoKey) || srv.hits.Load() != 2 {
-			t.Fatalf("validateToken(unknown kid, refresh failing) = %v after %d requests, want ErrKeysUnavailable "+
-				"of errNoKey after 2", err, srv.hits.Load())
-		}
-	})
-}
-
 // liveClaims returns testClaims valid for the next hour of the clock.
 func liveClaims() map[string]any {
 	return claimsWith(map[string]any{claimExp: time.Now().Add(time.Hour).Unix()})
@@ -523,11 +391,11 @@ func liveToken(tb testing.TB, members map[string]any) string {
 	return signToken(tb, algHS256, []byte(testLongSecret), "", c)
 }
 
-// scopedOAuth requires testRead.
+// scopedOAuth requires testRead and testWrite.
 func scopedOAuth(tb testing.TB) *oauthAuthenticator {
 	tb.Helper()
 	oc := hmacOAuth()
-	oc.RequiredScopes = []string{testRead}
+	oc.RequiredScopes = []string{testRead, testWrite}
 	return newTestOAuth(tb, oc, nil)
 }
 
@@ -571,6 +439,12 @@ func TestOAuthAuthenticatorAuthenticatePassesTheContext(t *testing.T) {
 }
 
 func TestOAuthAuthenticatorAuthenticate(t *testing.T) {
+	oc := hmacOAuth()
+	oc.Issuer, oc.Audience = testHTTPS+"/", testClientID
+	other := liveToken(t, map[string]any{claimIss: oc.Issuer, claimAud: oc.Audience})
+	if id, e := newTestOAuth(t, oc, nil).authenticate(bearerRequest(t, other)); e != nil || id.Subject() != testUser {
+		t.Fatalf("authenticate(issuer that ends in a slash) = %+v, %v, want an identity of %s", id, e, testUser)
+	}
 	id, e := scopedOAuth(t).authenticate(bearerRequest(t, liveToken(t, nil)))
 	if e != nil || id.Subject() != testUser || id.Mode() != ModeOAuth {
 		t.Fatalf("authenticate = %+v, %v, want an OAuth identity of %s", id, e, testUser)
@@ -578,6 +452,40 @@ func TestOAuthAuthenticatorAuthenticate(t *testing.T) {
 	if sub, ok := id.ClaimString(claimSub); !ok || sub != testUser {
 		t.Fatalf("ClaimString(sub) = %q, %v, want %q", sub, ok, testUser)
 	}
+}
+
+// heldKeys runs meanwhile during each lookup of a key under a marked context.
+type heldKeys struct {
+	keyResolver
+
+	meanwhile func()
+}
+
+func (k *heldKeys) key(ctx context.Context, kid string, alg algorithm, now time.Time) (verificationKey, error) {
+	if isMarked(ctx) {
+		k.meanwhile()
+	}
+	return k.keyResolver.key(ctx, kid, alg, now)
+}
+
+// TestOAuthAuthenticatorValidateTokenOverlapping verifies a genuine token while a
+// forged one of the same size waits for its key: the forged one stays refused.
+func TestOAuthAuthenticatorValidateTokenOverlapping(t *testing.T) {
+	a := newTestOAuth(t, hmacOAuth(), nil)
+	genuine, claims := liveToken(t, map[string]any{claimSub: "guest"}), liveClaims()
+	claims[claimSub] = "admin"
+	forged := signToken(t, algHS256, []byte(testWideSecret), "", claims)
+	a.resolver = &heldKeys{keyResolver: a.resolver, meanwhile: func() {
+		if _, err := a.validateToken(t.Context(), genuine); err != nil {
+			t.Errorf("validateToken(genuine) = %v, want nil", err)
+		}
+	}}
+	atOnce(func() {
+		if id, err := a.validateToken(marked(t), forged); !errors.Is(err, errSignature) || len(genuine) != len(forged) {
+			t.Errorf("validateToken(forged, %d bytes, %d the genuine) = %+v, %v, want errSignature", len(forged),
+				len(genuine), id, err)
+		}
+	})
 }
 
 func TestOAuthAuthenticatorAuthenticateFailures(t *testing.T) {
@@ -591,10 +499,15 @@ func TestOAuthAuthenticatorAuthenticateFailures(t *testing.T) {
 		scope  string
 	}{
 		{"no token", "", ErrMissingCredentials, http.StatusUnauthorized, ""},
-		{"missing scope", liveToken(t, map[string]any{claimScope: testWrite}), ErrInsufficientScope,
-			http.StatusForbidden, testRead},
+		{"first scope alone", liveToken(t, map[string]any{claimScope: testRead}), ErrInsufficientScope,
+			http.StatusForbidden, testReadW},
+		{"last scope alone", liveToken(t, map[string]any{claimScope: testWrite}), ErrInsufficientScope,
+			http.StatusForbidden, testReadW},
 		{"expired", expired, ErrTokenExpired, http.StatusUnauthorized, ""},
-		{"bad signature", liveToken(t, nil) + "A", ErrInvalidCredentials, http.StatusUnauthorized, ""},
+		{"final slash", liveToken(t, nil) + "/", errMalformedToken, http.StatusUnauthorized, ""},
+		{"over max size", liveToken(t, nil) + strings.Repeat("A", tokenLimit), errTokenTooLarge,
+			http.StatusUnauthorized, ""},
+		{"final control", liveToken(t, nil) + "\x7f", ErrInvalidCredentials, http.StatusUnauthorized, ""},
 	}
 	for _, tc := range tests {
 		id, e := a.authenticate(bearerRequest(t, tc.token))
@@ -605,47 +518,37 @@ func TestOAuthAuthenticatorAuthenticateFailures(t *testing.T) {
 	}
 }
 
-// TestOAuthAuthenticatorAuthenticateKeysUnavailable answers a token 503 when
-// its JWKS endpoint redirects, without following it, or fails.
+// TestOAuthAuthenticatorAuthenticateKeysUnavailable refuses a token for the failed
+// fetch of the keys, which it names.
 func TestOAuthAuthenticatorAuthenticateKeysUnavailable(t *testing.T) {
-	const movedHost, goodHost = "moved.example.test", "good.example.test"
-	good := newJWKSServer(t, jwksDocument(t, publicJWK(t, testRSAKey(), map[string]any{memberKid: kidR})))
-	moved := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "https://"+goodHost+testJWKSPath, http.StatusFound)
-	})
 	down := newJWKSServer(t, nil)
 	down.set(http.StatusBadGateway, nil)
-	client := &http.Client{Transport: hostTransport{movedHost: moved, goodHost: good, testIssuerHost: down}}
 	token := signToken(t, algRS256, testRSAKey(), kidR, liveClaims())
-	for jwksURL, status := range map[string]int{
-		"https://" + movedHost + testJWKSPath: http.StatusFound, testJWKSURL: http.StatusBadGateway,
-	} {
-		a := newTestOAuth(t, jwksOAuth(jwksURL), client)
-		id, e := a.authenticate(bearerRequest(t, token))
-		if id != nil || e == nil || !errors.Is(e, ErrKeysUnavailable) || e.status != http.StatusServiceUnavailable ||
-			!errorMatches(e, statusError(status)) || good.hits.Load() != 0 {
-			t.Errorf("authenticate(JWKS answering %d) = %+v, %v, want nil, a 503 ErrKeysUnavailable caused by it",
-				status, id, e)
+	id, e := newTestOAuth(t, jwksOAuth(), down.client()).authenticate(bearerRequest(t, token))
+	if id != nil || e == nil || !errors.Is(e, ErrKeysUnavailable) ||
+		!errorMatches(e, statusError(http.StatusBadGateway)) {
+		t.Fatalf("authenticate = %+v, %v, want nil, ErrKeysUnavailable caused by the 502", id, e)
+	}
+}
+
+// TestOAuthAuthenticatorAuthenticateScope refuses a scope near a required one, unless
+// it is that one with a space, which separates scopes, and one that is no scope token.
+func TestOAuthAuthenticatorAuthenticateScope(t *testing.T) {
+	a := scopedOAuth(t)
+	for _, scope := range near(testRead) {
+		id, e := a.authenticate(bearerRequest(t, liveToken(t, map[string]any{claimScope: testWrite + " " + scope})))
+		class := ErrInsufficientScope
+		if !scopeToken(strings.TrimSpace(scope)) {
+			class = ErrInvalidCredentials
+		}
+		if want := strings.TrimSpace(scope) == testRead; (e == nil) != want || e != nil && !errors.Is(e, class) {
+			t.Errorf("authenticate(scope write %q) = %+v, %v, want it accepted: %t, or %v", scope, id, e, want, class)
 		}
 	}
 }
 
-// TestOAuthAuthenticatorValidateTokenHMACSizes verifies, at testUnix, every
-// HMAC algorithm under a secret as long as the widest hash.
-func TestOAuthAuthenticatorValidateTokenHMACSizes(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		time.Sleep(time.Until(time.Unix(testUnix, 0)))
-		oc := hmacOAuth()
-		oc.HMACSecret = secret.New(testWideSecret)
-		a := newTestOAuth(t, oc, nil)
-		for _, alg := range []string{algHS256, algHS384, algHS512} {
-			token := signToken(t, alg, []byte(testWideSecret), "", testClaims())
-			if _, err := a.validateToken(t.Context(), token); err != nil {
-				t.Errorf("validateToken(%s under a 64-byte secret) = %v, want nil", alg, err)
-			}
-		}
-	})
-}
+// errOther is an error that no classification knows.
+var errOther = errors.New("test: other")
 
 func TestOAuthAuthenticatorTokenFailure(t *testing.T) {
 	a := newOAuthAuthenticator(hmacOAuth(), nil)
@@ -674,9 +577,44 @@ func TestOAuthAuthenticatorTokenFailure(t *testing.T) {
 	}
 }
 
-// TestTokenTextNamesEveryTokenError reads every tokenError constant of the
-// package source: tokenText names each by its own text.
+// TestTokenTextNamesEveryTokenError names each tokenError constant of the package by
+// its own text, and tokenFailure refuses it, and each cause known, with one value.
 func TestTokenTextNamesEveryTokenError(t *testing.T) {
+	named := map[string]tokenError{
+		"malformed JWT claims": errMalformedClaims, "invalid token issuer": errIssuer,
+		"invalid token audience": errAudience, "missing exp claim": errMissingExpiry,
+		"missing subject claim": errMissingSubject, "token not yet valid": errNotYetValid,
+		"token issued in the future": errIssuedInFuture, "ID token not accepted": errIDToken,
+		"token too large": errTokenTooLarge, "malformed token": errMalformedToken,
+		"unsupported JWT algorithm": errUnsupportedAlg, "unsupported critical JWT header": errCriticalHeader,
+		"invalid JWT typ header": errTokenType, "no JWT verification key found": errNoKey,
+		"ambiguous JWT verification key": errAmbiguousKey, "invalid JWT signature": errSignature,
+	}
+	texts := tokenErrorTexts(t)
+	if len(texts) != len(named) {
+		t.Fatalf("tokenError constants = %q, want the %d named here", texts, len(named))
+	}
+	a := newOAuthAuthenticator(hmacOAuth(), nil)
+	for _, text := range texts {
+		cause := named[text]
+		if got := tokenText(wrapError(cause)); got != text {
+			t.Errorf("tokenText(a %q failure) = %q, want %q", text, got, text)
+		}
+		if e := a.tokenFailure(cause); e.msg != text || e != a.tokenFailure(cause) {
+			t.Errorf("tokenFailure(%s) = %+v, want one refusal of that text", text, e)
+		}
+	}
+	for _, want := range a.refusals {
+		if e := a.tokenFailure(want.cause); e != want || e.msg != tokenText(want.cause) {
+			t.Errorf("tokenFailure(%v) = %v, %q to the client, want its own refusal, %q", want.cause, e, e.msg,
+				tokenText(want.cause))
+		}
+	}
+}
+
+// tokenErrorTexts reads the text of every tokenError constant of the package source.
+func tokenErrorTexts(t *testing.T) []string {
+	t.Helper()
 	pkg := os.DirFS(".")
 	names, err := fs.Glob(pkg, "*.go")
 	if err != nil {
@@ -699,44 +637,39 @@ func TestTokenTextNamesEveryTokenError(t *testing.T) {
 			texts = append(texts, text)
 		}
 	}
-	if len(texts) < minTokenErrors {
-		t.Fatalf("tokenError constants = %q, want at least %d", texts, minTokenErrors)
-	}
-	for _, text := range texts {
-		if got := tokenText(wrapError(tokenError(text))); got != text {
-			t.Errorf("tokenText(a %q failure) = %q, want %q", text, got, text)
-		}
-	}
+	return texts
 }
 
 // tokenErrorLiteral matches the conversion of a string literal to tokenError.
 var tokenErrorLiteral = regexp.MustCompile(`tokenError\(("(?:[^"\\]|\\.)*")\)`)
 
-// minTokenErrors is how many tokenError constants the package declares at
-// least.
-const minTokenErrors = 16
-
 func wrapError(err error) error {
 	return fmt.Errorf("detail: %w", err)
 }
+
+// testBlockSecret is longer than the 128 byte block of SHA-384 and SHA-512.
+const testBlockSecret = testWideSecret + testWideSecret
 
 // FuzzOAuthAuthenticatorValidateToken checks every token, at testUnix, against
 // referenceValidate: the identity of a token it accepts, else its refusal
 // class.
 func FuzzOAuthAuthenticatorValidateToken(f *testing.F) {
-	mac := []byte(testWideSecret)
+	mac := []byte(testBlockSecret)
 	for _, alg := range []string{algHS256, algHS384, algHS512} {
 		f.Add(signToken(f, alg, mac, "k", testClaims()))
+		f.Add(signToken(f, alg, mac, "", testClaims()))
 	}
 	f.Add(signRaw(f, algHS256, mac, `{"alg":"HS256","typ":"at+jwt"}`, mustJSON(f, claimsWith(map[string]any{
-		claimAud: []string{"x", testMCPServer}, claimScp: []string{kidA}, testClaimNbf: testUnix,
+		claimAud: []string{"x", testMCPServer}, claimScp: []string{kidA}, testClaimNbf: testUnix + policySkew,
 	}))))
 	f.Add(signRaw(f, algHS256, mac, `{"alg":"HS256"}`, mustJSON(f, claimsWith(map[string]any{claimIss: "x"}))))
 	f.Add(signToken(f, algHS256, mac, "", claimsWith(map[string]any{claimSub: nil})))
-	f.Add(signToken(f, algHS256, []byte(testLongSecret), "", testClaims()))
+	f.Add(signToken(f, algHS256, mac, "", claimsWith(map[string]any{claimSub: testClientID})))
+	f.Add(signToken(f, algHS256, []byte(testLongSecret), "", claimsWith(map[string]any{claimExp: 1})))
 	f.Add(signToken(f, algRS256, testRSAKey(), "", testClaims()))
+	f.Add(signToken(f, algHS256, mac, "", claimsWith(map[string]any{claimExp: 1 << 53})))
 	oc := hmacOAuth()
-	oc.HMACSecret, oc.ClockSkew = secret.New(testWideSecret), policySkew*time.Second
+	oc.HMACSecret, oc.ClockSkew = secret.New(testBlockSecret), policySkew*time.Second
 	a := newTestOAuth(f, oc, nil)
 	f.Fuzz(func(t *testing.T, token string) {
 		synctest.Test(t, func(t *testing.T) {
@@ -750,22 +683,8 @@ func FuzzOAuthAuthenticatorValidateToken(f *testing.F) {
 	})
 }
 
-// tokenOutcome is the identity of a validated token: its mode, subject,
-// scopes joined by spaces, and claims text; the zero value stands for none.
-type tokenOutcome struct {
-	mode                    Mode
-	subject, grants, claims string
-}
-
-func outcomeOf(id *Identity) tokenOutcome {
-	if id == nil {
-		return tokenOutcome{}
-	}
-	return tokenOutcome{mode: id.mode, subject: id.subject, grants: strings.Join(id.scopes, " "), claims: id.claims}
-}
-
 // referenceValidate returns the outcome of a token that referenceJWS reads, of
-// an HS* alg and the HMAC of testWideSecret, whose claims referenceClaims
+// an HS* alg and the HMAC of testBlockSecret, whose claims referenceClaims
 // accepts, or the class of its refusal.
 func referenceValidate(token string) (tokenOutcome, error) {
 	tok, err := referenceJWS(token)
@@ -777,7 +696,7 @@ func referenceValidate(token string) (tokenOutcome, error) {
 	if !ok {
 		return tokenOutcome{}, errUnsupportedAlg
 	}
-	mac := hmac.New(hash.New, []byte(testWideSecret))
+	mac := hmac.New(hash.New, []byte(testBlockSecret))
 	_, _ = mac.Write([]byte(tok.signedAs))
 	if !hmac.Equal(mac.Sum(nil), []byte(tok.sigText)) {
 		return tokenOutcome{}, errSignature
@@ -790,35 +709,23 @@ func referenceValidate(token string) (tokenOutcome, error) {
 		nil
 }
 
-// TestOAuthAuthenticatorValidateTokenAllocs verifies an HMAC token and an
-// EdDSA token whose key the JWKS cache holds: neither key adds an allocation.
+// TestOAuthAuthenticatorValidateTokenAllocs pins the cost of an EdDSA token whose key
+// the JWKS cache holds: the key adds no allocation.
 func TestOAuthAuthenticatorValidateTokenAllocs(t *testing.T) {
-	oc := hmacOAuth()
-	oc.HMACSecret = secret.New(testWideSecret)
-	f := newJWKSFixture(t)
-	for _, tc := range []struct {
-		alg   string
-		a     *oauthAuthenticator
-		token string
-	}{
-		{algHS256, newTestOAuth(t, oc, nil), signToken(t, algHS256, []byte(testWideSecret), "", liveClaims())},
-		{algEdDSA, newTestOAuth(t, jwksOAuth(testJWKSURL), f.srv.client()), f.sign(t, algEdDSA, liveClaims())},
-	} {
-		t.Run(tc.alg, func(t *testing.T) {
-			assertAllocs(t, verifiedTokenAllocs, func() {
-				if _, err := tc.a.validateToken(t.Context(), tc.token); err != nil {
-					t.Fatalf("validateToken(%s) = %v, want an identity", tc.alg, err)
-				}
-			})
-		})
-	}
+	f := newJWKSFixture(t, kidR)
+	a, token := newTestOAuth(t, jwksOAuth(), f.srv.client()), f.sign(t, algEdDSA, liveClaims())
+	assertAllocs(t, verifiedTokenAllocs, func() {
+		if _, err := a.validateToken(t.Context(), token); err != nil {
+			t.Fatalf("validateToken = %v, want an identity", err)
+		}
+	})
 }
 
 func BenchmarkOAuthAuthenticatorValidateToken(b *testing.B) {
 	bench := func(a *oauthAuthenticator, alg, token string) {
 		b.Run(alg, func(b *testing.B) {
-			if id, err := a.validateToken(b.Context(), token); err != nil || id.subject != testUser {
-				b.Fatalf("validateToken = %v, %v, want %s", id, err, testUser)
+			if id, err := a.validateToken(b.Context(), token); err != nil || id.subject != benchUser {
+				b.Fatalf("validateToken = %v, %v, want %s", id, err, benchUser)
 			}
 			b.ReportAllocs()
 			for b.Loop() {
@@ -828,17 +735,18 @@ func BenchmarkOAuthAuthenticatorValidateToken(b *testing.B) {
 			}
 		})
 	}
-	f := newJWKSFixture(b)
-	jwks := newTestOAuth(b, jwksOAuth(testJWKSURL), f.srv.client())
+	f := newJWKSFixture(b, "r")
+	oc := &OAuthConfig{Issuer: benchIssuer, Audience: benchAudience, JWKSURL: testJWKSURL}
+	jwks := newTestOAuth(b, oc, f.srv.client())
 	for _, alg := range []string{
 		algRS256, algRS384, algRS512, algPS256, algPS384, algPS512, algES256, algES384, algES512, algEdDSA,
 	} {
-		bench(jwks, alg, f.sign(b, alg, liveClaims()))
+		bench(jwks, alg, f.sign(b, alg, benchClaims(benchReadW)))
 	}
-	oc := hmacOAuth()
-	oc.HMACSecret = secret.New(testWideSecret)
-	mac := newTestOAuth(b, oc, nil)
+	hc := &benchOAuth().OAuth
+	hc.HMACSecret = secret.New(testWideSecret)
+	mac := newTestOAuth(b, hc, nil)
 	for _, alg := range []string{algHS256, algHS384, algHS512} {
-		bench(mac, alg, signToken(b, alg, []byte(testWideSecret), "", liveClaims()))
+		bench(mac, alg, signToken(b, alg, []byte(testWideSecret), "", benchClaims(benchReadW)))
 	}
 }

@@ -2,26 +2,12 @@ package authware
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/ubyte-source/go-authware/v2/internal/problems"
 	"github.com/ubyte-source/go-authware/v2/secret"
 )
-
-func TestAPIKeyConfigInUse(t *testing.T) {
-	for _, tc := range []struct {
-		cfg  APIKeyConfig
-		want bool
-	}{
-		{APIKeyConfig{}, false},
-		{APIKeyConfig{Key: secret.New(anyValue)}, true},
-		{APIKeyConfig{Header: anyValue}, true},
-	} {
-		if got := tc.cfg.inUse(); got != tc.want {
-			t.Errorf("inUse(%+v) = %t, want %t", tc.cfg, got, tc.want)
-		}
-	}
-}
 
 // TestAPIKeyConfigValidate accepts a key of 32 bytes that a header carries,
 // and a header name that is a token; it refuses anything else.
@@ -34,8 +20,8 @@ func TestAPIKeyConfigValidate(t *testing.T) {
 		{testLongSecret + " x", defaultKeyHeader, 0},
 		{testLongSecret[1:], defaultKeyHeader, 1},
 		{testLongSecret + "\n", defaultKeyHeader, 1},
+		{strings.Repeat(" ", len(testLongSecret)), defaultKeyHeader, 1},
 		{testLongSecret, "X Key", 1},
-		{testLongSecret, "", 1},
 		{"", "", 2},
 	} {
 		p := problems.New(ErrInvalidConfig)

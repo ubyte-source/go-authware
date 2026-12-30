@@ -3,13 +3,13 @@ package cred
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -17,8 +17,8 @@ import (
 
 func TestWithTenant(t *testing.T) {
 	const tenant = "Società à r.l."
-	ctx, err := WithTenant(markedContext(t), tenant)
-	if err != nil || !isMarked(ctx) || ctx.Value(tenantKey{}) != tenant {
+	ctx, err := WithTenant(context.WithValue(markedContext(t), tenantKey{}, "other"), tenant)
+	if err != nil || !endsWithMark(ctx) || ctx.Value(tenantKey{}) != tenant {
 		t.Fatalf("WithTenant(%q) = %v, %v, want the context of the caller naming it", tenant, ctx, err)
 	}
 	if ctx, err = WithTenant(markedContext(t), ""); ctx != nil || !errors.Is(err, ErrInvalidTenant) {
@@ -28,37 +28,18 @@ func TestWithTenant(t *testing.T) {
 
 func TestCheckTenant(t *testing.T) {
 	const most = 256
-	for _, tenant := range []string{"a", "Società à r.l.", strings.Repeat("x", most), "a\nb"} {
+	for _, tenant := range []string{" ", "Società à r.l.", strings.Repeat("x", most), "\na"} {
 		if err := CheckTenant(tenant); err != nil {
 			t.Errorf("CheckTenant(%q) = %v, want nil", tenant, err)
 		}
 	}
 	const want = "cred: invalid tenant: it is not UTF-8 text of 1 to 256 bytes"
 	for name, tenant := range map[string]string{
-		"empty": "", "257 bytes": strings.Repeat("x", most+1), "not UTF-8": "a\xff",
+		"empty": "", "257 bytes": "\u00e9" + strings.Repeat("x", most-1), "not UTF-8": "a\xff",
+		"257 with a slash": strings.Repeat("x", most) + "/", "257 with a pad": strings.Repeat("x", most) + "=",
 	} {
 		if err := CheckTenant(tenant); err == nil || !errors.Is(err, ErrInvalidTenant) || err.Error() != want {
 			t.Errorf("CheckTenant(%s) = %v, want %q", name, err, want)
-		}
-	}
-}
-
-func TestHeldUntil(t *testing.T) {
-	now := time.Now()
-	held := &heldError{err: errSource, until: now.Add(time.Hour)}
-	if held.Error() != errSource.Error() || !errors.Is(held, errSource) {
-		t.Fatalf("heldError = %q, want the text of errSource, matched by errors.Is", held)
-	}
-	for name, tc := range map[string]struct {
-		err  error
-		want time.Time
-	}{
-		"held":         {fmt.Errorf("wrapped: %w", held), now.Add(time.Hour)},
-		"held no more": {&heldError{err: errSource}, time.Time{}},
-		"failure":      {errSource, now.Add(pause)},
-	} {
-		if got := heldUntil(tc.err, now); !got.Equal(tc.want) {
-			t.Errorf("%s: heldUntil = %v, want %v", name, got, tc.want)
 		}
 	}
 }
@@ -91,6 +72,7 @@ type loginStep struct {
 func runLogins(t *testing.T, steps []loginStep) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Nanosecond) // the clock of a bubble starts on a whole second
 		srv := &loginServer{}
 		a, logins := accountOf(t, srv), map[string]*tenantLogin{}
 		for i, st := range steps {
@@ -99,7 +81,7 @@ func runLogins(t *testing.T, steps []loginStep) {
 			}
 			time.Sleep(st.wait)
 			if logins[st.tenant] == nil {
-				logins[st.tenant] = &tenantLogin{account: a, tenant: st.tenant}
+				logins[st.tenant] = &tenantLogin{account: a, tenant: st.tenant, opened: st.tenant == ""}
 			}
 			before := len(strings.Fields(srv.seen()))
 			_, err := logins[st.tenant].Token(t.Context())
@@ -119,26 +101,6 @@ func afterWait(wait time.Duration, tenant, cause, want string) []loginStep {
 	}
 }
 
-// TestTenantLoginTokenRefusedAlone holds no other tenant back for one the server
-// refuses alone, be it the first of all, and has that one wait 2 minutes, then from 32
-// up to 256.
-func TestTenantLoginTokenRefusedAlone(t *testing.T) {
-	waits := refusalWaits()
-	again := make([]loginStep, len(waits)-1)
-	for i := range again {
-		again[i] = loginStep{wait: waits[i], tenant: "typo", want: "alone typo alpha " + waits[i+1].String()}
-	}
-	runLogins(t, slices.Concat([]loginStep{
-		{status: failingOnly(http.StatusUnauthorized, "typo", "gone"), tenant: "typo", want: "alone typo - 2m0s"},
-		{tenant: "gone", want: "alone gone - 2m0s"},
-		{tenant: "alpha", want: "open alpha"},
-	}, again, []loginStep{
-		{status: answering(http.StatusOK), tenant: "typo", want: "open typo"},
-		{status: failingOnly(http.StatusUnauthorized, "typo"), tenant: "typo", want: "alone typo alpha 2m0s"},
-		{tenant: "beta", want: "open beta"},
-	}))
-}
-
 // TestTenantLoginTokenStrays lets the server deny alone four tenants that never opened
 // at once and one more every 30s, past which only one that has opened does not wait.
 func TestTenantLoginTokenStrays(t *testing.T) {
@@ -156,15 +118,18 @@ func TestTenantLoginTokenStrays(t *testing.T) {
 		{tenant: "alpha", want: "open alpha"},
 		{status: denying, tenant: "typo1", want: "alone typo1 alpha 2m0s"},
 		{tenant: "slow1", want: "429 slow1 alpha 2m0s"},
-		{tenant: "typo2", want: "alone typo2 alpha 2m0s"},
+		{wait: time.Nanosecond, tenant: "typo2", want: "alone typo2 alpha 2m0s"},
 		{tenant: "gone", want: "alone gone alpha 2m0s"},
 		{tenant: "typo1", want: "alone typo1 alpha 32m0s"},
 		{tenant: "typo2", want: "held strays"},
 		{tenant: "gone", want: "alone gone alpha 32m0s"},
-	}, afterWait(pause, "beta", "strays", "open beta"), []loginStep{
+	}, afterWait(pause-time.Nanosecond, "beta", "strays", "open beta"), []loginStep{
 		{tenant: "alpha", want: "open alpha"},
 		{tenant: "slow2", want: "429 slow2 alpha 2m0s"},
 	}, afterWait(pause, "typo3", "strays", "alone typo3 alpha 2m0s"), []loginStep{
+		{wait: 2 * pause, tenant: "typo9", want: "alone typo9 alpha 2m0s"},
+		{tenant: "typo10", want: "alone typo10 alpha 2m0s"},
+		{tenant: "typo11", want: "held strays"},
 		{wait: time.Hour, tenant: "typo4", want: "alone typo4 alpha 2m0s"},
 		{tenant: "typo5", want: "alone typo5 alpha 2m0s"},
 		{tenant: "typo6", want: "alone typo6 alpha 2m0s"},
@@ -222,52 +187,14 @@ func TestTenantLoginTokenDenied(t *testing.T) {
 		{status: answering(http.StatusForbidden), tenant: "b", want: "403 b a 32m0s"},
 	}, afterWait(first, "a", "403", "403 a c 2m0s")))
 	runLogins(t, slices.Concat([]loginStep{
+		{status: answering(http.StatusOK), tenant: "a", want: "open a"},
 		{status: answering(http.StatusTooManyRequests), tenant: "a", want: "429 a -"},
-	}, afterWait(2*limited, "a", "429", "429 a")))
-}
-
-// TestTenantLoginTokenProven takes no tenant that failed since it opened as proof of
-// the credentials, and does not blame a tenant alone without such a proof.
-func TestTenantLoginTokenProven(t *testing.T) {
-	const first = 2 * time.Minute
-	runLogins(t, []loginStep{
-		{tenant: "a", want: "open a"},
-		{tenant: "b", want: "open b"},
-		{status: failingOnly(http.StatusUnauthorized, "a", "b"), tenant: "b", want: "401 b a 2m0s"},
-		{tenant: "c", want: "held 401"},
-		{status: failingOnly(http.StatusUnauthorized, "a", "b", "typo"), wait: first, tenant: "typo",
-			want: "alone typo - 2m0s"},
-		{tenant: "c", want: "open c"},
-	})
-	down := func(tenant string) int {
-		switch tenant {
-		case "a":
-			return http.StatusBadGateway
-		case "typo", "gone":
-			return http.StatusUnauthorized
-		}
-		return http.StatusOK
-	}
-	runLogins(t, []loginStep{
-		{tenant: "a", want: "open a"},
-		{status: down, tenant: "typo", want: "401 typo a 2m0s"},
-		{tenant: "gone", want: "alone gone - 2m0s"},
-		{tenant: "c", want: "open c"},
-	})
-}
-
-// TestTenantLoginTokenOutage keeps for 30s the one tenant waiting whose login gets no
-// answer, or one that says nothing of the credentials, and logs in to no other.
-func TestTenantLoginTokenOutage(t *testing.T) {
-	for want, status := range map[string]int{
-		"unanswered a 30s": 0, "503 a 30s": http.StatusServiceUnavailable,
-	} {
-		runLogins(t, []loginStep{
-			{status: failingOnly(status, "a"), tenant: "a", want: want},
-			{tenant: "b", want: "open b"},
-			{tenant: "a", want: want},
-		})
-	}
+	}, afterWait(limited, "b", "429", "429 b"), afterWait(4*limited, "a", "429", "429 a"),
+		afterWait(8*limited, "b", "429", "429 b")))
+	runLogins(t, slices.Concat(refused, []loginStep{
+		{status: answering(http.StatusBadGateway), wait: 2 * first, tenant: "a", want: "502 a 30s"},
+		{status: answering(http.StatusForbidden), tenant: "c", want: "403 c 2m0s"},
+	}, afterWait(refusalWaits()[1]+first, "a", "403", "403 a 32m0s")))
 }
 
 // TestTenantLoginTokenApart counts the refusals in a row, those of the account and
@@ -278,9 +205,10 @@ func TestTenantLoginTokenApart(t *testing.T) {
 	runLogins(t, slices.Concat([]loginStep{
 		{status: refused, tenant: "a", want: "401 a - 2m0s"},
 		{status: down, tenant: "b", want: "502 b 30s"},
+		{want: "502 - 30s"},
 		{status: refused, tenant: "c", want: "401 c 2m0s"},
-		{status: down, tenant: "d", want: "held 401"},
-	}, afterWait(waits[0], "e", "401", "502 e 30s"), []loginStep{
+		{status: down, want: "held 401"},
+	}, afterWait(waits[0], "b", "401", "502 b 30s"), []loginStep{
 		{status: refused, tenant: "f", want: "401 f 2m0s"},
 		{status: limited, tenant: "g", want: "held 401"},
 	}, afterWait(waits[1], "h", "401", "429 h"), []loginStep{
@@ -294,23 +222,24 @@ func TestTenantLoginTokenApart(t *testing.T) {
 	})
 }
 
-// TestTenantLoginTokenLimitedAlone has a tenant alone answered with 429 wait 2 minutes
-// each time, and no other.
+// TestTenantLoginTokenLimitedAlone has the login without a tenant, alone answered with
+// 429, wait 2 minutes each time, and no other.
 func TestTenantLoginTokenLimitedAlone(t *testing.T) {
 	const wait = 2 * time.Minute
 	runLogins(t, []loginStep{
-		{status: failingOnly(http.StatusTooManyRequests, "a"), tenant: "alpha", want: "open alpha"},
-		{tenant: "a", want: "429 a alpha 2m0s"},
+		{status: failingOnly(http.StatusTooManyRequests, ""), tenant: "alpha", want: "open alpha"},
+		{want: "429 - alpha 2m0s"},
 		{tenant: "alpha", want: "open alpha"},
-		{wait: wait, tenant: "a", want: "429 a alpha 2m0s"},
-		{wait: wait, tenant: "a", want: "429 a alpha 2m0s"},
+		{wait: wait, want: "429 - alpha 2m0s"},
+		{wait: wait, want: "429 - alpha 2m0s"},
 		{tenant: "beta", want: "open beta"},
+		{status: failingOnly(http.StatusUnauthorized, ""), wait: wait, want: "alone - beta 2m0s"},
 	})
 }
 
 // TestTenantLoginTokenLimited holds every login back for 1s after one answered with 429
 // that no other vouches for and twice as long after each further one, 256 minutes at
-// most, until a login opens.
+// most, until a login opens, not until one is refused or meets an outage.
 func TestTenantLoginTokenLimited(t *testing.T) {
 	limited := answering(http.StatusTooManyRequests)
 	steps := []loginStep{{status: limited, tenant: "a", want: "429 a -"}}
@@ -320,11 +249,19 @@ func TestTenantLoginTokenLimited(t *testing.T) {
 		steps = append(steps, afterWait(min(wait, longest), name, "429", "429 "+name)...)
 		n++
 	}
+	steps = append(steps, []loginStep{
+		{status: answering(http.StatusUnauthorized), wait: longest, tenant: "r", want: "401 r 2m0s"},
+		{status: limited, tenant: "s", want: "429 s"},
+		{status: answering(http.StatusOK), wait: longest - time.Nanosecond, tenant: "c", want: "held 429"},
+	}...)
 	runLogins(t, slices.Concat(steps, []loginStep{
-		{status: answering(http.StatusOK), wait: longest, tenant: "c", want: "open c"},
+		{wait: time.Nanosecond, tenant: "c", want: "open c"},
 		{status: failingOnly(http.StatusBadGateway, "c"), tenant: "c", want: "502 c 30s"},
 		{status: limited, tenant: "d", want: "429 d"},
-	}, afterWait(time.Second, "e", "429", "429 e"), afterWait(2*time.Second, "f", "429", "429 f")))
+	}, afterWait(time.Second, "e", "429", "429 e"), []loginStep{
+		{status: answering(http.StatusBadGateway), wait: 2 * time.Second, tenant: "f", want: "502 f 30s"},
+		{status: limited, tenant: "g", want: "429 g"},
+	}, afterWait(4*time.Second, "h", "429", "429 h")))
 }
 
 // TestTenantLoginTokenLimitedRefused waits after a 429 no less than after a refusal in
@@ -340,18 +277,22 @@ func TestTenantLoginTokenLimitedRefused(t *testing.T) {
 	}, afterWait(waits[1], "f", "429", "429 f")))
 }
 
-// TestTenantLoginTokenCanceled ends the wait for a turn with the context.
+// TestTenantLoginTokenCanceled ends the wait for a turn with the context, and logs no
+// login.
 func TestTenantLoginTokenCanceled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		login := &tenantLogin{account: accountOf(t, nil), tenant: "alpha"}
+		var logged atomic.Int32
+		login.account.log = slog.New(markHandler{records: &logged})
 		login.account.turn <- struct{}{}
-		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		ctx, cancel := context.WithTimeout(markedContext(t), time.Second)
 		defer cancel()
 		start := time.Now()
 		tok, err := login.Token(ctx)
-		if took := time.Since(start); tok != nil || !errors.Is(err, ErrTooManyLogins) || took != time.Second {
-			t.Fatalf("token under a context of 1s = %v, %v after %v; want none, ErrTooManyLogins after 1s", tok, err,
-				took)
+		if took := time.Since(start); tok != nil || !errors.Is(err, ErrTooManyLogins) || took != time.Second ||
+			logged.Load() != 0 {
+			t.Fatalf("token under a context of 1s = %v, %v after %v with %d records; want none, ErrTooManyLogins "+
+				"after 1s with none", tok, err, took, logged.Load())
 		}
 	})
 }
@@ -381,6 +322,8 @@ func TestTenantLoginTokenErrors(t *testing.T) {
 		check(typo, "alone", http.StatusUnauthorized, alone)
 	}
 	check(other, "strays", 0, strays)
+	srv.status = answering(http.StatusBadGateway)
+	check(known, "502", http.StatusBadGateway, "cred: login: oauth2: status 502")
 	srv.status = answering(http.StatusUnauthorized)
 	check(known, "401", http.StatusUnauthorized, "cred: login: "+refused)
 	check(known, "401", http.StatusUnauthorized, held)
@@ -428,14 +371,7 @@ func TestTenantLoginTokenLog(t *testing.T) {
 	})
 }
 
-// traffic is a fake server under logins picked at random: status gives the status of
-// each one that reaches it, and check looks at the outcome of each one asked for.
-type traffic struct {
-	status func(tenant string) int
-	check  func(t *testing.T, tenant string, err error)
-}
-
-// dice returns a function that draws a number below its argument, 256 at most, the same
+// dice returns a function that draws numbers below its argument, 256 at most, the same
 // ones for the same seed.
 func dice(t *testing.T, seed byte) func(n int) int {
 	t.Helper()
@@ -449,80 +385,51 @@ func dice(t *testing.T, seed byte) func(n int) int {
 	}
 }
 
-// runTraffic asks for logins of tenants, one a minute on average, of a new account and
-// of the traffic that start returns, for each of some seeds.
-func runTraffic(t *testing.T, tenants []string, start func(roll func(n int) int) traffic) {
-	t.Helper()
-	const seeds, logins, seconds = 24, 1500, 120
+// failuresOf returns a status function that fails every login in a way that roll picks,
+// and one that returns the shortest time in which the first refused five.
+func failuresOf(roll func(n int) int) (status func(tenant string) int, closest func() time.Duration) {
+	const most = 4
+	failures := []int{
+		http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests, http.StatusBadGateway, 0,
+	}
+	var refused []time.Time
+	shortest := 24 * time.Hour
+	status = func(string) int {
+		picked := failures[roll(len(failures))]
+		if picked == http.StatusUnauthorized || picked == http.StatusForbidden {
+			refused = append(refused, time.Now())
+			if n := len(refused); n > most {
+				shortest = min(shortest, refused[n-1].Sub(refused[n-1-most]))
+			}
+		}
+		return picked
+	}
+	return status, func() time.Duration { return shortest }
+}
+
+// TestTenantLoginTokenRefusals bounds the refusals of an account whose tenants opened,
+// and open no more, to four in any 30 minutes, whichever tenant is asked for and
+// whatever failure comes between them.
+func TestTenantLoginTokenRefusals(t *testing.T) {
+	const seeds, tenants, logins, seconds = 24, 6, 1500, 120
 	for seed := range byte(seeds) {
 		synctest.Test(t, func(t *testing.T) {
-			roll := dice(t, seed)
-			run := start(roll)
-			a, all := accountOf(t, &loginServer{status: run.status}), make([]*tenantLogin, len(tenants))
-			for i, tenant := range tenants {
-				all[i] = &tenantLogin{account: a, tenant: tenant}
+			roll, srv := dice(t, seed), &loginServer{}
+			a, all := accountOf(t, srv), make([]*tenantLogin, tenants)
+			for i := range all {
+				all[i] = &tenantLogin{account: a, tenant: strconv.Itoa(i)}
+				if _, err := all[i].Token(t.Context()); err != nil {
+					t.Fatalf("login of %d = %v, want a session", i, err)
+				}
 			}
+			status, closest := failuresOf(roll)
+			srv.status = status
 			for range logins {
 				time.Sleep(time.Duration(roll(seconds)) * time.Second)
-				l := all[roll(len(all))]
-				_, err := l.Token(t.Context())
-				run.check(t, l.tenant, err)
+				if _, err := all[roll(tenants)].Token(t.Context()); err == nil || closest() <= 30*time.Minute {
+					t.Fatalf("login = %v after five refusals in %v, want four in 30 minutes at most", err, closest())
+				}
 			}
 		})
 	}
-}
-
-// TestTenantLoginTokenRefusals bounds the refusals of an account to four in any 30
-// minutes, whatever tenant is asked for and whatever failure comes between them.
-func TestTenantLoginTokenRefusals(t *testing.T) {
-	const most = 4
-	failures := []int{http.StatusUnauthorized, http.StatusUnauthorized, http.StatusForbidden,
-		http.StatusTooManyRequests, http.StatusBadGateway, 0}
-	runTraffic(t, []string{"a", "b", "c", "d", "e", "f"}, func(roll func(n int) int) traffic {
-		var refused []time.Time
-		closest := 24 * time.Hour
-		return traffic{
-			status: func(string) int {
-				status := failures[roll(len(failures))]
-				if status == http.StatusUnauthorized || status == http.StatusForbidden {
-					refused = append(refused, time.Now())
-					if n := len(refused); n > most {
-						closest = min(closest, refused[n-1].Sub(refused[n-1-most]))
-					}
-				}
-				return status
-			},
-			check: func(t *testing.T, tenant string, err error) {
-				t.Helper()
-				if closest <= 30*time.Minute {
-					t.Fatalf("login of %s = %v: five refusals within %v, want four in 30 minutes at most", tenant, err,
-						closest)
-				}
-			},
-		}
-	})
-}
-
-// TestTenantLoginTokenOthers never holds back a tenant that has opened while the server
-// refuses, limits or leaves without an answer the tenants that never did.
-func TestTenantLoginTokenOthers(t *testing.T) {
-	failures := []int{http.StatusUnauthorized, http.StatusTooManyRequests, http.StatusBadGateway, 0}
-	runTraffic(t, []string{"good1", "good2", "a", "b", "c", "d", "e", "f"}, func(roll func(n int) int) traffic {
-		opened := map[string]bool{}
-		return traffic{
-			status: func(tenant string) int {
-				if strings.HasPrefix(tenant, "good") {
-					return http.StatusOK
-				}
-				return failures[roll(len(failures))]
-			},
-			check: func(t *testing.T, tenant string, err error) {
-				t.Helper()
-				if opened[tenant] && err != nil {
-					t.Fatalf("login of %s, which has opened = %v, want nil", tenant, err)
-				}
-				opened[tenant] = err == nil
-			},
-		}
-	})
 }

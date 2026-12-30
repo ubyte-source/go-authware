@@ -3,12 +3,10 @@ package authware
 import (
 	"bytes"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"log"
-	"maps"
 	"os"
 	"reflect"
 	"regexp"
@@ -18,13 +16,17 @@ import (
 	"time"
 
 	"github.com/ubyte-source/go-authware/v2/internal/problems"
+	"github.com/ubyte-source/go-authware/v2/secret"
 )
 
 const (
 	wantEnvConfig = "ConfigFromEnv = %v, want a config"
 	envTestList   = "AUTH_TEST_LIST"
-	dnA           = "CN=a"
 )
+
+// oddText is a text that a trim, a change of case, a repair of its UTF-8, a dropped
+// control byte and a cut at 64 bytes all alter; a test ends it in "/" or in "=".
+const oddText = " \x01\xffOdd bytes, and more of them than the 64 that a cut might keep of a text"
 
 // clearAuthEnv unsets every AUTH_ variable for the duration of the test.
 func clearAuthEnv(t *testing.T) {
@@ -36,125 +38,138 @@ func clearAuthEnv(t *testing.T) {
 	}
 }
 
-// testPin is the SPKI pin fullEnv sets.
-func testPin() []byte { return bytes.Repeat([]byte{0xFB}, sha256.Size) }
-
-// fullEnv sets every variable ConfigFromEnv reads to a value it accepts.
-func fullEnv() map[string]string {
-	return map[string]string{
-		"AUTH_MODE": "oauth", "AUTH_REALM": "r", "AUTH_BEARER_TOKEN": "bt", "AUTH_APIKEY": "ak",
-		"AUTH_APIKEY_HEADER": "X-K", "AUTH_OAUTH_ISSUER": testIssuerURL, "AUTH_OAUTH_AUDIENCE": "aud",
-		"AUTH_OAUTH_JWKS_URL": testJWKSURL, "AUTH_OAUTH_HMAC_SECRET": "hs",
-		"AUTH_OAUTH_REQUIRED_SCOPES": " read , write ", "AUTH_OAUTH_REQUIRE_AT_JWT": "true",
-		"AUTH_OAUTH_CLOCK_SKEW": "1m", "AUTH_OAUTH_KEYS_CACHE_TTL": "2m", "AUTH_OAUTH_FETCH_TIMEOUT": "3s",
-		"AUTH_OAUTH_PUBLIC_URL": testHTTPS, "AUTH_OAUTH_TRUST_FORWARDED_PROTO": "1",
-		"AUTH_OAUTH_RESOURCE": "https://res", "AUTH_OAUTH_RESOURCE_NAME": "n",
-		"AUTH_OAUTH_RESOURCE_DOCUMENTATION": "https://doc", "AUTH_OAUTH_AUTHORIZATION_SERVERS": "https://a,https://b",
-		"AUTH_OAUTH_FACADE_CLIENT_ID": "cid", "AUTH_OAUTH_FACADE_CLIENT_SECRET": "cs",
-		"AUTH_OAUTH_FACADE_SCOPE_PREFIX": "api://p", "AUTH_OAUTH_FACADE_UPSTREAM_RESOURCE": "up",
-		"AUTH_MTLS_ALLOWED_SUBJECTS": "a; CN=admin,O=corp",
-		"AUTH_MTLS_SPKI_PINS":        base64.StdEncoding.EncodeToString(testPin()),
+// pinEncodings returns the encodings of the pins that fullEnv sets, one for each.
+func pinEncodings() []*base64.Encoding {
+	return []*base64.Encoding{
+		base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding,
 	}
+}
+
+// testPins are the SPKI pins fullEnv sets: each needs padding and has the characters in
+// which the standard alphabet and that of a URL differ.
+func testPins() [][]byte {
+	pins := make([][]byte, len(pinEncodings()))
+	for i := range pins {
+		pins[i] = bytes.Repeat([]byte{0xFB, 0xEF, 0xFF, byte(i)}, sha256.Size/4)
+	}
+	return pins
+}
+
+// envText returns the text that fullEnv gives the variable name.
+func envText(name string) string { return oddText + name + "/" }
+
+// fullEnv sets every variable ConfigFromEnv reads to a value it accepts, which for a
+// text is any one.
+func fullEnv() map[string]string {
+	encodings, pins := pinEncodings(), testPins()
+	encoded := make([]string, len(pins))
+	for i, pin := range pins {
+		encoded[i] = encodings[i].EncodeToString(pin)
+	}
+	env := map[string]string{
+		"AUTH_OAUTH_REQUIRED_SCOPES": " " + testRead + ` , \\ `, "AUTH_OAUTH_REQUIRE_AT_JWT": "true",
+		"AUTH_OAUTH_CLOCK_SKEW": "1m0.5s", "AUTH_OAUTH_KEYS_CACHE_TTL": "2m0.5s", "AUTH_OAUTH_FETCH_TIMEOUT": "300ms",
+		"AUTH_OAUTH_TRUST_FORWARDED_PROTO": "1", "AUTH_OAUTH_AUTHORIZATION_SERVERS": "a,b",
+		"AUTH_MTLS_ALLOWED_SUBJECTS": `a\;b\\; ` + testAdminDN, "AUTH_MTLS_SPKI_PINS": strings.Join(encoded, ", "),
+	}
+	for _, name := range []string{
+		"AUTH_MODE", "AUTH_REALM", "AUTH_BEARER_TOKEN", "AUTH_APIKEY", "AUTH_APIKEY_HEADER", "AUTH_OAUTH_ISSUER",
+		"AUTH_OAUTH_AUDIENCE", "AUTH_OAUTH_JWKS_URL", "AUTH_OAUTH_HMAC_SECRET", "AUTH_OAUTH_PUBLIC_URL",
+		"AUTH_OAUTH_RESOURCE", "AUTH_OAUTH_RESOURCE_NAME", "AUTH_OAUTH_RESOURCE_DOCUMENTATION",
+		"AUTH_OAUTH_FACADE_CLIENT_ID", "AUTH_OAUTH_FACADE_CLIENT_SECRET", "AUTH_OAUTH_FACADE_SCOPE_PREFIX",
+		"AUTH_OAUTH_FACADE_UPSTREAM_RESOURCE",
+	} {
+		env[name] = envText(name)
+	}
+	return env
 }
 
 func TestConfigFromEnv(t *testing.T) {
 	clearAuthEnv(t)
-	pin := testPin()
 	for k, v := range fullEnv() {
 		t.Setenv(k, v)
 	}
-	cfg, err := ConfigFromEnv("")
+	got, err := ConfigFromEnv("")
 	if err != nil {
 		t.Fatalf(wantEnvConfig, err)
 	}
-	o := cfg.OAuth
-	got := fmt.Sprint(cfg.Mode, cfg.Realm, cfg.Bearer.Token.Reveal(), cfg.APIKey.Key.Reveal(), cfg.APIKey.Header,
-		o.Issuer, o.Audience, o.JWKSURL, o.HMACSecret.Reveal(), o.RequiredScopes, o.RequireAccessTokenType,
-		o.ClockSkew, o.KeysCacheTTL, o.FetchTimeout, o.PublicURL, o.TrustForwardedProto, o.Resource,
-		o.Facade.ClientID, o.Facade.ClientSecret.Reveal(), o.Facade.ScopePrefix, o.Facade.UpstreamResource,
-		cfg.MTLS.AllowedSubjects)
-	want := fmt.Sprint(ModeOAuth, "r", "bt", "ak", "X-K", testIssuerURL, "aud", testJWKSURL, "hs",
-		[]string{testRead, testWrite}, true, time.Minute, 2*time.Minute, 3*time.Second, testHTTPS, true,
-		ResourceConfig{"https://res", "n", "https://doc", []string{"https://a", "https://b"}},
-		"cid", "cs", "api://p", "up", []string{"a", testAdminDN})
-	if got != want {
-		t.Fatalf("ConfigFromEnv = %s, want %s", got, want)
+	want := &Config{
+		Mode: Mode(envText("AUTH_MODE")), Realm: envText("AUTH_REALM"),
+		Bearer: BearerConfig{Token: secret.New(envText("AUTH_BEARER_TOKEN"))},
+		APIKey: APIKeyConfig{Key: secret.New(envText("AUTH_APIKEY")), Header: envText("AUTH_APIKEY_HEADER")},
+		MTLS:   MTLSConfig{AllowedSubjects: []string{`a\;b\\`, testAdminDN}, AllowedSPKIPins: testPins()},
+		OAuth: OAuthConfig{
+			Issuer: envText("AUTH_OAUTH_ISSUER"), Audience: envText("AUTH_OAUTH_AUDIENCE"),
+			JWKSURL: envText("AUTH_OAUTH_JWKS_URL"), HMACSecret: secret.New(envText("AUTH_OAUTH_HMAC_SECRET")),
+			RequiredScopes: []string{testRead, `\\`}, RequireAccessTokenType: true,
+			ClockSkew: time.Minute + time.Second/2, KeysCacheTTL: 2*time.Minute + time.Second/2,
+			FetchTimeout: 300 * time.Millisecond, PublicURL: envText("AUTH_OAUTH_PUBLIC_URL"),
+			TrustForwardedProto: true,
+			Resource: ResourceConfig{
+				Identifier: envText("AUTH_OAUTH_RESOURCE"), Name: envText("AUTH_OAUTH_RESOURCE_NAME"),
+				Documentation:        envText("AUTH_OAUTH_RESOURCE_DOCUMENTATION"),
+				AuthorizationServers: []string{"a", "b"},
+			},
+			Facade: FacadeConfig{
+				ClientID:         envText("AUTH_OAUTH_FACADE_CLIENT_ID"),
+				ClientSecret:     secret.New(envText("AUTH_OAUTH_FACADE_CLIENT_SECRET")),
+				ScopePrefix:      envText("AUTH_OAUTH_FACADE_SCOPE_PREFIX"),
+				UpstreamResource: envText("AUTH_OAUTH_FACADE_UPSTREAM_RESOURCE"),
+			},
+		},
 	}
-	if len(cfg.MTLS.AllowedSPKIPins) != 1 || !bytes.Equal(cfg.MTLS.AllowedSPKIPins[0], pin) {
-		t.Fatalf("pins = %x, want [%x]", cfg.MTLS.AllowedSPKIPins, pin)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ConfigFromEnv = %+v, want %+v", got, want)
 	}
 }
 
 func TestConfigFromEnvEmpty(t *testing.T) {
 	clearAuthEnv(t)
 	cfg, err := ConfigFromEnv("")
-	if err != nil || cfg.Mode != "" || cfg.OAuth.RequiredScopes != nil || len(cfg.MTLS.AllowedSPKIPins) != 0 {
-		t.Fatalf("ConfigFromEnv = %+v, %v, want an empty config", cfg, err)
-	}
-	if _, err := New(cfg); !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("New(no AUTH_MODE) = %v, want ErrInvalidConfig", err)
+	if want := (&Config{MTLS: MTLSConfig{AllowedSPKIPins: [][]byte{}}}); err != nil || !reflect.DeepEqual(cfg, want) {
+		t.Fatalf("ConfigFromEnv = %+v, %v, want the empty config %+v", cfg, err, want)
 	}
 }
 
-func TestConfigFromEnvPinEncodings(t *testing.T) {
-	pin := bytes.Repeat([]byte{0xFB}, sha256.Size)
-	encodings := []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding,
-		base64.RawURLEncoding}
-	for _, enc := range encodings {
-		clearAuthEnv(t)
-		t.Setenv("AUTH_MTLS_SPKI_PINS", enc.EncodeToString(pin))
-		cfg, err := ConfigFromEnv("")
-		if err != nil {
-			t.Fatalf(wantEnvConfig, err)
-		}
-		if len(cfg.MTLS.AllowedSPKIPins) != 1 || !bytes.Equal(cfg.MTLS.AllowedSPKIPins[0], pin) {
-			t.Fatalf("pins = %x, want [%x]", cfg.MTLS.AllowedSPKIPins, pin)
-		}
-	}
-}
-
+// TestConfigFromEnvRejects names each malformed variable once, in the order read, and
+// none of their values.
 func TestConfigFromEnvRejects(t *testing.T) {
-	bad := map[string]string{
-		"AUTH_OAUTH_REQUIRE_AT_JWT":        "yes-please",
-		"AUTH_OAUTH_TRUST_FORWARDED_PROTO": "sure",
-		"AUTH_OAUTH_CLOCK_SKEW":            "30",
-		"AUTH_OAUTH_KEYS_CACHE_TTL":        "5 minutes",
-		"AUTH_OAUTH_FETCH_TIMEOUT":         "10x",
-		"AUTH_OAUTH_REQUIRED_SCOPES":       "read,,write",
-		"AUTH_MTLS_SPKI_PINS":              "not*base64",
-		"AUTH_MTLS_ALLOWED_SUBJECTS":       `CN=svc\`,
+	bad := []struct{ name, value, problem string }{
+		{"AUTH_OAUTH_REQUIRED_SCOPES", "read,,write", "has an empty element"},
+		{"AUTH_OAUTH_CLOCK_SKEW", "30", "is not a duration"},
+		{"AUTH_OAUTH_KEYS_CACHE_TTL", "5M", "is not a duration"},
+		{"AUTH_OAUTH_FETCH_TIMEOUT", "10s ", "is not a duration"},
+		{"AUTH_OAUTH_REQUIRE_AT_JWT", "tRUE", "is not a boolean"},
+		{"AUTH_OAUTH_TRUST_FORWARDED_PROTO", "true ", "is not a boolean"},
+		{"AUTH_MTLS_ALLOWED_SUBJECTS", `CN=svc\`, "has an element ending in a lone backslash"},
+		{"AUTH_MTLS_SPKI_PINS", "not*base64,nor*this", "holds a pin that is not base64"},
 	}
 	clearAuthEnv(t)
-	for k, v := range bad {
-		t.Setenv(k, v)
+	refusals := make([]string, len(bad))
+	for i, b := range bad {
+		t.Setenv(b.name, b.value)
+		refusals[i] = "authware: invalid config: " + b.name + " " + b.problem
 	}
 	cfg, err := ConfigFromEnv("")
-	if cfg != nil || !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("ConfigFromEnv = %v, %v, want nil and ErrInvalidConfig", cfg, err)
-	}
-	for k, v := range bad {
-		if !strings.Contains(err.Error(), k) {
-			t.Errorf("ConfigFromEnv error = %v, want it to name %s", err, k)
-		}
-		if strings.Contains(err.Error(), v) {
-			t.Errorf("ConfigFromEnv error = %v, want no value of %s in it", err, k)
-		}
+	if want := strings.Join(refusals, "\n"); cfg != nil || !errors.Is(err, ErrInvalidConfig) || err.Error() != want {
+		t.Fatalf("ConfigFromEnv = %v, %v, want nil and %s", cfg, err, want)
 	}
 }
 
 func TestConfigFromEnvPrefix(t *testing.T) {
+	const prefix = oddText + "/"
 	clearAuthEnv(t)
 	t.Setenv("AUTH_MODE", "oauth")
-	t.Setenv("MCP_INBOUND_AUTH_MODE", "bearer")
-	t.Setenv("MCP_INBOUND_AUTH_BEARER_TOKEN", testLongSecret)
-	t.Setenv("MCP_INBOUND_AUTH_OAUTH_CLOCK_SKEW", "soon")
-	cfg, err := ConfigFromEnv("MCP_INBOUND_")
+	t.Setenv(prefix+"AUTH_MODE", "bearer")
+	t.Setenv(prefix+"AUTH_BEARER_TOKEN", testLongSecret)
+	t.Setenv(prefix+"AUTH_OAUTH_CLOCK_SKEW", "soon")
+	cfg, err := ConfigFromEnv(prefix)
 	if cfg != nil || !errors.Is(err, ErrInvalidConfig) ||
-		!strings.Contains(err.Error(), "MCP_INBOUND_AUTH_OAUTH_CLOCK_SKEW") {
+		!strings.Contains(err.Error(), prefix+"AUTH_OAUTH_CLOCK_SKEW") {
 		t.Fatalf("ConfigFromEnv = %v, %v; want an error naming the prefixed variable", cfg, err)
 	}
-	t.Setenv("MCP_INBOUND_AUTH_OAUTH_CLOCK_SKEW", "")
-	cfg, err = ConfigFromEnv("MCP_INBOUND_")
+	t.Setenv(prefix+"AUTH_OAUTH_CLOCK_SKEW", "")
+	cfg, err = ConfigFromEnv(prefix)
 	if err != nil {
 		t.Fatalf(wantEnvConfig, err)
 	}
@@ -163,18 +178,16 @@ func TestConfigFromEnvPrefix(t *testing.T) {
 	}
 }
 
+// TestEnvNames puts the prefix before each name.
 func TestEnvNames(t *testing.T) {
+	const prefix = oddText + "/"
 	names := EnvNames("")
-	want := slices.Sorted(maps.Keys(fullEnv()))
-	if got := slices.Sorted(slices.Values(names)); !slices.Equal(got, want) {
-		t.Fatalf("EnvNames(\"\") = %q, want %q", got, want)
-	}
 	prefixed := make([]string, 0, len(names))
 	for _, name := range names {
-		prefixed = append(prefixed, "MCP_"+name)
+		prefixed = append(prefixed, prefix+name)
 	}
-	if got := EnvNames("MCP_"); !slices.Equal(got, prefixed) {
-		t.Fatalf("EnvNames(MCP_) = %q, want %q", got, prefixed)
+	if got := EnvNames(prefix); !slices.Equal(got, prefixed) {
+		t.Fatalf("EnvNames(%q) = %q, want %q", prefix, got, prefixed)
 	}
 }
 
@@ -190,8 +203,10 @@ func TestEnvNamesRead(t *testing.T) {
 	for _, name := range EnvNames("") {
 		clearAuthEnv(t)
 		t.Setenv(name, values[name])
-		if got, err := ConfigFromEnv(""); err != nil || reflect.DeepEqual(got, blank) {
-			t.Errorf("%s=%s: ConfigFromEnv = %+v, %v; want the variable read", name, values[name], got, err)
+		if got, err := ConfigFromEnv(""); err != nil || reflect.DeepEqual(got, blank) ||
+			got.Mode != "" && name != "AUTH_MODE" {
+			t.Errorf("%s=%s: ConfigFromEnv = %+v, %v; want the variable read and no mode inferred", name, values[name],
+				got, err)
 		}
 	}
 }
@@ -224,45 +239,24 @@ func TestEnvNamesDocumented(t *testing.T) {
 	}
 }
 
-// TestConfigFromEnvSubjects checks a distinguished name from the environment
-// stays whole, so a certificate matching only one of its RDNs is refused, and
-// that a common name keeps the separator it escapes, as its rendering does.
-func TestConfigFromEnvSubjects(t *testing.T) {
-	clearAuthEnv(t)
-	t.Setenv("AUTH_MODE", "mtls")
-	t.Setenv("AUTH_MTLS_ALLOWED_SUBJECTS", testAdminDN+`; svc\;blue`)
-	cfg, err := ConfigFromEnv("")
-	if err != nil {
-		t.Fatalf(wantEnvConfig, err)
-	}
-	g := mustGate(t, cfg)
-	for cert, want := range map[*x509.Certificate]error{
-		testCert("admin", "corp"): nil,
-		testCert("admin"):         ErrInvalidCredentials,
-		testCert("other", "corp"): ErrInvalidCredentials,
-		testCert("svc;blue"):      nil,
-		testCert(`svc\;blue`):     ErrInvalidCredentials,
-		testCert("svc"):           ErrInvalidCredentials,
-	} {
-		if _, err := g.Authenticate(verifiedMTLSRequest(t, cert)); !errors.Is(err, want) {
-			t.Errorf("Authenticate(%s) = %v, want %v", cert.Subject, err, want)
-		}
-	}
-}
-
 // newEnvReader returns a reader of the process environment.
 func newEnvReader() *envReader {
 	return &envReader{lookup: os.Getenv, p: problems.New(ErrInvalidConfig)}
 }
 
-func TestEnvReaderList(t *testing.T) {
-	e := newEnvReader()
-	t.Setenv(envTestList, `a, b ,c\\`)
-	if got := e.list(envTestList, ','); !slices.Equal(got, []string{"a", "b", `c\\`}) || e.p.Err() != nil {
-		t.Fatalf("list(,) = %v, %v, want [a b c\\\\]", got, e.p.Err())
-	}
-	if got := e.list(envTestList, ';'); !slices.Equal(got, []string{`a, b ,c\\`}) || e.p.Err() != nil {
-		t.Fatalf("list(;) = %v, %v, want [a, b ,c\\\\]", got, e.p.Err())
+// TestEnvReaderFlag reads the words of strconv.ParseBool, an empty value as false, and
+// no other word.
+func TestEnvReaderFlag(t *testing.T) {
+	const envTestFlag = "AUTH_TEST_FLAG"
+	for v, want := range map[string]struct{ flag, refused bool }{
+		"": {}, "true": {flag: true}, "1": {flag: true}, "false": {}, "0": {}, "yes": {refused: true},
+		"no": {refused: true},
+	} {
+		t.Setenv(envTestFlag, v)
+		e := newEnvReader()
+		if got, found := e.flag(envTestFlag), recorded(e.p); got != want.flag || (len(found) != 0) != want.refused {
+			t.Errorf("flag(%q) = %t with the problems %v, want %+v", v, got, found, want)
+		}
 	}
 }
 
@@ -270,7 +264,8 @@ func TestEnvReaderListRejects(t *testing.T) {
 	const lone = "has an element ending in a lone backslash"
 	for v, reason := range map[string]string{
 		"a,": "has an empty element", " ,a": "has an empty element", "a, ,b": "has an empty element",
-		`x\`: lone, `x\,y\`: lone, `y,x\\\`: lone,
+		" ": "has an empty element",
+		`\`: lone, `x\,y\`: lone, `y,x\\\`: lone,
 	} {
 		t.Setenv(envTestList, v)
 		e := newEnvReader()
@@ -282,42 +277,12 @@ func TestEnvReaderListRejects(t *testing.T) {
 	}
 }
 
-func TestLoneBackslash(t *testing.T) {
-	for s, want := range map[string]bool{
-		"": false, "a": false, `a\`: true, `a\\`: false, `a\\\`: true, `\`: true, `\a`: false,
-	} {
-		if got := loneBackslash(s); got != want {
-			t.Errorf("loneBackslash(%q) = %t, want %t", s, got, want)
-		}
-	}
-}
-
-func TestSplitList(t *testing.T) {
-	bs := `\`
-	tests := map[string][]string{
-		"":                        {""},
-		"CN=a,O=b; CN=c":          {"CN=a,O=b", "CN=c"},
-		" CN=a" + bs + ";b ;CN=c": {dnA + bs + ";b", "CN=c"},
-		dnA + bs + " ; CN=b":      {dnA + bs + " ", "CN=b"},
-		dnA + bs + bs + ";CN=b":   {dnA + bs + bs, "CN=b"},
-		dnA + bs:                  {dnA + bs},
-		bs + " a ; b":             {bs + " a", "b"},
-		" a" + bs + bs + " ;b":    {"a" + bs + bs, "b"},
-		";":                       {"", ""},
-		"A;\tb\t":                 {"A", "\tb\t"},
-	}
-	for in, want := range tests {
-		if got := splitList(in, ';'); !slices.Equal(got, want) {
-			t.Errorf("splitList(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
 // FuzzSplitList checks splitList against a two-pass reference: mark the
 // escaped bytes, then cut at the unmarked separators and trim unmarked spaces.
 func FuzzSplitList(f *testing.F) {
 	for _, seed := range []string{
-		"", "CN=a,O=b; CN=c", ` CN=a\;b ;CN=c`, `CN=a\ ; CN=b`, `a\\;b`, `x\`, " ; ", "A;\tb\t",
+		"", "CN=a,O=b; CN=c", ` CN=a\;b ;CN=c`, `CN=a\ ; CN=b`, `a\\;b`, `x\`, " ; ", "A;\tb\t", `\ a ; b`,
+		` a\\ ;b`, `CN=a\,b`, "a;b;c;d", ";\u00e0",
 	} {
 		f.Add(seed)
 	}

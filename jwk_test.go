@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -18,7 +19,7 @@ import (
 
 const (
 	ktyOct = "oct"
-	kidR1  = "r1"
+	kidR1  = "r1 of a Long name\x7f, past the 64 bytes that a cut might keep of a text="
 )
 
 // Documented spellings of the JWK members that restrict a key's use.
@@ -67,32 +68,36 @@ func kindOf(k verificationKey) keyKind {
 	return ""
 }
 
+// TestParseJWK reads keys of every kind, with parameters that start and end in bytes
+// that a trim takes for spaces among them.
 func TestParseJWK(t *testing.T) {
 	enc := base64.RawURLEncoding
 	rsaJWK := publicJWK(t, testRSAKey(), map[string]any{memberKid: "r"})
 	ecJWK := publicJWK(t, mustECKey(t, elliptic.P256()), nil)
-	edJWK := publicJWK(t, mustEdKey(t), nil)
+	spaced, err := ecdsa.ParseRawPrivateKey(elliptic.P256(), append(make([]byte, 30), 0xd4, 0xf1))
+	if err != nil {
+		t.Fatalf("ParseRawPrivateKey = %v, want a key whose x starts with a space and y ends with a line break", err)
+	}
 	tests := []struct {
 		name    string
 		members map[string]any
 		kind    keyKind
 	}{
-		{"RSA", rsaJWK, kindRSA},
 		{"RSA sig PS384", withMembers(rsaJWK, map[string]any{testMemberUse: "sig", memberAlg: algPS384}), kindRSA},
-		{"key_ops verify", withMembers(rsaJWK, map[string]any{testMemberKeyOps: []string{"sign", opVerify}}), kindRSA},
 		{"e 3", withMembers(rsaJWK, map[string]any{memberE: b64Int(3)}), kindRSA},
 		{"e 2^31-1", withMembers(rsaJWK, map[string]any{memberE: b64Int(1<<31 - 1)}), kindRSA},
-		{"2048 bits", withMembers(rsaJWK, map[string]any{memberN: enc.EncodeToString(bytes.Repeat([]byte{0xff}, 256))}),
-			kindRSA},
+		{"spaces in e", withMembers(rsaJWK, map[string]any{memberE: enc.EncodeToString([]byte(" \x00\r"))}), kindRSA},
+		{"2048 bits after a zero byte", withMembers(rsaJWK, map[string]any{memberN: enc.EncodeToString(append([]byte{0},
+			bytes.Repeat([]byte{0xff}, 256)...))}), kindRSA},
 		{"8192 bits", withMembers(rsaJWK, map[string]any{memberN: enc.EncodeToString(bytes.Repeat([]byte{0xff},
 			1024))}),
 			kindRSA},
-		{"RSA with crv", withMembers(rsaJWK, map[string]any{memberCrv: crvP256, memberAlg: algRS256}), kindRSA},
+		{"RSA with crv", withMembers(rsaJWK, map[string]any{testMemberCrv: crvP256, memberAlg: algRS256}), kindRSA},
 		{"extra members", withMembers(rsaJWK, map[string]any{"x5c": []string{"ignored"}, "ext": true}), kindRSA},
-		{"EC", ecJWK, kindEC},
-		{"EC ES256", withMembers(ecJWK, map[string]any{memberAlg: algES256}), kindEC},
-		{"OKP", edJWK, kindOKP},
-		{"OKP EdDSA", withMembers(edJWK, map[string]any{memberAlg: algEdDSA}), kindOKP},
+		{"EC ES256", withMembers(ecJWK, map[string]any{memberAlg: algES256, memberKid: "e"}), kindEC},
+		{"spaces in x and y", publicJWK(t, spaced, nil), kindEC},
+		{"spaces in the Ed25519 x", map[string]any{testMemberKty: kindOKP, testMemberCrv: crvEd25519,
+			memberX: enc.EncodeToString([]byte(" " + strings.Repeat("x", 30) + "\n")), memberAlg: algEdDSA}, kindOKP},
 	}
 	for _, tc := range tests {
 		k, err := parseJWK(mustJSON(t, tc.members))
@@ -115,53 +120,42 @@ func TestParseJWKRejects(t *testing.T) {
 	edJWK := publicJWK(t, mustEdKey(t), nil)
 	shortX := map[string]any{memberX: enc.EncodeToString(point[1:32]), memberY: enc.EncodeToString(point[32:])}
 	longX := map[string]any{memberX: enc.EncodeToString(point[1:34]), memberY: enc.EncodeToString(point[34:])}
+	wideXY := map[string]any{memberX: enc.EncodeToString(slices.Concat([]byte{0}, point[1:33])),
+		memberY: enc.EncodeToString(slices.Concat([]byte{0}, point[33:]))}
 	over := make([]byte, 1024)
 	tests := []struct {
-		name    string
+		text    string // the refusal, after its class; "" leaves it to the curve
 		members map[string]any
 	}{
-		{"use enc", withMembers(rsaJWK, map[string]any{testMemberUse: "enc"})},
-		{"use empty", withMembers(rsaJWK, map[string]any{testMemberUse: ""})},
-		{"use number", withMembers(rsaJWK, map[string]any{testMemberUse: 1})},
-		{"key_ops encrypt", withMembers(rsaJWK, map[string]any{testMemberKeyOps: []string{"encrypt"}})},
-		{"key_ops empty", withMembers(rsaJWK, map[string]any{testMemberKeyOps: []string{}})},
-		{"key_ops string", withMembers(rsaJWK, map[string]any{testMemberKeyOps: opVerify})},
-		{"key_ops number", withMembers(rsaJWK, map[string]any{testMemberKeyOps: []any{opVerify, 1}})},
-		{"RSA ES256", withMembers(rsaJWK, map[string]any{memberAlg: algES256})},
-		{"RSA HS256", withMembers(rsaJWK, map[string]any{memberAlg: algHS256})},
-		{"RSA-OAEP", withMembers(rsaJWK, map[string]any{memberAlg: "RSA-OAEP"})},
-		{"2047 bits", withMembers(rsaJWK, map[string]any{
+		{`use "enc"`, withMembers(rsaJWK, map[string]any{testMemberUse: "enc"})},
+		{`alg "ES256" does not fit the key`, withMembers(rsaJWK, map[string]any{memberAlg: algES256})},
+		{`alg "HS256" does not fit the key`, withMembers(rsaJWK, map[string]any{memberAlg: algHS256})},
+		{`alg "RSA-OAEP" does not fit the key`, withMembers(rsaJWK, map[string]any{memberAlg: "RSA-OAEP"})},
+		{"RSA modulus of 2047 bits", withMembers(rsaJWK, map[string]any{
 			memberN: enc.EncodeToString(slices.Concat([]byte{0x7f}, bytes.Repeat([]byte{0xff}, 255))),
 		})},
-		{"8193 bits", withMembers(rsaJWK, map[string]any{memberN: enc.EncodeToString(slices.Concat([]byte{1}, over))})},
-		{"e 1", withMembers(rsaJWK, map[string]any{memberE: b64Int(1)})},
-		{"e even", withMembers(rsaJWK, map[string]any{memberE: b64Int(65536)})},
-		{"e 2^31+1", withMembers(rsaJWK, map[string]any{memberE: b64Int(1<<31 + 1)})},
-		{"e empty", withMembers(rsaJWK, map[string]any{memberE: ""})},
-		{"n number", withMembers(rsaJWK, map[string]any{memberN: 5})},
-		{"n padded", withMembers(rsaJWK, map[string]any{memberN: stringMember(rsaJWK, memberN) + "="})},
-		{"e padded", withMembers(rsaJWK, map[string]any{memberE: "AQAB="})},
-		{"no kty", withMembers(rsaJWK, map[string]any{testMemberKty: nil})},
-		{"symmetric", withMembers(rsaJWK, map[string]any{testMemberKty: ktyOct, "k": "c2VjcmV0"})},
-		{"P-256 ES384", withMembers(ecJWK, map[string]any{memberAlg: algES384})},
-		{"wrong curve", withMembers(ecJWK, map[string]any{memberCrv: crvP384})},
-		{"secp256k1", withMembers(ecJWK, map[string]any{memberCrv: "secp256k1"})},
-		{"P-224", publicJWK(t, mustECKey(t, elliptic.P224()), nil)},
-		{"x of 31 bytes and y of 33", withMembers(ecJWK, shortX)},
-		{"x of 33 bytes and y of 31", withMembers(ecJWK, longX)},
-		{"x padded", withMembers(ecJWK, map[string]any{memberX: stringMember(ecJWK, memberX) + "="})},
-		{"y padded", withMembers(ecJWK, map[string]any{memberY: stringMember(ecJWK, memberY) + "="})},
-		{"off curve", withMembers(ecJWK, map[string]any{memberY: ecJWK[memberX]})},
-		{"Ed448", withMembers(edJWK, map[string]any{memberCrv: "Ed448"})},
-		{"Curve25519", withMembers(edJWK, map[string]any{memberCrv: "Curve25519"})},
-		{"Ed25519 31 bytes", withMembers(edJWK, map[string]any{memberX: enc.EncodeToString(make([]byte, 31))})},
-		{"Ed25519 33 bytes", withMembers(edJWK, map[string]any{memberX: enc.EncodeToString(make([]byte, 33))})},
-		{"Ed25519 padded", withMembers(edJWK, map[string]any{memberX: stringMember(edJWK, memberX) + "="})},
-		{"OKP ES256", withMembers(edJWK, map[string]any{memberAlg: algES256})},
+		{"RSA modulus of 8193 bits", withMembers(rsaJWK, map[string]any{
+			memberN: enc.EncodeToString(slices.Concat([]byte{1}, over)),
+		})},
+		{`kty "oct"`, withMembers(rsaJWK, map[string]any{testMemberKty: ktyOct, "k": "c2VjcmV0"})},
+		{`kty "rsa"`, withMembers(rsaJWK, map[string]any{testMemberKty: "rsa"})},
+		{`alg "ES384" does not fit the key`, withMembers(ecJWK, map[string]any{memberAlg: algES384})},
+		{"", withMembers(ecJWK, map[string]any{testMemberCrv: crvP384})},
+		{`crv "p-256"`, withMembers(ecJWK, map[string]any{testMemberCrv: "p-256"})},
+		{`crv "P-224"`, publicJWK(t, mustECKey(t, elliptic.P224()), nil)},
+		{"EC coordinates of 31 and 33 bytes", withMembers(ecJWK, shortX)},
+		{"EC coordinates of 33 and 31 bytes", withMembers(ecJWK, longX)},
+		{"", withMembers(ecJWK, wideXY)},
+		{`crv "ED25519"`, withMembers(edJWK, map[string]any{testMemberCrv: "ED25519"})},
+		{`crv "Ed25519ph"`, withMembers(edJWK, map[string]any{testMemberCrv: "Ed25519ph"})},
+		{`crv "xEd25519"`, withMembers(edJWK, map[string]any{testMemberCrv: "xEd25519"})},
+		{"Ed25519 key of 31 bytes", withMembers(edJWK, map[string]any{memberX: enc.EncodeToString(make([]byte, 31))})},
+		{"Ed25519 key of 33 bytes", withMembers(edJWK, map[string]any{memberX: enc.EncodeToString(make([]byte, 33))})},
 	}
 	for _, tc := range tests {
-		if k, err := parseJWK(mustJSON(t, tc.members)); k != nil || !errors.Is(err, errUnusableKey) {
-			t.Errorf("%s: parseJWK = %+v, %v, want nil, errUnusableKey", tc.name, k, err)
+		if k, err := parseJWK(mustJSON(t, tc.members)); k != nil || !errors.Is(err, errUnusableKey) ||
+			tc.text != "" && err.Error() != "unusable JWK: "+tc.text {
+			t.Errorf("parseJWK(%v) = %+v, %v, want nil, errUnusableKey: %s", tc.members, k, err, tc.text)
 		}
 	}
 }
@@ -182,12 +176,16 @@ func TestParseJWKNamesTheFault(t *testing.T) {
 		{padded(rsaJWK, memberN), "unusable JWK: parameter n is not base64url", errParamN},
 		{padded(rsaJWK, memberE), "unusable JWK: parameter e is not base64url", errParamE},
 		{withMembers(rsaJWK, map[string]any{memberN: 5}), "unusable JWK: n is not a string", errUnusableKey},
+		{withMembers(rsaJWK, map[string]any{memberE: ""}), "unusable JWK: RSA exponent 0", errUnusableKey},
 		{withMembers(rsaJWK, map[string]any{memberE: b64Int(1)}), "unusable JWK: RSA exponent 1", errUnusableKey},
 		{withMembers(rsaJWK, map[string]any{memberE: b64Int(65536)}), "unusable JWK: RSA exponent 65536",
 			errUnusableKey},
 		{withMembers(rsaJWK, map[string]any{memberE: b64Int(1<<31 + 1)}), "unusable JWK: RSA exponent of 32 bits",
 			errUnusableKey},
-		{withMembers(ecJWK, map[string]any{memberCrv: "secp256k1"}), `unusable JWK: crv "secp256k1"`, errUnusableKey},
+		{withMembers(ecJWK, map[string]any{testMemberCrv: "secp256k1"}), `unusable JWK: crv "secp256k1"`,
+			errUnusableKey},
+		{withMembers(ecJWK, map[string]any{memberAlg: "ES256\n"}), `unusable JWK: alg "ES256\n" does not fit the key`,
+			errUnusableKey},
 		{padded(ecJWK, memberX), "unusable JWK: parameter x is not base64url", errParamX},
 		{padded(ecJWK, memberY), "unusable JWK: parameter y is not base64url", errParamY},
 		{padded(edJWK, memberX), "unusable JWK: parameter x is not base64url", errParamX},
@@ -221,38 +219,24 @@ func TestParseECKeyKeepsTheCurveFault(t *testing.T) {
 	k, err := parseECKey(crvP256, coordinate, coordinate)
 	var tree interface{ Unwrap() []error }
 	if cause == nil || k != nil || !errors.Is(err, errUnusableKey) || !errors.As(err, &tree) ||
+		err.Error() != "unusable JWK: "+cause.Error() ||
 		!slices.ContainsFunc(tree.Unwrap(), func(e error) bool { return e.Error() == cause.Error() }) {
 		t.Fatalf("parseECKey(the point 1,1) = %v, %v, want nil, errUnusableKey and %v", k, err, cause)
 	}
 }
 
-func TestParseECKeyRejects(t *testing.T) {
-	full := base64.RawURLEncoding.EncodeToString(make([]byte, sizeP256))
-	short := base64.RawURLEncoding.EncodeToString(make([]byte, sizeP256-1))
-	for _, tc := range []struct{ crv, x, y string }{
-		{"P-192", full, full}, {crvP256, "%", full}, {crvP256, full, "%"}, {crvP256, full, short},
-	} {
-		if k, err := parseECKey(tc.crv, tc.x, tc.y); k != nil || !errors.Is(err, errUnusableKey) {
-			t.Errorf("parseECKey(%s, %s, %s) = %v, %v, want nil, errUnusableKey", tc.crv, tc.x, tc.y, k, err)
-		}
-	}
-}
-
+// TestParseJWKMalformed refuses a key that more text follows.
 func TestParseJWKMalformed(t *testing.T) {
-	n := stringMember(publicJWK(t, testRSAKey(), nil), memberN)
-	for _, doc := range []string{
-		`{"kty":"RSA","kty":"EC","n":"` + n + `","e":"AQAB"}`,
-		`{"kty":"RSA","n":"` + n + `","e":"AQAB"} x`,
-		`"RSA"`,
-	} {
-		if k, err := parseJWK(doc); k != nil || !errors.Is(err, errUnusableKey) {
-			t.Errorf("parseJWK(%.30s) = %+v, %v, want nil, errUnusableKey", doc, k, err)
-		}
+	doc := mustJSON(t, publicJWK(t, testRSAKey(), nil)) + " x"
+	const want = "unusable JWK: not one UTF-8 JSON object nested at most 32 deep in which no object repeats a name"
+	if k, err := parseJWK(doc); k != nil || !errors.Is(err, errUnusableKey) || err.Error() != want {
+		t.Errorf("parseJWK(%s) = %+v, %v, want nil, %s", doc, k, err, want)
 	}
 }
 
 func TestParseJWKKeys(t *testing.T) {
-	rsaPriv, ecPriv, edPriv := testRSAKey(), mustECKey(t, elliptic.P384()), mustEdKey(t)
+	ecPriv, edPriv := mustECKey(t, elliptic.P384()), mustEdKey(t)
+	rsaPriv := &rsa.PrivateKey{PublicKey: rsa.PublicKey{N: testRSAKey().N, E: 1<<31 - 1}}
 	for _, tc := range []struct {
 		priv any
 		want func(verificationKey) bool
@@ -285,12 +269,30 @@ func TestCheckOps(t *testing.T) {
 	for raw, reason := range map[string]string{
 		`"verify"`: notArray, `["verify",1]`: notArray, `[1,"verify"]`: notArray, jsonNull: notArray,
 		`["verify",[]]`: notArray, `["verify",{}]`: notArray,
-		`[ ]`: noVerify, `["sign"]`: noVerify, `["verif"]`: noVerify, `["verify "]`: noVerify,
+		`[ ]`: noVerify, `["encrypt","sign"]`: noVerify,
 	} {
 		if err := checkOps(raw); err == nil || !errors.Is(err, once[reason]) || !errors.Is(err, errUnusableKey) ||
-			!strings.HasSuffix(err.Error(), reason) {
+			err.Error() != errUnusableKey.Error()+": "+reason {
 			t.Errorf("checkOps(%s) = %v, want errUnusableKey: %s, built once", raw, err, reason)
 		}
+	}
+}
+
+// TestParseJWKExact refuses a key whose use is near sig or whose operation is near
+// verify, whatever else it holds.
+func TestParseJWKExact(t *testing.T) {
+	key := publicJWK(t, mustEdKey(t), nil)
+	refused := func(member string, value any, want error) {
+		k, err := parseJWK(mustJSON(t, withMembers(key, map[string]any{member: value})))
+		if k != nil || !errors.Is(err, want) {
+			t.Errorf("parseJWK(%s: %q) = %+v, %v, want nil, %v", member, value, k, err, want)
+		}
+	}
+	for _, use := range near("sig") {
+		refused(testMemberUse, use, errUnusableKey)
+	}
+	for _, op := range near("verify") {
+		refused(testMemberKeyOps, []string{op}, errKeyOpsNoVerify)
 	}
 }
 
@@ -312,39 +314,10 @@ func TestParseJWKCopiesKidAndAlg(t *testing.T) {
 	}
 }
 
-func TestParseJWKS(t *testing.T) {
-	good := publicJWK(t, testRSAKey(), map[string]any{memberKid: "a"})
-	second := publicJWK(t, mustEdKey(t), nil)
-	enc := withMembers(good, map[string]any{testMemberUse: "enc"})
-	set, err := parseJWKS(string(jwksDocument(t, enc, good, map[string]any{testMemberKty: ktyOct}, second)))
-	if err != nil || len(set.keys) != 2 || kindOf(set.keys[0].key) != kindRSA || kindOf(set.keys[1].key) != kindOKP ||
-		len(set.byKid["a"]) != 1 || set.byKid["a"][0] != set.keys[0] || len(set.byKid) != 1 {
-		t.Fatalf("parseJWKS = %+v, %v, want the RSA key under kid a and the OKP key", set, err)
-	}
-}
-
 // repeatingKeySet returns a JWKS whose keys hold a usable Ed25519 key, then an object
 // that repeats a name.
 func repeatingKeySet() string {
 	return `{"keys":[{"kty":"OKP","crv":"Ed25519","x":"` + strings.Repeat("0", 43) + `"},{"":"","":""}]}`
-}
-
-func TestParseJWKSInvalid(t *testing.T) {
-	good := publicJWK(t, testRSAKey(), nil)
-	encKey := withMembers(good, map[string]any{testMemberUse: "enc"})
-	set, err := parseJWKS(string(jwksDocument(t, encKey, map[string]any{testMemberKty: ktyOct})))
-	if set != nil || !errors.Is(err, errNoUsableKey) || !errors.Is(err, errInvalidJWKS) ||
-		!errors.Is(err, errUnusableKey) {
-		t.Errorf("parseJWKS(no usable key) = %+v, %v, want nil, errInvalidJWKS joining errUnusableKey", set, err)
-	}
-	for _, doc := range []string{
-		`{}`, `{"keys":{}}`, `{"keys":"x"}`, jsonEmptyArray, `{"keys":[]}`, `{"keys":[]} x`, `{"keys":[],"keys":[]}`,
-		`{"keys":[` + mustJSON(t, good) + `}`, repeatingKeySet(),
-	} {
-		if set, err := parseJWKS(doc); set != nil || !errors.Is(err, errInvalidJWKS) {
-			t.Errorf("parseJWKS(%.40s) = %+v, %v, want nil, errInvalidJWKS", doc, set, err)
-		}
-	}
 }
 
 // skippedReasons is the documented number of reasons for unusable keys that the
@@ -378,27 +351,21 @@ func TestParseJWKSKeepsTheFirstReasons(t *testing.T) {
 // unusable keys with skippedReasons reasons and their count, the same text but the
 // number, at a cost linear in the set.
 func TestParseJWKSRefusalIsBounded(t *testing.T) {
-	document := func(keys int) string { return `{"keys":[{}` + strings.Repeat(`,{}`, keys-1) + `]}` }
-	small, large := document(fewKeys), document(costScale*fewKeys)
-	for doc, keys := range map[string]int{small: fewKeys, large: costScale * fewKeys} {
+	run := func(keys int) func() {
+		doc := `{"keys":[{}` + strings.Repeat(`,{}`, keys-1) + `]}`
 		want := "invalid JWKS: no usable key: " + strconv.Itoa(keys) + " unusable keys" +
 			strings.Repeat("\nunusable JWK: kty \"\"", skippedReasons)
-		set, err := parseJWKS(doc)
-		var joined interface{ Unwrap() []error }
-		if set != nil || err == nil || err.Error() != want || !errors.As(err, &joined) ||
-			len(joined.Unwrap()) != skippedReasons+1 {
-			t.Fatalf("parseJWKS(%d unusable keys) = %+v, %.200q; want nil, %.200q joining %d errors", keys, set, err,
-				want, skippedReasons+1)
-		}
-	}
-	run := func(doc string) func() {
 		return func() {
-			if _, err := parseJWKS(doc); !errors.Is(err, errNoUsableKey) {
-				t.Fatalf("parseJWKS(unusable keys) = %.80v, want errNoUsableKey", err)
+			set, err := parseJWKS(doc)
+			var joined interface{ Unwrap() []error }
+			if set != nil || err == nil || err.Error() != want || !errors.As(err, &joined) ||
+				len(joined.Unwrap()) != skippedReasons+1 {
+				t.Fatalf("parseJWKS(%d unusable keys) = %+v, %.200v; want nil, %.200q joining %d errors", keys, set,
+					err, want, skippedReasons+1)
 			}
 		}
 	}
-	assertLinearCost(t, run(small), run(large))
+	assertLinearCost(t, run(fewKeys), run(costScale*fewKeys))
 }
 
 // overlongExponent is the size in bytes of the shorter exponent of
@@ -410,27 +377,17 @@ const overlongExponent = 4 << 10
 // costMargin*costScale times as much.
 func TestParseJWKSCostIsLinear(t *testing.T) {
 	key := publicJWK(t, testRSAKey(), nil)
-	exponent := func(size int) []byte { return bytes.Repeat([]byte{0xff}, size) }
-	document := func(size int) string {
-		e := base64.RawURLEncoding.EncodeToString(exponent(size))
-		return string(jwksDocument(t, withMembers(key, map[string]any{memberE: e})))
-	}
-	short, long := document(overlongExponent), document(costScale*overlongExponent)
-	for doc, size := range map[string]int{short: overlongExponent, long: costScale * overlongExponent} {
-		bits := new(big.Int).SetBytes(exponent(size)).BitLen()
-		want := "invalid JWKS: no usable key\nunusable JWK: RSA exponent of " + strconv.Itoa(bits) + " bits"
-		if set, err := parseJWKS(doc); set != nil || !errors.Is(err, errUnusableKey) || err.Error() != want {
-			t.Fatalf("parseJWKS(an exponent of %d bytes) = %+v, %.80v; want nil, %q", size, set, err, want)
-		}
-	}
-	run := func(doc string) func() {
+	run := func(size int) func() {
+		e := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0xff}, size))
+		doc := string(jwksDocument(t, withMembers(key, map[string]any{memberE: e})))
+		want := "invalid JWKS: no usable key\nunusable JWK: RSA exponent of " + strconv.Itoa(8*size) + " bits"
 		return func() {
-			if _, err := parseJWKS(doc); !errors.Is(err, errUnusableKey) {
-				t.Fatalf("parseJWKS(an over-long exponent) = %.80v, want errUnusableKey", err)
+			if set, err := parseJWKS(doc); set != nil || !errors.Is(err, errUnusableKey) || err.Error() != want {
+				t.Fatalf("parseJWKS(an exponent of %d bytes) = %+v, %.80v; want nil, %q", size, set, err, want)
 			}
 		}
 	}
-	assertLinearCost(t, run(short), run(long))
+	assertLinearCost(t, run(overlongExponent), run(costScale*overlongExponent))
 }
 
 func TestJWKSetMatch(t *testing.T) {
@@ -446,17 +403,16 @@ func TestJWKSetMatch(t *testing.T) {
 		want error
 		pick int
 	}{
-		{[]map[string]any{rsa1, rsa2}, kidR1, algRS256, nil, 0},
 		{[]map[string]any{rsa1, rsa2}, "r2", algRS256, nil, 1},
 		{[]map[string]any{rsa1, rsa2}, kidR1, algPS512, nil, 0},
 		{[]map[string]any{rsa1, rsa2}, "r2", algPS256, errNoKey, 0},
 		{[]map[string]any{rsa1, rsa2}, "r3", algRS256, errNoKey, 0},
 		{[]map[string]any{rsa1, ec}, "e", algES256, errNoKey, 0},
-		{[]map[string]any{rsa1, ec}, "e", algES384, nil, 1},
 		{[]map[string]any{rsa1, ec}, kidR1, algES384, errNoKey, 0},
 		{[]map[string]any{rsa1, ec, noKid}, "", algES384, nil, 1},
 		{[]map[string]any{rsa1, ec, noKid}, "", algEdDSA, nil, 2},
 		{[]map[string]any{rsa1, ec, noKid}, "x", algEdDSA, errNoKey, 0},
+		{[]map[string]any{noKid}, "x", algEdDSA, errNoKey, 0},
 		{[]map[string]any{rsa1, rsa2}, "", algRS256, errAmbiguousKey, 0},
 		{[]map[string]any{rsa1, rsa2}, "", algRS384, nil, 0},
 		{[]map[string]any{rsa1, twin}, kidR1, algRS256, errAmbiguousKey, 0},
@@ -474,24 +430,23 @@ func TestJWKSetMatch(t *testing.T) {
 			t.Errorf("match(%q, %s) = %+v, %v; want %+v, %v", tc.kid, tc.alg, k, err, want, tc.want)
 		}
 	}
+	set, err := parseJWKS(string(jwksDocument(t, rsa1)))
+	if err != nil {
+		t.Fatalf("parseJWKS = %v, want a set", err)
+	}
+	for _, kid := range near(kidR1) {
+		if k, err := set.match(kid, mustAlgorithm(t, algRS256)); k != nil || !errors.Is(err, errNoKey) {
+			t.Errorf("match(%q) of the key %s = %+v, %v; want nil, %v", kid, kidR1, k, err, errNoKey)
+		}
+	}
 }
 
+// TestKeyParam refuses the standard base64 alphabet, one more character and bits past
+// the last byte, and returns no byte with the refusal.
 func TestKeyParam(t *testing.T) {
-	tests := []struct {
-		value string
-		want  []byte
-		err   error
-	}{
-		{"AQAB", []byte{1, 0, 1}, nil},
-		{"", []byte{}, nil},
-		{"AQAB=", nil, errUnusableKey},
-		{"AQ+B", nil, errUnusableKey},
-		{"AB", nil, errUnusableKey},
-	}
-	for _, tc := range tests {
-		got, err := keyParam(tc.value, errParamN)
-		if !errors.Is(err, tc.err) || tc.err != nil && !errors.Is(err, errParamN) || !bytes.Equal(got, tc.want) {
-			t.Errorf("keyParam(%q) = %x, %v; want %x, %v", tc.value, got, err, tc.want, tc.err)
+	for _, value := range []string{"AQ+B", "AQAB/", " AQAB", "AQAB ", "AB"} {
+		if b, err := keyParam(value, errParamN); b != nil || !errors.Is(err, errParamN) {
+			t.Errorf("keyParam(%q) = %x, %v, want nil, %v", value, b, err, errParamN)
 		}
 	}
 }
@@ -511,7 +466,9 @@ type referenceJWK struct {
 // FuzzParseJWKS checks every document against referenceJWKS: the keys of a
 // set it keeps, in order with their kid and alg, else errInvalidJWKS.
 func FuzzParseJWKS(f *testing.F) {
-	f.Add(string(jwksDocument(f, publicJWK(f, testRSAKey(), map[string]any{memberKid: "a", memberAlg: algRS256}))))
+	rsaJWK := publicJWK(f, testRSAKey(), map[string]any{memberKid: "a", memberAlg: algRS256})
+	f.Add(string(jwksDocument(f, withMembers(rsaJWK, map[string]any{testMemberUse: "enc"}), rsaJWK,
+		map[string]any{testMemberKty: ktyOct}, publicJWK(f, mustEdKey(f), nil))))
 	f.Add(string(jwksDocument(f, publicJWK(f, mustECKey(f, elliptic.P256()), map[string]any{testMemberUse: "sig"}))))
 	f.Add(string(jwksDocument(f, publicJWK(f, mustEdKey(f), map[string]any{testMemberKeyOps: []string{opVerify}}))))
 	f.Add(`{"keys":[{"kty":"OKP","crv":"Ed25519","x":"` + strings.Repeat("A", 43) + `"}],"KEYS":[]}`)
@@ -519,8 +476,26 @@ func FuzzParseJWKS(f *testing.F) {
 		`{"kty":"OKP","crv":"Ed25519","kid":"a","alg":"ES256","x":"` + strings.Repeat("A", 43) + `"}]}`)
 	f.Add(`{"keys":[{"kty":"OKP","kty":"RSA"}],"x":` + "\"\\udc00\"}")
 	f.Add(repeatingKeySet())
+	f.Add("\ufeff" + string(jwksDocument(f, rsaJWK)))
+	f.Add(string(jwksDocument(f, publicJWK(f, mustEdKey(f), map[string]any{"d": "AQAB"}))))
+	f.Add(`{}`)
+	f.Add(`{"keys":[]}`)
+	f.Add(`{"keys":[{"kty":"OKP","crv":"Ed25519","x":"` + strings.Repeat("A", 43) + `"}}`)
 	f.Add(`{"keys":[{"kty":"OKP","crv":"Ed25519","x":"` + strings.Repeat("A", 43) + `"}],` +
 		`"x":1e400,"y":[{"a":-1E+999}]}`)
+	restricted := map[string]any{testMemberUse: "sig", testMemberKeyOps: []string{opVerify}}
+	for _, key := range []map[string]any{
+		withMembers(rsaJWK, restricted),
+		publicJWK(f, mustECKey(f, elliptic.P256()), map[string]any{memberAlg: algES256}),
+		publicJWK(f, mustEdKey(f), map[string]any{memberAlg: algEdDSA}),
+	} {
+		for _, doc := range variations(f, mustJSON(f, key)) {
+			f.Add(`{"keys":[` + doc + `]}`)
+		}
+	}
+	for _, doc := range variations(f, string(jwksDocument(f, publicJWK(f, mustEdKey(f), nil)))) {
+		f.Add(doc)
+	}
 	f.Fuzz(func(t *testing.T, doc string) {
 		set, err := parseJWKS(doc)
 		want, usable := referenceJWKS(doc)
@@ -616,7 +591,9 @@ func referenceKey(raw json.RawMessage) (referenceJWK, bool) {
 // JSON string when present.
 func referenceStrings(m map[string]json.RawMessage) (map[string]string, bool) {
 	str := make(map[string]string)
-	for _, name := range []string{testMemberKty, memberKid, memberAlg, memberCrv, memberN, memberE, memberX, memberY} {
+	for _, name := range []string{
+		testMemberKty, memberKid, memberAlg, testMemberCrv, memberN, memberE, memberX, memberY,
+	} {
 		v, present := m[name]
 		if !present {
 			continue
@@ -669,10 +646,10 @@ func referenceMaterial(str map[string]string) (keyKind, string, bool) {
 	case "RSA":
 		return kindRSA, "", referenceRSA(str)
 	case "EC":
-		return kindEC, str[memberCrv], referenceEC(str)
+		return kindEC, str[testMemberCrv], referenceEC(str)
 	case "OKP":
 		x, ok := referenceParam(str[memberX])
-		return kindOKP, crvEd25519, str[memberCrv] == crvEd25519 && ok && len(x) == ed25519.PublicKeySize
+		return kindOKP, crvEd25519, str[testMemberCrv] == crvEd25519 && ok && len(x) == ed25519.PublicKeySize
 	}
 	return "", "", false
 }
@@ -698,7 +675,7 @@ func referenceRSA(str map[string]string) bool {
 // on its NIST curve.
 func referenceEC(str map[string]string) bool {
 	curves := map[string]elliptic.Curve{crvP256: elliptic.P256(), crvP384: elliptic.P384(), crvP521: elliptic.P521()}
-	curve, known := curves[str[memberCrv]]
+	curve, known := curves[str[testMemberCrv]]
 	x, okX := referenceParam(str[memberX])
 	y, okY := referenceParam(str[memberY])
 	if !known || !okX || !okY || len(x) != len(y) {

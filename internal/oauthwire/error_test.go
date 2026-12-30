@@ -22,34 +22,6 @@ type errorParts struct {
 	code, description string
 }
 
-func TestErrorMembers(t *testing.T) {
-	t.Parallel()
-	cases := []struct {
-		body string
-		want errorParts
-	}{
-		{`{"error":"invalid_grant","error_description":"expired\tcode"}`, errorParts{"invalid_grant", "expired\tcode"}},
-		{` {"error_description":"d","error":"invalid_client"} `, errorParts{"invalid_client", "d"}},
-		{`{"message":"nope"}`, errorParts{"", `{"message":"nope"}`}},
-		{`{"error":"invalid_grant"`, errorParts{"", `{"error":"invalid_grant"`}},
-		{`{"error":"slow_down","error_description":null,"x":{}}`, errorParts{"slow_down", ""}},
-		{`{"error":null,"error_description":"d"}`, errorParts{"", `{"error":null,"error_description":"d"}`}},
-		{`{"error":"a","error":"b"}`, errorParts{"", `{"error":"a","error":"b"}`}},
-		{`{"error":"a","x":{"k":1,"k":2}}`, errorParts{"", `{"error":"a","x":{"k":1,"k":2}}`}},
-		{`{"error":7}`, errorParts{"", `{"error":7}`}},
-		{`{"error":" ","error_description":"d"}`, errorParts{"", `{"error":" ","error_description":"d"}`}},
-		{`{"error":"a","error_description":[]}`, errorParts{"", `{"error":"a","error_description":[]}`}},
-		{"  upstream down\n", errorParts{"", downText}},
-		{"", errorParts{}},
-	}
-	for _, tc := range cases {
-		code, description := errorMembers([]byte(tc.body))
-		if got := (errorParts{code, description}); got != tc.want {
-			t.Fatalf("errorMembers(%q) = %+v, want %+v", tc.body, got, tc.want)
-		}
-	}
-}
-
 func TestErrorMembersTruncates(t *testing.T) {
 	t.Parallel()
 	x254, x256 := strings.Repeat(oneByte, excerptBytes-2), strings.Repeat(oneByte, excerptBytes)
@@ -59,10 +31,8 @@ func TestErrorMembersTruncates(t *testing.T) {
 	}{
 		{x256, x256},
 		{x256 + "y", x256},
-		{x254 + "\xff", x254},
 		{x254 + " é", x254},
-		{x254 + "xé", x254 + oneByte},
-		{strings.Repeat(" ", padding) + downText, downText},
+		{strings.Repeat(" \u2003", padding) + downText + "\n", downText},
 		{"\xff\t upstream down \xff", downText},
 	}
 	for _, tc := range cases {
@@ -90,10 +60,18 @@ func TestExcerptCopies(t *testing.T) {
 func FuzzErrorMembers(f *testing.F) {
 	for _, body := range []string{
 		`{"error":"invalid_grant","error_description":"d"}`, `{"error":null}`, `{"ERROR":"x"}`, `{"error":"  "}`,
+		"{\n\"error\": \"x\",\n\"error_description\": \"d\"\n}\n",
 		`{"error":"a","error":"b"}`, "  upstream down", `{"error":"x","error_description":7}`, `{"error":"\ud800"}`,
 		`{"error":"x","error_description":null}`, `{"error":7}`, `[{"error":"x"}]`,
-		`{"error":"x","y":[{"k":1,"k":2}]}`, `{"error":"x","y":[{"k":1},{"k":2}]}`,
+		`{"error":"x","y":[{"k":1,"k":2}]}`, `{"error":"x","y":[{"k":1},{"k":2}]}`, `{"error":"x","y":{}}`,
+		`{"error":null,"error_description":"d"}`, ` {"error_description":"a\tb","error":"x"} `, `{"error":"x"`, "",
+		"\u2003down", `{"error":"x","y":` + strings.Repeat("[", 32) + strings.Repeat("]", 32) + `}`,
+		oddText + "/", oddText + "=", `{"error":` + oddJSON + `/","error_description":` + oddJSON + `="}`,
+		`{"error":` + oddJSON + `=","error_description":` + oddJSON + `/"}`,
 	} {
+		f.Add(body)
+	}
+	for _, body := range variations(f, `{"error":"invalid_grant","error_description":"d"}`) {
 		f.Add(body)
 	}
 	f.Fuzz(func(t *testing.T, body string) {

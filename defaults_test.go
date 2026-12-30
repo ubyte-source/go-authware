@@ -1,7 +1,6 @@
 package authware
 
 import (
-	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -14,39 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"testing/synctest"
-	"time"
-
-	"github.com/ubyte-source/go-authware/v2/secret"
 )
-
-// skewSeconds is the default clock skew in seconds.
-const skewSeconds = 30
-
-func TestDefaultRealm(t *testing.T) {
-	g := mustGate(t, &Config{Mode: ModeBearer, Bearer: BearerConfig{Token: secret.New(testLongSecret)}})
-	if g.realm != "restricted" {
-		t.Fatalf("realm = %q, want %q", g.realm, "restricted")
-	}
-}
-
-// TestDefaultClockSkew checks a default OAuth config admits, at testUnix, a token
-// expired 30s ago and refuses one expired 31s ago as ErrTokenExpired.
-func TestDefaultClockSkew(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		time.Sleep(time.Until(time.Unix(testUnix, 0)))
-		a := newTestOAuth(t, &validOAuth().OAuth, nil)
-		for age, want := range map[int]error{skewSeconds: nil, skewSeconds + 1: ErrTokenExpired} {
-			expired := signToken(t, algHS256, []byte(testLongSecret), "",
-				claimsWith(map[string]any{claimExp: testUnix - age}))
-			id, err := a.validateToken(t.Context(), expired)
-			if !errors.Is(err, want) || (err == nil) == (id == nil) {
-				t.Errorf("validateToken(expired %ds ago) = %+v, %v, want %v and an identity only without error", age,
-					id, err, want)
-			}
-		}
-	})
-}
 
 // limitsHeading opens the limits table of the security policy.
 const limitsHeading = "## Operational Limits"
@@ -55,13 +22,16 @@ const limitsHeading = "## Operational Limits"
 // named by its package directory, that pin its value at the bound and one past it.
 func limitProbes() map[string][]string {
 	probes := map[string][]string{
-		"JWT length": {".:TestParseJWS", ".:TestOAuthAuthenticatorValidateTokenHMAC"},
+		"JWT length": {".:TestParseJWS"},
 		"JWKS body":  {".:TestKeySourceFetchSizeLimit", ".:TestKeySourceGet"},
 		"Reasons a refused JWKS keeps for its unusable keys": {
 			".:TestParseJWKSKeepsTheFirstReasons", ".:TestParseJWKSRefusalIsBounded",
 		},
 		"Discovery document": {".:TestIssuerDiscover", ".:TestIssuerDiscoverRejects"},
-		"JSON nesting":       {"internal/jsonobj:TestIterate", "internal/jsonobj:TestIterateRejects"},
+		"JSON nesting": {
+			"internal/jsonobj:TestIterateCostIsLinear", "internal/jsonobj:TestIterateRefusalAllocs",
+			"internal/jsonobj:TestWalk", "internal/jsonobj:TestWalkRejects",
+		},
 		"Facade `/register` and `/token` request bodies": {
 			".:TestFacadeServeRegisterBodyLimit", ".:TestFacadeServeTokenBodyLimit",
 		},
@@ -71,7 +41,6 @@ func limitProbes() map[string][]string {
 		"RSA exponent":                    {".:TestParseJWK", ".:TestParseJWKNamesTheFault"},
 		"EC curves": {
 			".:TestParseJWK", ".:TestParseJWKKeys", ".:TestOAuthAuthenticatorValidateToken", ".:TestParseJWKRejects",
-			".:TestParseECKeyRejects",
 		},
 	}
 	maps.Copy(probes, answerProbes())
@@ -86,16 +55,16 @@ func limitProbes() map[string][]string {
 func answerProbes() map[string][]string {
 	return map[string][]string{
 		"Token endpoint response (`cred`, facade relay), login answer (`cred.NewLogin`)": {
-			"cred:TestTokenEndpointPostBodyLimit", ".:TestFacadeServeTokenAnswerLimit",
+			"cred:TestTokenEndpointPostBodyLimit", ".:TestFacadeServeTokenBodyLimit",
 			"internal/oauthwire:TestSendRejects", "cred:TestLoginEndpointLoginSize",
 		},
 		"Cloud metadata response": {"cred:TestMetadataSourceTokenOversized"},
 		"Token endpoint, login, metadata and discovery error answer read (`cred`, root)": {
-			"internal/oauthwire:TestReadHead", "internal/oauthwire:TestFetchReadsTheStatusFirst",
+			"internal/oauthwire:TestFetchReadsTheStatusFirst",
 		},
 		"`cred.NewTransport` 401 answer drained before its retry": {"cred:TestDrain"},
 		"Token endpoint error code and description kept":          {"internal/oauthwire:TestErrorMembersTruncates"},
-		"`replay` body read":           {"replay:TestSignerSignBodyLimit", "replay:TestBodyDigest"},
+		"`replay` body read":           {"replay:TestSignerSignAllocs", "replay:TestBodyDigest"},
 		"Secrets file (`secret.File`)": {"secret:TestDecodeFileLimit", "secret:TestFileRefusesSpecialFiles"},
 		"`cred.NewSigV4` signed body": {
 			"cred:TestSigV4PayloadHashLimit", "cred:TestSigV4SignRefusesBodies", "cred:TestSigV4SignUnsignedPayload",
@@ -119,7 +88,7 @@ func loginProbes() map[string][]string {
 			"cred:TestRefusalWait", "cred:TestSessionsTokenRefusedTenant", "cred:TestTenantLoginTokenLimitedAlone",
 		},
 		"Tenants that never opened denied alone before another of them waits": {
-			"cred:TestAccountCrowded", "cred:TestTenantLoginTokenStrays",
+			"cred:TestTenantLoginTokenStrays",
 		},
 		"Wait of every login after refused credentials": {
 			"cred:TestRefusalWait", "cred:TestTenantLoginTokenRefusedAccount", "cred:TestTenantLoginTokenRefusals",
@@ -138,11 +107,11 @@ func loginProbes() map[string][]string {
 func secretProbes() map[string][]string {
 	return map[string][]string{
 		"Bearer token, API key, replay key": {
-			".:TestMinSecretLen", ".:TestCheckLength", ".:TestBearerConfigValidate", ".:TestAPIKeyConfigValidate",
+			".:TestMinSecretLen", ".:TestBearerConfigValidate", ".:TestAPIKeyConfigValidate",
 			"replay:TestNewSigner", "replay:TestNewVerifier",
 		},
 		"HMAC secret":                      {".:TestMinSecretLen", ".:TestHMACKeyFits"},
-		"`replay.NewMemoryStore` capacity": {"replay:TestNewMemoryStore", "replay:TestMemoryStoreSeenCapacity"},
+		"`replay.NewMemoryStore` capacity": {"replay:TestNewMemoryStore", "replay:TestMemoryStoreSeenModel"},
 	}
 }
 
@@ -152,27 +121,28 @@ func timeProbes() map[string][]string {
 	return map[string][]string{
 		"Token lifetime": {
 			"internal/oauthwire:TestParseExpiresIn", "cred:TestParseEpoch", "cred:TestParseEpochCap",
-			"cred:TestParseMSIResponseFarExpiresOn",
 		},
-		"Clock skew (`ClockSkew`)":       {".:TestDefaultClockSkew", ".:TestConfigApplyDefaults"},
+		"Clock skew (`ClockSkew`)": {
+			".:TestConfigApplyDefaults", ".:FuzzClaimPolicyValidateClaims",
+		},
 		"Key cache TTL (`KeysCacheTTL`)": {".:TestConfigApplyDefaults", ".:TestCacheGetStale"},
 		"Fetch timeout (`FetchTimeout`, `Timeout` of each `cred` source)": {
 			".:TestConfigApplyDefaults", "cred:TestDefaultTimeout", "cred:TestNewRefreshToken",
 			"cred:TestNewCachedSourceDefaults",
 		},
-		"Stale keys and issuer metadata served while fetches fail": {".:TestStale", ".:TestCacheGetStale"},
+		"Stale keys and issuer metadata served while fetches fail": {".:TestCacheGetStale"},
 		"Backoff after a failed key or metadata fetch, a failed `cred.CachedSource` refresh, " +
 			"or a login without an answer or answered with 5xx": {
-			"internal/retry:TestBackoffWaiting", ".:TestCacheGetStale", "cred:TestCachedSourceTokenBackoff",
-			"cred:TestTenantLoginTokenOutage", "cred:TestSessionsTokenOutage",
+			"internal/retry:TestBackoffClaim", ".:TestCacheGetStale", "cred:TestCachedSourceTokenBackoff",
+			"cred:TestTenantLoginTokenApart", "cred:TestSessionsTokenLifetime",
 		},
 		"Forced key refresh interval": {".:TestOAuthAuthenticatorValidateTokenRenewsKeys", ".:TestKeySourceKey"},
 		"Token of a `cred.CachedSource`, session of a tenant (`cred.NewLogin`) dropped after a 401": {
 			"cred:TestCachedSourceInvalidatePaced", "cred:TestSessionsInvalidatePaced",
 		},
 		"`replay` window": {
-			"replay:TestWithWindow", "replay:TestNewVerifierConfigRejects", "replay:TestNewVerifierConfigDefaults",
-			"replay:TestVerifierVerifyWindow",
+			"replay:TestWithWindow", "replay:TestNewVerifierConfigRejects", "replay:TestNewVerifier",
+			"replay:TestVerifierVerifyRetention",
 		},
 		"`cred.NewCachedSource` refresh skew": {
 			"cred:TestNewCachedSourceDefaults", "cred:TestCachedSourceToken", "cred:TestCachedSourceTokenShortLifetime",
@@ -348,7 +318,8 @@ func checkLimitProbes(t *testing.T, rows map[string]string, tests map[string]boo
 	for param, names := range probes {
 		for _, name := range names {
 			_, test, _ := strings.Cut(name, ":")
-			if !tests[name] || !strings.HasPrefix(test, "Test") || rows[param] == "" {
+			runs := strings.HasPrefix(test, "Test") || strings.HasPrefix(test, "Fuzz")
+			if !tests[name] || !runs || rows[param] == "" {
 				t.Errorf("the probe %s of %q is no test of a row, want both", name, param)
 			}
 		}
