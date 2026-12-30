@@ -484,6 +484,24 @@ func TestMTLSAuthenticatorRendersTheDNOnce(t *testing.T) {
 	}
 }
 
+// BenchmarkSubjectDN renders the DN of a client certificate, against pkix.Name.String.
+func BenchmarkSubjectDN(b *testing.B) {
+	subject := testCert("admin", testOrg).Subject
+	if got, want := subjectDN(&subject), subject.String(); got != want {
+		b.Fatalf("subjectDN = %q, want %q", got, want)
+	}
+	for name, render := range map[string]func() string{
+		"subjectDN": func() string { return subjectDN(&subject) }, "pkix.Name.String": subject.String,
+	} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				render()
+			}
+		})
+	}
+}
+
 func BenchmarkMTLSAuthenticator(b *testing.B) {
 	const cn, dn = "client", "CN=admin,O=" + testOrg
 	pinned := testCert("pinned")
