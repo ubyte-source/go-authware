@@ -387,24 +387,32 @@ func TestCacheForceBackingOff(t *testing.T) {
 
 // TestCacheForcePausedFetch forces a refetch at now that a pause of the fetch itself
 // refuses: that is neither a failure nor a refetch, so the next force fetches at once.
+// An error that wraps the pause of another cache is a failure: the next force waits.
 func TestCacheForcePausedFetch(t *testing.T) {
 	now := time.Unix(testUnix, 1)
-	var calls int32
-	c := &cache[int32]{ttl: time.Hour, timeout: time.Second}
-	c.fetch = func(_ context.Context, at time.Time) (int32, error) {
-		calls++
-		if !at.Equal(now) {
-			t.Errorf("fetch at %v, want %v", at, now)
+	for _, tc := range []struct {
+		refusal, want error
+		value         int32
+	}{{errRetryBackoff, nil, 2}, {fmt.Errorf("test: %w", errRetryBackoff), errRetryBackoff, 0}} {
+		var calls int32
+		c := &cache[int32]{ttl: time.Hour, timeout: time.Second}
+		c.fetch = func(_ context.Context, at time.Time) (int32, error) {
+			calls++
+			if !at.Equal(now) {
+				t.Errorf("fetch at %v, want %v", at, now)
+			}
+			if calls == 1 {
+				return 0, tc.refusal
+			}
+			return calls, nil
 		}
-		if calls == 1 {
-			return 0, fmt.Errorf("test: %w", errRetryBackoff)
+		c.snap.Store(&snapshot[int32]{fetched: now, value: 1})
+		var gap retry.Backoff
+		_, refused := c.force(t.Context(), now, &gap)
+		if v, err := c.force(t.Context(), now, &gap); !errors.Is(refused, tc.refusal) || !errors.Is(err, tc.want) ||
+			v != tc.value {
+			t.Errorf("force twice = %v, then %d, %v, want %v, then %d, %v", refused, v, err, tc.refusal, tc.value,
+				tc.want)
 		}
-		return calls, nil
-	}
-	c.snap.Store(&snapshot[int32]{fetched: now, value: 1})
-	var gap retry.Backoff
-	_, refused := c.force(t.Context(), now, &gap)
-	if v, err := c.force(t.Context(), now, &gap); !errors.Is(refused, errRetryBackoff) || err != nil || v != 2 {
-		t.Fatalf("force twice = %v, then %d, %v, want errRetryBackoff, then 2", refused, v, err)
 	}
 }

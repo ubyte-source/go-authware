@@ -15,6 +15,10 @@ const staleAge = 24 * time.Hour
 
 var errRetryBackoff = errors.New("waiting after a failed fetch")
 
+// isPause reports whether err is the refusal of a pause itself. An error that wraps one
+// is the failure of a fetch, whose client met the pause of another cache.
+func isPause(err error) bool { return errors.Is(errRetryBackoff, err) }
+
 type snapshot[T any] struct {
 	fetched time.Time
 	value   T
@@ -131,7 +135,7 @@ func (c *cache[T]) refresh(ctx context.Context, now time.Time) (T, error) {
 	start := time.Now()
 	v, err := c.fetch(ctx, now)
 	if err != nil {
-		if !errors.Is(err, errRetryBackoff) {
+		if !isPause(err) {
 			c.backoff.Hold(now.Add(time.Since(start) + retry.After))
 		}
 		var zero T
