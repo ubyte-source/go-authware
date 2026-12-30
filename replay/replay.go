@@ -138,14 +138,8 @@ func (m *macScratch) keyedSum(st *macState, input []byte) []byte {
 const emptyBodyHex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 // hasBody reports whether r carries a body, which it lacks when its Body is nil or
-// http.NoBody, or when it is a server request, RequestURI set, whose ContentLength
-// is 0: net/http then gives it a Body that yields no byte.
-func hasBody(r *http.Request) bool {
-	if r.RequestURI != "" && r.ContentLength == 0 {
-		return false
-	}
-	return r.Body != nil && r.Body != http.NoBody
-}
+// http.NoBody.
+func hasBody(r *http.Request) bool { return r.Body != nil && r.Body != http.NoBody }
 
 // input returns the buffer of st holding the lines of the canonical input that
 // precede the timestamp, each followed by "\n": method, host, request URI and the

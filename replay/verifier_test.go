@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -435,6 +436,32 @@ func TestVerifierVerifyLateReplay(t *testing.T) {
 					"record expires: Verify = %v, want ErrTimestampSkew", name, err)
 			}
 		})
+	}
+}
+
+// TestCameWithBody decides which requests to verify have a body as the package comment
+// states: none with a nil Body or http.NoBody, nor a server request whose ContentLength
+// is 0.
+func TestCameWithBody(t *testing.T) {
+	t.Parallel()
+	server := func(body io.Reader) *http.Request {
+		return httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/p", body)
+	}
+	for _, tc := range []struct {
+		name string
+		r    *http.Request
+		want bool
+	}{
+		{"client, nil Body", &http.Request{}, false},
+		{"client, http.NoBody", &http.Request{Body: http.NoBody}, false},
+		{"client, Body of unknown length", &http.Request{Body: io.NopCloser(strings.NewReader(oneByte))}, true},
+		{"server, ContentLength 0", server(strings.NewReader("")), false},
+		{"server, unknown length", server(iotest.OneByteReader(strings.NewReader(oneByte))), true},
+	} {
+		if got := cameWithBody(tc.r); got != tc.want {
+			t.Errorf("%s (RequestURI %q, ContentLength %d): cameWithBody = %t, want %t", tc.name, tc.r.RequestURI,
+				tc.r.ContentLength, got, tc.want)
+		}
 	}
 }
 

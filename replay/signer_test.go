@@ -236,13 +236,13 @@ func TestSignerSignNilHeader(t *testing.T) {
 }
 
 // TestSignerSignBuffersBody signs a body without GetBody, which Sign swaps for a copy,
-// and one with GetBody, which it leaves, calling GetBody once: each is then read whole,
-// and GetBody gives it again.
+// here the one that a proxy gives a request it forwards, and one with GetBody, which it
+// leaves, calling GetBody once: each is then read whole, and GetBody gives it again.
 func TestSignerSignBuffersBody(t *testing.T) {
 	t.Parallel()
 	s, v := newTestSigner(t), newTestVerifier(t)
 	buffered, rewound := newRequest(t, http.MethodPut, testURL, ""), newRequest(t, http.MethodPut, testURL, testPayload)
-	buffered.Body = io.NopCloser(strings.NewReader(testPayload))
+	buffered.Body, buffered.RequestURI = io.NopCloser(strings.NewReader(testPayload)), "/"
 	getBody, calls := rewound.GetBody, 0
 	rewound.GetBody = func() (io.ReadCloser, error) {
 		calls++
