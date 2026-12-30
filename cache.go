@@ -42,15 +42,16 @@ type cache[T any] struct {
 }
 
 // get returns the value at now, refetching an expired one; while refetching
-// fails, stale decides whether the last value is served.
+// fails, stale decides whether the last value is served once the refetch ends.
 func (c *cache[T]) get(ctx context.Context, now time.Time) (T, error) {
 	snap := c.snap.Load()
 	if snap.youngerAt(now, c.ttl) {
 		return snap.value, nil
 	}
+	start := time.Now()
 	v, err := c.update(ctx, now)
 	if err != nil {
-		return stale(snap, now, err)
+		return stale(snap, now.Add(time.Since(start)), err)
 	}
 	return v, nil
 }

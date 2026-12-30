@@ -55,6 +55,7 @@ func (*keySource) accepts(alg algorithm) bool { return alg.kind != kindOct }
 // the set of the refetch in flight, or of one forced once per retry.After, else
 // in the cached set; a failed refetch or backoff leaves the keys unavailable.
 func (s *keySource) key(ctx context.Context, kid string, alg algorithm, now time.Time) (verificationKey, error) {
+	start := time.Now()
 	set, err := s.get(ctx, now)
 	if err != nil {
 		return nil, err
@@ -63,7 +64,7 @@ func (s *keySource) key(ctx context.Context, kid string, alg algorithm, now time
 	if !errors.Is(err, errNoKey) {
 		return key, err
 	}
-	fresh, refetchErr := s.sets.force(ctx, now, &s.forced)
+	fresh, refetchErr := s.sets.force(ctx, now.Add(time.Since(start)), &s.forced)
 	switch {
 	case errors.Is(errRetryBackoff, refetchErr):
 		return nil, s.refetchWaiting

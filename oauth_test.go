@@ -285,6 +285,39 @@ func TestOAuthAuthenticatorValidateToken(t *testing.T) {
 	})
 }
 
+// TestOAuthAuthenticatorValidateTokenSlowKeys judges the times of a token once its key
+// has arrived: one that expires while the keys are fetched is refused, and one that
+// becomes valid meanwhile admitted.
+func TestOAuthAuthenticatorValidateTokenSlowKeys(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const slow, skew = 9 * time.Second, 30 * time.Second
+		srv := newJWKSServer(t, jwksDocument(t, publicJWK(t, testRSAKey(), map[string]any{memberKid: kidA})))
+		client := srv.client()
+		served := client.Transport
+		client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			time.Sleep(slow)
+			return served.RoundTrip(r)
+		})
+		for _, tc := range []struct {
+			claim string
+			from  time.Duration
+			want  error
+		}{
+			{claimExp, slow - skew - time.Second, ErrTokenExpired}, {claimExp, slow - skew, nil},
+			{claimNbf, slow + skew, nil}, {claimNbf, slow + skew + time.Second, errNotYetValid},
+		} {
+			claims := liveClaims()
+			claims[tc.claim] = time.Now().Add(tc.from).Unix()
+			token := signToken(t, algRS256, testRSAKey(), kidA, claims)
+			id, err := newTestOAuth(t, jwksOAuth(), client).validateToken(t.Context(), token)
+			if !errors.Is(err, tc.want) || (id == nil) != (tc.want != nil) {
+				t.Errorf("validateToken(%s %v from now) after a fetch of 9s = %+v, %v, want %v", tc.claim, tc.from, id,
+					err, tc.want)
+			}
+		}
+	})
+}
+
 // TestOAuthAuthenticatorValidateTokenAccessType requires, at testUnix, the
 // at+jwt type of the header when the config asks for it, before it fetches a key.
 func TestOAuthAuthenticatorValidateTokenAccessType(t *testing.T) {

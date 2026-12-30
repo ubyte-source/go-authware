@@ -101,25 +101,49 @@ func runKeyStepsRS256(t *testing.T, s *keySource, srv *jwksServer, steps []keySt
 // TestKeySourceKey asks for a kid the key set lacks, or whose key does not fit the alg:
 // the set is refetched once per retry.After, until a rotation publishes the kid.
 func TestKeySourceKey(t *testing.T) {
-	srv := newJWKSServer(t, jwksDocument(t, publicJWK(t, testRSAKey(), map[string]any{memberKid: "a"})))
-	s := newTestKeySource(srv.client())
-	runKeyStepsRS256(t, s, srv, []keyStep{
-		{at: 0, kid: "a", served: 1},
-		{at: time.Second, kid: "b", want: errNoKey, served: 2},
-		{at: 2 * time.Second, kid: "b", want: errNoKey, served: 2},
-		{at: 31*time.Second - time.Nanosecond, kid: "b", want: errNoKey, served: 2},
+	synctest.Test(t, func(t *testing.T) {
+		srv := newJWKSServer(t, jwksDocument(t, publicJWK(t, testRSAKey(), map[string]any{memberKid: "a"})))
+		s := newTestKeySource(srv.client())
+		runKeyStepsRS256(t, s, srv, []keyStep{
+			{at: 0, kid: "a", served: 1},
+			{at: time.Second, kid: "b", want: errNoKey, served: 2},
+			{at: 2 * time.Second, kid: "b", want: errNoKey, served: 2},
+			{at: 31*time.Second - time.Nanosecond, kid: "b", want: errNoKey, served: 2},
+		})
+		srv.set(http.StatusOK, jwksDocument(t, publicJWK(t, testRSAKey2(), map[string]any{memberKid: "b"})))
+		runKeyStepsRS256(t, s, srv, []keyStep{
+			{at: 31 * time.Second, kid: "b", served: 3},
+			{at: 32 * time.Second, kid: "b", served: 3},
+			{at: 33 * time.Second, kid: "a", want: errNoKey, served: 3},
+		})
+		srv.set(http.StatusOK, jwksDocument(t, publicJWK(t, mustEdKey(t), map[string]any{memberKid: "c"})))
+		runKeyStepsRS256(t, s, srv, []keyStep{
+			{at: 2 * time.Minute, kid: "c", want: errNoKey, served: 4},
+			{at: 3 * time.Minute, kid: "c", want: errNoKey, served: 5},
+			{at: 4 * time.Minute, want: errNoKey, served: 6},
+		})
 	})
-	srv.set(http.StatusOK, jwksDocument(t, publicJWK(t, testRSAKey2(), map[string]any{memberKid: "b"})))
-	runKeyStepsRS256(t, s, srv, []keyStep{
-		{at: 31 * time.Second, kid: "b", served: 3},
-		{at: 32 * time.Second, kid: "b", served: 3},
-		{at: 33 * time.Second, kid: "a", want: errNoKey, served: 3},
-	})
-	srv.set(http.StatusOK, jwksDocument(t, publicJWK(t, mustEdKey(t), map[string]any{memberKid: "c"})))
-	runKeyStepsRS256(t, s, srv, []keyStep{
-		{at: 2 * time.Minute, kid: "c", want: errNoKey, served: 4},
-		{at: 3 * time.Minute, kid: "c", want: errNoKey, served: 5},
-		{at: 4 * time.Minute, want: errNoKey, served: 6},
+}
+
+// TestKeySourceKeySlowFetch refetches a set that lacks the kid as soon as it arrives,
+// and again 30s after that refetch started, however long the first fetch took.
+func TestKeySourceKeySlowFetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const slow = time.Second - time.Nanosecond
+		srv := newJWKSServer(t, jwksDocument(t, publicJWK(t, testRSAKey(), map[string]any{memberKid: "a"})))
+		client := srv.client()
+		served := client.Transport
+		client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if srv.hits.Load() == 0 {
+				time.Sleep(slow)
+			}
+			return served.RoundTrip(r)
+		})
+		runKeyStepsRS256(t, newTestKeySource(client), srv, []keyStep{
+			{at: 0, kid: "b", want: errNoKey, served: 2},
+			{at: slow + fetchPause - time.Nanosecond, kid: "b", want: errNoKey, served: 2},
+			{at: slow + fetchPause, kid: "b", want: errNoKey, served: 3},
+		})
 	})
 }
 
