@@ -60,7 +60,7 @@ func (v *Verifier) Verify(ctx context.Context, r *http.Request) error {
 		return ErrTimestampSkew
 	}
 	var body *[sha256.Size]byte
-	if hasBody(r) {
+	if cameWithBody(r) {
 		var sum [sha256.Size]byte
 		if sum, err = bodyDigest(r); err != nil {
 			return err
@@ -88,7 +88,7 @@ const retryAfter = "1"
 func (v *Verifier) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		verified := r
-		if hasBody(r) {
+		if cameWithBody(r) {
 			c := *r
 			verified = &c
 		}
@@ -102,6 +102,12 @@ func (v *Verifier) Middleware(next http.Handler) http.Handler {
 			reply.Error(w, http.StatusServiceUnavailable, reply.RetryAfter, retryAfter)
 		}
 	})
+}
+
+// cameWithBody reports whether r, a request to verify, has a body: net/http gives a
+// server request, RequestURI set, whose ContentLength is 0 a Body that yields no byte.
+func cameWithBody(r *http.Request) bool {
+	return hasBody(r) && (r.RequestURI == "" || r.ContentLength != 0)
 }
 
 // admits reports whether the window admits the timestamp unix now, from unix-window

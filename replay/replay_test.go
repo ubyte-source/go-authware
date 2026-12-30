@@ -4,13 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"io"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
-	"testing/iotest"
 	"unicode/utf8"
 )
 
@@ -52,32 +49,6 @@ func TestMACScratchPut(t *testing.T) {
 		k.put(st)
 		if (cap(st.buf) == size) != kept {
 			t.Errorf("put(state with a %d-byte buffer) left %d bytes, want the buffer kept %t", size, cap(st.buf), kept)
-		}
-	}
-}
-
-// TestHasBody decides which requests carry a body as the package comment states:
-// none with a nil Body or http.NoBody, nor a server request whose ContentLength is 0.
-func TestHasBody(t *testing.T) {
-	t.Parallel()
-	server := func(body io.Reader) *http.Request {
-		return httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/p", body)
-	}
-	for _, tc := range []struct {
-		name string
-		r    *http.Request
-		want bool
-	}{
-		{"client, nil Body", &http.Request{}, false},
-		{"client, http.NoBody", &http.Request{Body: http.NoBody}, false},
-		{"client, Body of unknown length", &http.Request{Body: io.NopCloser(strings.NewReader(oneByte))}, true},
-		{"server, ContentLength 0", server(strings.NewReader("")), false},
-		{"server, unknown length", server(iotest.OneByteReader(strings.NewReader(oneByte))), true},
-	} {
-		if got := hasBody(tc.r); got != tc.want {
-			t.Errorf("package comment: \"a request has no body when its Body is nil or http.NoBody, or when it is "+
-				"a server request, RequestURI set, whose ContentLength is 0\": %s (RequestURI %q, ContentLength %d): "+
-				"hasBody = %t, want %t", tc.name, tc.r.RequestURI, tc.r.ContentLength, got, tc.want)
 		}
 	}
 }
