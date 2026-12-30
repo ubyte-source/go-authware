@@ -63,8 +63,8 @@ func (a *staticAuthenticator) challengeScheme() string { return a.scheme.name }
 
 func (a *staticAuthenticator) mode() Mode { return a.id.mode }
 
-// credential returns the value of keyHeader when it is set and sent once, else
-// the credential of the Authorization header.
+// credential returns the value of keyHeader, refused when sent more than once, or
+// the credential of the Authorization header when keyHeader is not set or not sent.
 func (a *staticAuthenticator) credential(r *http.Request) (string, *authError) {
 	values := r.Header[a.keyHeader]
 	switch {
