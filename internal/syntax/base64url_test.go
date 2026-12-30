@@ -8,26 +8,13 @@ import (
 )
 
 // prefix is the text AppendSegment appends to.
-const prefix = "p"
-
-func TestAppendSegment(t *testing.T) {
-	t.Parallel()
-	for in, want := range map[string]string{
-		"": "", "AA": "\x00", "_-8": "\xff\xef", "eyJhIjoxfQ": `{"a":1}`,
-	} {
-		if got, ok := AppendSegment([]byte(prefix), in); !ok || string(got) != prefix+want {
-			t.Errorf("AppendSegment(p, %q) = %q, %v, want %q", in, got, ok, prefix+want)
-		}
-	}
-	for _, in := range []string{"AB", "AA==", "A", "A\nA", "A\rA", "\nAA", "\rAA", "A A", "+/AA", "AA."} {
-		if got, ok := AppendSegment([]byte(prefix), in); ok || string(got) != prefix {
-			t.Errorf("AppendSegment(p, %q) = %q, %v, want p and a refusal", in, got, ok)
-		}
-	}
-}
+const prefix = " a text, longer than the 64 bytes that a cut might keep, to append to"
 
 func FuzzAppendSegment(f *testing.F) {
-	for _, s := range []string{"", "AA", "AB", "_-8", "A\nA", "AA==", "+/AA", "eyJhIjoxfQ"} {
+	for _, s := range []string{
+		"", "AA", "AB", "_-8", "A\nA", "AA==", "+/AA", "eyJhIjoxfQ", "A", "A\rA", "\nAA", "\rAA", "A A", "AA.", "AAAA!",
+		"AA/", strings.Repeat("Aa0_", 17),
+	} {
 		f.Add(s)
 	}
 	f.Fuzz(func(t *testing.T, s string) {
@@ -37,7 +24,7 @@ func FuzzAppendSegment(f *testing.F) {
 		got, ok := AppendSegment([]byte(prefix), s)
 		if ok != want || (ok && !bytes.Equal(got, append([]byte(prefix), lenient...))) || (!ok &&
 			string(got) != prefix) {
-			t.Fatalf("AppendSegment(p, %q) = %q, %v; want p%q, %v", s, got, ok, lenient, want)
+			t.Fatalf("AppendSegment(%q, %q) = %q, %v; want %q after it, %v", prefix, s, got, ok, lenient, want)
 		}
 	})
 }

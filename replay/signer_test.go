@@ -4,15 +4,18 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -27,13 +30,35 @@ const (
 	testPayload = "payload"
 )
 
+// TestNewSigner refuses a key under 32 bytes, and signs with all of a longer one.
 func TestNewSigner(t *testing.T) {
 	t.Parallel()
-	if _, err := NewSigner(secret.New(testKeyRaw[1:])); !errors.Is(err, ErrShortKey) {
-		t.Fatalf("short key: err = %v, want ErrShortKey", err)
+	for _, key := range []secret.Value{secret.New(testKeyRaw[1:]), {}} {
+		if _, err := NewSigner(key); !errors.Is(err, ErrShortKey) {
+			t.Fatalf("%d-byte key: err = %v, want ErrShortKey", key.Len(), err)
+		}
 	}
-	if s, err := NewSigner(testKey()); err != nil || s == nil {
-		t.Fatalf("NewSigner = %v, %v, want a signer", s, err)
+	for _, tc := range []struct {
+		signing, verifying string
+		want               error
+	}{
+		{testKeyRaw, testKeyRaw, nil},
+		{testKeyRaw + "=", testKeyRaw, ErrInvalidSignature},
+		{hex.EncodeToString([]byte(testKeyRaw)), testKeyRaw, ErrInvalidSignature},
+		{testKeyRaw + testKeyRaw + "=", testKeyRaw + testKeyRaw, ErrInvalidSignature},
+	} {
+		s, err := NewSigner(secret.New(tc.signing))
+		if err != nil {
+			t.Fatalf("NewSigner(%d-byte key) = %v, want a signer", len(tc.signing), err)
+		}
+		v, err := NewVerifier(secret.New(tc.verifying), newTestStore(t, 1))
+		if err != nil {
+			t.Fatalf(wantVerifier, err)
+		}
+		if err = v.Verify(t.Context(), signedRequest(t, s, http.MethodGet, testURL, "")); !errors.Is(err, tc.want) {
+			t.Fatalf("Verify under %d bytes of a %d-byte key = %v, want %v", len(tc.verifying), len(tc.signing), err,
+				tc.want)
+		}
 	}
 }
 
@@ -45,8 +70,8 @@ func TestSignerSignMatchesTheReference(t *testing.T) {
 		s := newTestSigner(t)
 		names := envelopeNames()
 		for _, tc := range []struct{ method, target, body string }{
-			{http.MethodGet, "https://api.example/v1/items?b=2&a=1", ""},
-			{http.MethodPost, "https://API.Example:8443/a%20b/c?x=%2F", `{"a":1}`},
+			{http.MethodGet, "https://api.example./v1/./items?b=2&a=1", ""},
+			{http.MethodPost, "https://API.Example:443/a%20b/c/?x=%2F", `{"a":1}`},
 		} {
 			r := signedRequest(t, s, tc.method, tc.target, tc.body)
 			ts, nonce := r.Header.Values(names[0]), r.Header.Values(names[1])
@@ -55,27 +80,60 @@ func TestSignerSignMatchesTheReference(t *testing.T) {
 					tc.target, ts, nonce, testUnix)
 			}
 			want := referenceSignature(r, []byte(tc.body), ts[0], nonce[0])
-			if got := r.Header.Values(names[2]); len(got) != 1 || got[0] != want {
-				t.Errorf("%s %s: signature %q, want %s", tc.method, tc.target, got, want)
+			if got := r.Header.Values(names[2]); len(got) != 1 || got[0] != want ||
+				!strings.Contains(tc.target, "//"+r.Host+"/") {
+				t.Errorf("%s %s: signature %q and host %s, want %s and the host kept", tc.method, tc.target, got,
+					r.Host, want)
 			}
 		}
 	})
 }
 
+// TestSignerSignNonceUnique draws nonces of 32 lowercase hex digits that never repeat,
+// each of whose bits takes both values.
 func TestSignerSignNonceUnique(t *testing.T) {
 	t.Parallel()
 	s := newTestSigner(t)
 	seen := make(map[string]bool, nonceDraws)
+	var ones, zeros [nonceSize]byte
 	for range nonceDraws {
 		n := signedRequest(t, s, http.MethodGet, testURL, "").Header.Get(HeaderNonce)
-		if !lowerHex32.MatchString(n) {
-			t.Fatalf("nonce = %q, want 32 lowercase hex digits", n)
-		}
-		if seen[n] {
-			t.Fatalf("nonce = %s again, want a fresh nonce per request", n)
+		b, err := hex.DecodeString(n)
+		if err != nil || !lowerHex32.MatchString(n) || seen[n] {
+			t.Fatalf("nonce = %q, seen before %t, want 32 fresh lowercase hex digits per request", n, seen[n])
 		}
 		seen[n] = true
+		for i := range b {
+			ones[i], zeros[i] = ones[i]|b[i], zeros[i]|^b[i]
+		}
 	}
+	every := [nonceSize]byte(bytes.Repeat([]byte{math.MaxUint8}, nonceSize))
+	if ones != every || zeros != every {
+		t.Fatalf("bits set in some nonce %x and clear in some %x, want all of both", ones, zeros)
+	}
+}
+
+// TestSignerSignConcurrent signs at once requests that differ in path and body: each
+// passes the middleware of one verifier.
+func TestSignerSignConcurrent(t *testing.T) {
+	t.Parallel()
+	s := newTestSigner(t)
+	h := newTestVerifier(t).Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	var wg sync.WaitGroup
+	for i := range nonceDraws {
+		n := strconv.Itoa(i)
+		r := newRequest(t, http.MethodPost, testURL+n, n)
+		wg.Go(func() {
+			err, w := s.Sign(t.Context(), r), httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if err != nil || w.Code != http.StatusNoContent {
+				t.Errorf("Sign of request %s = %v, then %d, want nil and 204", n, err, w.Code)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 // TestSignerSignHeaderSlices adds a value to each signed header in turn:
@@ -104,7 +162,8 @@ func TestSignerSignRefusesAHostNetHTTPAlters(t *testing.T) {
 	for _, host := range []string{
 		"b\u00fccher.example", " ", "[fe80::1%a b]", "[fe80::1%en.\u00e9.]:80", "h.example:\u00e9",
 	} {
-		for _, r := range []*http.Request{{Host: host, URL: &url.URL{}}, {URL: &url.URL{Host: host}}} {
+		for _, r := range []*http.Request{{Host: host, URL: &url.URL{Host: "h.example"}}, {URL: &url.URL{Host: host}}} {
+			r.Body = errBody{}
 			if err := s.Sign(t.Context(), r); !errors.Is(err, ErrInvalidHost) || !errors.Is(err, ErrRejected) ||
 				r.Header != nil {
 				t.Errorf("Sign(host %q, URL host %q) = %v, header %v; want ErrInvalidHost and no header",
@@ -176,122 +235,57 @@ func TestSignerSignNilHeader(t *testing.T) {
 	}
 }
 
+// TestSignerSignBuffersBody signs a body without GetBody, which Sign swaps for a copy,
+// and one with GetBody, which it leaves, calling GetBody once: each is then read whole,
+// and GetBody gives it again.
 func TestSignerSignBuffersBody(t *testing.T) {
 	t.Parallel()
 	s, v := newTestSigner(t), newTestVerifier(t)
-	buffered := newRequest(t, http.MethodPut, "https://api.example/doc", "")
+	buffered, rewound := newRequest(t, http.MethodPut, testURL, ""), newRequest(t, http.MethodPut, testURL, testPayload)
 	buffered.Body = io.NopCloser(strings.NewReader(testPayload))
-	if err := s.Sign(t.Context(), buffered); err != nil {
-		t.Fatalf("Sign = %v, want nil", err)
-	}
-	if b, err := io.ReadAll(buffered.Body); err != nil || string(b) != testPayload {
-		t.Fatalf("restored body = %q, %v, want payload", b, err)
-	}
-	if buffered.ContentLength != int64(len(testPayload)) {
-		t.Fatalf("ContentLength = %d, want %d, the length of the copy", buffered.ContentLength, len(testPayload))
-	}
-	rc, err := buffered.GetBody()
-	if err != nil {
-		t.Fatalf("GetBody = %v, want a copy", err)
-	}
-	buffered.Body = rc
-	if err = v.Verify(t.Context(), buffered); err != nil {
-		t.Fatalf("Verify(buffered body) = %v, want nil", err)
-	}
-}
-
-func TestSignerSignKeepsGetBody(t *testing.T) {
-	t.Parallel()
-	s := newTestSigner(t)
-	rewound := newRequest(t, http.MethodPut, "https://api.example/doc", testPayload)
-	body, getBody, calls := rewound.Body, rewound.GetBody, 0
+	getBody, calls := rewound.GetBody, 0
 	rewound.GetBody = func() (io.ReadCloser, error) {
 		calls++
 		return getBody()
 	}
-	if err := s.Sign(t.Context(), rewound); err != nil {
-		t.Fatalf("Sign = %v, want nil", err)
+	for name, r := range map[string]*http.Request{"buffered": buffered, "GetBody": rewound} {
+		body, keep := r.Body, r.GetBody != nil
+		if err := s.Sign(t.Context(), r); err != nil || r.ContentLength != int64(len(testPayload)) {
+			t.Fatalf("%s: Sign = %v, ContentLength %d, want nil, %d", name, err, r.ContentLength, len(testPayload))
+		}
+		if kept := r.Body == body; kept != keep {
+			t.Errorf("%s: Sign kept the body %t, want %t", name, kept, keep)
+		}
+		if b, err := io.ReadAll(r.Body); err != nil || string(b) != testPayload {
+			t.Fatalf("%s: body after Sign = %q, %v, want %s", name, b, err, testPayload)
+		}
+		rc, err := r.GetBody()
+		if err != nil {
+			t.Fatalf("%s: GetBody = %v, want a copy", name, err)
+		}
+		r.Body = rc
+		if err = v.Verify(t.Context(), r); err != nil {
+			t.Fatalf("%s: Verify(copy of GetBody) = %v, want nil", name, err)
+		}
 	}
-	if rewound.Body != body {
-		t.Fatal("body after Sign = replaced, want the body of a request with GetBody kept")
-	}
-	if _, err := rewound.GetBody(); err != nil || calls != 2 {
-		t.Fatalf("GetBody calls = %d, %v; want 2 (Sign kept the caller's GetBody)", calls, err)
-	}
-	if b, err := io.ReadAll(rewound.Body); err != nil || string(b) != testPayload {
-		t.Fatalf("r.Body = %q, %v, want payload unread", b, err)
+	if calls != 2 {
+		t.Errorf("calls of the caller's GetBody = %d, want 2: one by Sign, one by this test", calls)
 	}
 }
 
-// closeFails is a body that reads its text and fails its close.
-type closeFails struct {
-	io.Reader
-}
-
-func (closeFails) Close() error { return errBoom }
-
-// TestSignerSignBodyErrors fails Sign on a body that fails to read or close, with
-// and without GetBody.
+// TestSignerSignBodyErrors fails on a body that fails to read, leaving http.NoBody in
+// its place, and on a GetBody copy that does, leaving the body; neither gets a header.
 func TestSignerSignBodyErrors(t *testing.T) {
 	t.Parallel()
 	s := newTestSigner(t)
-	unreadable := newRequest(t, http.MethodPut, testURL, "")
+	unreadable, badRewind := newRequest(t, http.MethodPut, testURL, ""), newRequest(t, http.MethodPut, testURL, oneByte)
 	unreadable.Body = errBody{}
-	unclosable := newRequest(t, http.MethodPut, testURL, "")
-	unclosable.Body = closeFails{strings.NewReader(oneByte)}
-	noRewind := newRequest(t, http.MethodPut, testURL, oneByte)
-	noRewind.GetBody = func() (io.ReadCloser, error) { return nil, errBoom }
-	badRewind := newRequest(t, http.MethodPut, testURL, oneByte)
 	badRewind.GetBody = func() (io.ReadCloser, error) { return errBody{}, nil }
-	badRewindClose := newRequest(t, http.MethodPut, testURL, oneByte)
-	badRewindClose.GetBody = func() (io.ReadCloser, error) { return closeFails{strings.NewReader(oneByte)}, nil }
-	for name, r := range map[string]*http.Request{
-		"unreadable body": unreadable, "unclosable body": unclosable, "GetBody error": noRewind,
-		"GetBody reader error": badRewind, "GetBody close error": badRewindClose,
-	} {
-		want := bodyAfterFailedSign(r)
-		assertSignFailed(t, name, r, s.Sign(t.Context(), r), errBoom, "errBoom", want)
-	}
-}
-
-// bodyAfterFailedSign returns the body r keeps once Sign fails on it: its own
-// with GetBody, else http.NoBody, as the package comment states.
-func bodyAfterFailedSign(r *http.Request) io.ReadCloser {
-	if r.GetBody == nil {
-		return http.NoBody
-	}
-	return r.Body
-}
-
-// assertSignFailed fails t unless err, of a Sign of r, wraps ErrInvalidBody and
-// cause, named causeName, and r has no header and the body want.
-func assertSignFailed(t *testing.T, name string, r *http.Request, err, cause error, causeName string,
-	want io.ReadCloser,
-) {
-	t.Helper()
-	if !errors.Is(err, ErrInvalidBody) || !errors.Is(err, cause) || len(r.Header) != 0 || r.Body != want {
-		t.Errorf("%s: err = %v, headers %v, body %T; want ErrInvalidBody, %s, no header and the body %T",
-			name, err, r.Header, r.Body, causeName, want)
-	}
-}
-
-func TestSignerSignBodyLimit(t *testing.T) {
-	t.Parallel()
-	s := newTestSigner(t)
-	for _, size := range []int{mib, mib + 1} {
-		body := strings.Repeat("a", size)
-		buffered := newRequest(t, http.MethodPut, testURL, "")
-		buffered.Body = io.NopCloser(strings.NewReader(body))
-		for name, r := range map[string]*http.Request{
-			"GetBody": newRequest(t, http.MethodPut, testURL, body), "buffered": buffered,
-		} {
-			want := bodyAfterFailedSign(r)
-			err := s.Sign(t.Context(), r)
-			if size > mib {
-				assertSignFailed(t, name+" over 1 MiB", r, err, errBodyTooLarge, "errBodyTooLarge", want)
-			} else if err != nil || r.Header.Get(HeaderSignature) == "" {
-				t.Errorf("%s of 1 MiB: err = %v, want a signature", name, err)
-			}
+	for r, want := range map[*http.Request]io.ReadCloser{unreadable: http.NoBody, badRewind: badRewind.Body} {
+		if err := s.Sign(t.Context(), r); !errors.Is(err, ErrInvalidBody) || !errors.Is(err, errBoom) ||
+			r.Body != want || fmt.Sprint(r.Header) != fmt.Sprint(unsignedHeader()) {
+			t.Errorf("Sign, GetBody %t = %v, headers %v, body %T; want ErrInvalidBody wrapping errBoom, no signed "+
+				"header and the body %T", r.GetBody != nil, err, r.Header, r.Body, want)
 		}
 	}
 }

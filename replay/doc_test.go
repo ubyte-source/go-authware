@@ -59,14 +59,11 @@ const largeCapacity = 1024
 // clock of a synctest bubble starts.
 const testUnix = 946684800
 
-// windowSeconds is the documented default window, 5m, in seconds.
-const windowSeconds = 300
-
-// mib is one mebibyte, the body limit of signing and verifying.
-const mib = 1 << 20
-
 // oneByte is a one-byte header value or body.
 const oneByte = "x"
+
+// nonceSize is the number of random bytes in a nonce.
+const nonceSize = 16
 
 // lowerHex32 matches the 32 lowercase hex digits of a nonce.
 var lowerHex32 = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -79,8 +76,9 @@ func envelopeNames() [envelopeHeaders]string {
 	return [...]string{"X-Auth-Timestamp", "X-Auth-Nonce", "X-Auth-Signature"}
 }
 
-// testKeyRaw is the 32-byte fixture key; real keys must be random.
-const testKeyRaw = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+// testKeyRaw is the 32-byte fixture key, with a space at either end, a control and a
+// byte outside UTF-8; real keys must be random.
+const testKeyRaw = " b\x00\xffBBBBBBBBBBBBBBBBBBBBBBBBBBB "
 
 // errBoom is the error errBody returns and failing stubs carry.
 var errBoom = errors.New("test: boom")
@@ -118,9 +116,9 @@ func newTestStore(tb testing.TB, capacity int) *memoryStore {
 }
 
 // newTestVerifier returns a Verifier of testKey recording into a memory store.
-func newTestVerifier(tb testing.TB, opts ...VerifierOption) *Verifier {
+func newTestVerifier(tb testing.TB) *Verifier {
 	tb.Helper()
-	v, err := NewVerifier(testKey(), newTestStore(tb, largeCapacity), opts...)
+	v, err := NewVerifier(testKey(), newTestStore(tb, largeCapacity))
 	if err != nil {
 		tb.Fatalf(wantVerifier, err)
 	}
@@ -173,7 +171,12 @@ func referenceSignature(r *http.Request, body []byte, ts, nonce string) string {
 // body4KiB returns the 4 KiB body the allocation tests and benchmarks send.
 func body4KiB() string { return strings.Repeat("a", 4<<10) }
 
-// newRequest builds a client request; an empty body means no body.
+// unsignedHeader returns the headers of a request to sign, which no signature covers.
+func unsignedHeader() http.Header {
+	return http.Header{"Content-Type": {"text/plain"}, "X-Forwarded-Host": {"proxy.example"}, "X-Other": {"1"}}
+}
+
+// newRequest builds a client request with unsignedHeader; an empty body means no body.
 func newRequest(tb testing.TB, method, target, body string) *http.Request {
 	tb.Helper()
 	var rd io.Reader
@@ -184,6 +187,7 @@ func newRequest(tb testing.TB, method, target, body string) *http.Request {
 	if err != nil {
 		tb.Fatalf("NewRequestWithContext = %v, want a request", err)
 	}
+	r.Header = unsignedHeader()
 	return r
 }
 

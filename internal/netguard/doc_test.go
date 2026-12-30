@@ -8,10 +8,8 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"testing/iotest"
 )
-
-// overHint is a body length past the 8 KiB read hint.
-const overHint = 9000
 
 // allocRuns is how many runs assertAllocs averages.
 const allocRuns = 100
@@ -37,10 +35,11 @@ func assertAllocs(t *testing.T, want float64, f func()) {
 	}
 }
 
-// testLimit is the body limit of the tests, which atLimit reaches and
-// pastLimit passes by one byte.
+// testLimit is the body limit of the tests, which atLimit reaches and pastLimit passes
+// by one byte, and wireLimit the largest the module passes, 1 MiB.
 const (
 	testLimit = 5
+	wireLimit = 1 << 20
 	atLimit   = "12345"
 	pastLimit = "123456"
 )
@@ -54,7 +53,8 @@ var (
 	errTooLarge = errors.New("test: body too large")
 )
 
-// trackedBody is a request body that counts its closes and fails them with err.
+// trackedBody is a request body that counts its closes, each failing with err, and that
+// gives nothing once closed.
 type trackedBody struct {
 	io.Reader
 
@@ -64,6 +64,7 @@ type trackedBody struct {
 
 func (b *trackedBody) Close() error {
 	b.closes++
+	b.Reader = iotest.ErrReader(http.ErrBodyReadAfterClose)
 	return b.err
 }
 
@@ -77,6 +78,3 @@ func outbound(tb testing.TB, payload io.Reader) *http.Request {
 	r.GetBody = nil
 	return r
 }
-
-// wireLimit is the largest body limit the module passes, 1 MiB.
-const wireLimit = 1 << 20

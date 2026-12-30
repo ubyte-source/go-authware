@@ -19,11 +19,72 @@ import (
 	"github.com/ubyte-source/go-authware/v2/secret"
 )
 
-// The rotations a refresh token goes through, and the calls that share one.
+// The calls that share an exchange, a refresh token and the one its rotation yields.
 const (
-	rotations       = 3
 	concurrentCalls = 8
+	firstRT         = "rt-0"
+	rotatedRT       = " Rt-1, of another length and longer than the 64 bytes that a cut might keep="
 )
+
+// rotatingServer issues rt-(n+1) for rt-n and fails on any reuse.
+func rotatingServer(t *testing.T) *recording {
+	t.Helper()
+	var mu sync.Mutex
+	used := map[string]bool{}
+	next := 1
+	return newRecording(t, func(c captured) (int, string) {
+		mu.Lock()
+		defer mu.Unlock()
+		rt := c.form.Get("refresh_token")
+		if used[rt] || rt != "rt-"+strconv.Itoa(next-1) {
+			t.Errorf("refresh token = %q, want rt-%d, each presented once", rt, next-1)
+			return http.StatusBadRequest, `{"error":"invalid_grant"}`
+		}
+		used[rt] = true
+		n := strconv.Itoa(next)
+		next++
+		return http.StatusOK, `{"access_token":"at-` + n + `","refresh_token":"rt-` + n + `","expires_in":60}`
+	})
+}
+
+// fakeStore counts the loads of initial, records saved tokens and can fail Save.
+type fakeStore struct {
+	initial string
+	saveErr error
+	saved   chan string
+	loads   atomic.Int32
+}
+
+func (s *fakeStore) Load(context.Context) (secret.Value, error) {
+	s.loads.Add(1)
+	return secret.New(s.initial), nil
+}
+
+func (s *fakeStore) Save(_ context.Context, v secret.Value) error {
+	s.saved <- v.Reveal()
+	return s.saveErr
+}
+
+func newRefresh(t *testing.T, client *http.Client, tokenURL string, st RefreshTokenStore) TokenSource {
+	t.Helper()
+	src, err := NewRefreshToken(&ClientConfig{
+		HTTPClient: client, TokenURL: tokenURL, ClientID: testClientID,
+	}, st)
+	if err != nil {
+		t.Fatalf("NewRefreshToken = %v, want a source", err)
+	}
+	return src
+}
+
+// drained closes saved and returns what it held.
+func drained(saved chan string) []string {
+	close(saved)
+	var out []string
+	for s := range saved {
+		out = append(out, s)
+	}
+	return out
+}
 
 // TestNewRefreshTokenNil reports a nil config and a nil store at once.
 func TestNewRefreshTokenNil(t *testing.T) {
@@ -42,7 +103,7 @@ func TestNewRefreshToken(t *testing.T) {
 	_, err := NewRefreshToken(&ClientConfig{TokenURL: idpEndpoint, Timeout: -1}, nil)
 	const want = "cred: invalid config: missing client ID\ncred: invalid config: timeout is negative\n" +
 		"cred: invalid config: nil refresh token store"
-	if !errors.Is(err, ErrInvalidConfig) || err.Error() != want {
+	if !eachInvalid(err) || err.Error() != want {
 		t.Fatalf("err = %v, want %q", err, want)
 	}
 	if _, err := NewRefreshToken(&ClientConfig{TokenURL: idpEndpoint, ClientID: "c"}, nil); !errors.Is(err,
@@ -67,39 +128,56 @@ func TestNewRefreshToken(t *testing.T) {
 
 func TestNewRefreshTokenScopes(t *testing.T) {
 	rec := newRecording(t, answer(http.StatusOK, okToken))
-	cfg := &ClientConfig{
-		TokenURL: rec.srv.URL, ClientID: testClientID, Scopes: []string{"a", "b"},
-	}
-	src, err := NewRefreshToken(cfg, NewMemoryRefreshStore(secret.New(firstRT)))
-	if err != nil {
-		t.Fatalf("NewRefreshToken = %v, want a source", err)
-	}
-	mustToken(t, src)
-	if got := rec.requests()[0].form.Get("scope"); got != "a b" {
-		t.Fatalf("scope = %q, want %q", got, "a b")
+	for i, want := range []string{"a", "b a"} {
+		cfg := &ClientConfig{TokenURL: rec.srv.URL, ClientID: testClientID, Scopes: strings.Fields(want)}
+		src, err := NewRefreshToken(cfg, NewMemoryRefreshStore(secret.New(firstRT)))
+		if err != nil {
+			t.Fatalf("NewRefreshToken = %v, want a source", err)
+		}
+		mustToken(t, src)
+		if got := rec.requests()[i].form.Get("scope"); got != want {
+			t.Errorf("scope = %q, want %q", got, want)
+		}
 	}
 }
 
+// TestNewMemoryRefreshStore loads, saves twice and loads again on four goroutines: only
+// the store orders them for the race detector, as a sleep does not.
 func TestNewMemoryRefreshStore(t *testing.T) {
-	st := NewMemoryRefreshStore(secret.New("a"))
-	if v, err := st.Load(t.Context()); err != nil || v.Reveal() != "a" {
-		t.Fatalf("initial Load = %q, %v, want a", v.Reveal(), err)
-	}
-	if err := st.Save(t.Context(), secret.New("b")); err != nil {
-		t.Fatalf("Save = %v, want nil", err)
-	}
-	if v, err := st.Load(t.Context()); err != nil || v.Reveal() != "b" {
-		t.Fatalf("Load = %q, %v, want b", v.Reveal(), err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		st := NewMemoryRefreshStore(secret.New("a"))
+		loads := func(want string) {
+			if v, err := st.Load(t.Context()); err != nil || v.Reveal() != want {
+				t.Errorf("Load = %q, %v, want %s", v.Reveal(), err, want)
+			}
+		}
+		saves := func(token string) {
+			if err := st.Save(t.Context(), secret.New(token)); err != nil {
+				t.Errorf("Save(%s) = %v, want nil", token, err)
+			}
+		}
+		go loads("a")
+		time.Sleep(time.Nanosecond)
+		go saves("b")
+		time.Sleep(time.Nanosecond)
+		go saves("c")
+		time.Sleep(time.Nanosecond)
+		loads("c")
+		loads("c")
+	})
 }
 
 // TestRefreshTokenTokenEmptyStore starts from a store that holds no refresh
 // token: the source loads it again until one is saved.
 func TestRefreshTokenTokenEmptyStore(t *testing.T) {
 	st := NewMemoryRefreshStore(secret.Value{})
+	if v, err := st.Load(t.Context()); err != nil || !v.IsZero() {
+		t.Fatalf("Load of an empty store = %q, %v, want no token and nil", v.Reveal(), err)
+	}
 	src := newRefresh(t, nil, rotatingServer(t).srv.URL, st)
 	for range 2 {
-		if tok, err := src.Token(t.Context()); tok != nil || !errors.Is(err, ErrNoRefreshToken) {
+		if tok, err := src.Token(t.Context()); tok != nil || !errors.Is(err, ErrNoRefreshToken) ||
+			!strings.HasSuffix(err.Error(), "cred: no refresh token") {
 			t.Fatalf("Token(empty store) = %v, %v, want ErrNoRefreshToken", tok, err)
 		}
 	}
@@ -111,86 +189,54 @@ func TestRefreshTokenTokenEmptyStore(t *testing.T) {
 	}
 }
 
-func TestRefreshTokenToken(t *testing.T) {
-	st := &fakeStore{initial: firstRT, saved: make(chan string, 8)}
-	src := newRefresh(t, nil, rotatingServer(t).srv.URL, st)
-	for i := 1; i <= rotations; i++ {
-		if got := mustToken(t, src); got != "at-"+strconv.Itoa(i) {
-			t.Fatalf("exchange %d = %s, want at-%d", i, got, i)
-		}
-		if saved := <-st.saved; saved != "rt-"+strconv.Itoa(i) {
-			t.Fatalf("saved = %q, want rt-%d", saved, i)
-		}
-	}
-	if st.loads.Load() != 1 {
-		t.Fatalf("store loads = %d, want 1", st.loads.Load())
-	}
-}
-
-// markStore holds a refresh token and counts the saves made under a marked
-// context.
+// markStore holds a refresh token, which it loads under a marked context, and beside an
+// error under another, counts the saves made under a marked one and fails the first.
 type markStore struct {
 	marked atomic.Int32
 }
 
-func (*markStore) Load(context.Context) (secret.Value, error) { return secret.New(firstRT), nil }
+func (*markStore) Load(ctx context.Context) (secret.Value, error) {
+	if !isMarked(ctx) {
+		return secret.New(firstRT), errStore
+	}
+	return secret.New(firstRT), nil
+}
 
 func (s *markStore) Save(ctx context.Context, _ secret.Value) error {
-	if isMarked(ctx) {
-		s.marked.Add(1)
+	if isMarked(ctx) && s.marked.Add(1) == 1 {
+		return errStore
 	}
 	return nil
 }
 
-// TestRefreshTokenTokenPassesTheContext exchanges and saves the rotated token
-// under the context Token gets.
+// TestRefreshTokenTokenPassesTheContext loads and exchanges under the context Token
+// gets, and saves under it a rotation, which the store misses, that rotation again and
+// the next one, once although it is sent twice; a Load that fails is made again.
 func TestRefreshTokenTokenPassesTheContext(t *testing.T) {
 	var exchanges atomic.Int32
 	idp := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if isMarked(r.Context()) {
-			exchanges.Add(1)
+		n := int(exchanges.Load())
+		if isMarked(r.Context()) && r.FormValue(oauthwire.ParamRefreshToken) == "rt-"+strconv.Itoa(n) {
+			n = int(exchanges.Add(1))
 		}
+		body := `{"access_token":"at","refresh_token":"rt-` + strconv.Itoa(min(n, 2)) + `"}`
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Request: r,
-			Body: io.NopCloser(strings.NewReader(`{"access_token":"at-1","refresh_token":"rt-1"}`))}, nil
+			Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
 	st := &markStore{}
 	src := newRefresh(t, &http.Client{Transport: idp}, idpEndpoint, st)
-	if _, err := src.Token(markedContext(t)); err != nil || exchanges.Load() != 1 || st.marked.Load() != 1 {
-		t.Fatalf("Token = %v after %d marked exchanges and %d marked saves, want nil after 1 and 1", err,
-			exchanges.Load(), st.marked.Load())
+	if _, err := src.Token(t.Context()); !errors.Is(err, errStore) ||
+		err.Error() != "cred: load refresh token: "+errStore.Error() {
+		t.Fatalf("Token under another context = %v, want the errStore of Load alone", err)
 	}
-}
-
-// failOnceStore fails its first save and counts, as markStore, the saves
-// made under a marked context.
-type failOnceStore struct {
-	markStore
-
-	saves atomic.Int32
-}
-
-func (s *failOnceStore) Save(ctx context.Context, v secret.Value) error {
-	if s.saves.Add(1) == 1 {
-		return errStore
+	for _, want := range []error{ErrRotationNotSaved, nil, nil} {
+		if _, err := src.Token(markedContext(t)); !errors.Is(err, want) {
+			t.Fatalf("Token = %v, want %v: the store misses the first save under the context", err, want)
+		}
 	}
-	return s.markStore.Save(ctx, v)
-}
-
-// TestRefreshTokenTokenSavesPendingUnderTheContext saves a rotation the store
-// missed under the context of the Token call whose exchange presents it.
-func TestRefreshTokenTokenSavesPendingUnderTheContext(t *testing.T) {
-	idp := roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Request: r,
-			Body: io.NopCloser(strings.NewReader(`{"access_token":"at-1","refresh_token":"rt-1"}`))}, nil
-	})
-	st := &failOnceStore{}
-	src := newRefresh(t, &http.Client{Transport: idp}, idpEndpoint, st)
-	if _, err := src.Token(markedContext(t)); !errors.Is(err, ErrRotationNotSaved) {
-		t.Fatalf("first Token = %v, want ErrRotationNotSaved", err)
-	}
-	if _, err := src.Token(markedContext(t)); err != nil || st.saves.Load() != 2 || st.marked.Load() != 1 {
-		t.Fatalf("second Token = %v after %d saves, %d marked; want nil after 2, the second marked", err,
-			st.saves.Load(), st.marked.Load())
+	if exchanges.Load() != 3 || st.marked.Load() != 3 {
+		t.Fatalf("%d marked exchanges of the last rotation and %d marked saves, want 3 and 3", exchanges.Load(),
+			st.marked.Load())
 	}
 }
 
@@ -207,11 +253,7 @@ func TestRefreshTokenTokenConcurrent(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	close(st.saved)
-	var saved []string
-	for s := range st.saved {
-		saved = append(saved, s)
-	}
+	saved := drained(st.saved)
 	if len(saved) != len(rec.requests()) || saved[len(saved)-1] != "rt-"+strconv.Itoa(len(saved)) {
 		t.Fatalf("saved = %v for %d exchanges, want one save per exchange, the last its rotation", saved,
 			len(rec.requests()))
@@ -233,7 +275,7 @@ func (blockingStore) Save(context.Context, secret.Value) error {
 func TestRefreshTokenTokenTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := &ClientConfig{
-			TokenURL: idpEndpoint, ClientID: testClientID, Timeout: 3 * time.Second,
+			TokenURL: idpEndpoint, ClientID: testClientID, Timeout: customTimeout,
 		}
 		src, err := NewRefreshToken(cfg, blockingStore{})
 		if err != nil {
@@ -243,8 +285,8 @@ func TestRefreshTokenTokenTimeout(t *testing.T) {
 		if _, err := src.Token(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("err = %v, want context.DeadlineExceeded", err)
 		}
-		if waited := time.Since(start); waited != 3*time.Second {
-			t.Fatalf("waited %v, want 3s", waited)
+		if waited := time.Since(start); waited != customTimeout {
+			t.Fatalf("waited %v, want %v", waited, customTimeout)
 		}
 	})
 }
@@ -266,7 +308,7 @@ func TestRefreshTokenTokenCallerCancel(t *testing.T) {
 			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{},
 				Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 		})
-		st := &fakeStore{initial: firstRT, saved: make(chan string, 2)}
+		st := &fakeStore{initial: firstRT, saved: make(chan string, 3)}
 		cfg := &ClientConfig{
 			HTTPClient: &http.Client{Transport: idp}, TokenURL: idpEndpoint, ClientID: testClientID,
 		}
@@ -288,18 +330,18 @@ func TestRefreshTokenTokenCallerCancel(t *testing.T) {
 		}
 		close(release)
 		synctest.Wait()
-		if got := mustToken(t, src); got != "at-2" {
-			t.Fatalf("next exchange = %s, want at-2", got)
+		if second, third := mustToken(t, src), mustToken(t, src); second != "at-2" || third != "at-3" {
+			t.Fatalf("next exchanges = %s and %s, want at-2 and at-3", second, third)
 		}
-		if saved := drained(st.saved); strings.Join(saved, " ") != "rt-1 rt-2" {
-			t.Fatalf("saved %v, want the abandoned rotation rt-1, then rt-2", saved)
+		if saved := drained(st.saved); strings.Join(saved, " ") != "rt-1 rt-2 rt-3" {
+			t.Fatalf("saved %v, want the abandoned rotation rt-1, then rt-2 and rt-3", saved)
 		}
 	})
 }
 
 func TestRefreshTokenTokenInvalidAccess(t *testing.T) {
 	st := &fakeStore{initial: firstRT, saved: make(chan string, 1)}
-	rec := newRecording(t, answer(http.StatusOK, `{"access_token":"a\u0001b","refresh_token":"rt-1"}`))
+	rec := newRecording(t, answer(http.StatusOK, `{"access_token":"a\u0001b","refresh_token":"`+rotatedRT+`"}`))
 	tok, err := newRefresh(t, nil, rec.srv.URL, st).Token(t.Context())
 	if tok != nil || !errors.Is(err, ErrInvalidTokenResponse) || !strings.HasPrefix(err.Error(),
 		"cred: refresh token: ") {
@@ -310,84 +352,51 @@ func TestRefreshTokenTokenInvalidAccess(t *testing.T) {
 	}
 }
 
-// TestRefreshTokenTokenSaveFails fails every save: the rotation stays in
-// memory, and the next exchange saves it again before presenting it.
+// TestRefreshTokenTokenSaveFails fails the first two saves of a rotation: it stays in
+// memory and is saved again before an exchange presents it, once for good whether that
+// exchange fails, rotates nothing or repeats it, and none reads the store again.
 func TestRefreshTokenTokenSaveFails(t *testing.T) {
-	st := &fakeStore{initial: firstRT, saved: make(chan string, 2), saveErr: errStore}
-	idp := rotatingServer(t)
-	src := newRefresh(t, nil, idp.srv.URL, st)
-	for range 2 {
-		tok, err := src.Token(t.Context())
-		if tok != nil || !errors.Is(err, ErrRotationNotSaved) || !errors.Is(err, errStore) {
-			t.Fatalf("Token() = %v, %v, want no token and ErrRotationNotSaved wrapping errStore", tok, err)
+	const rotated = `{"access_token":"at","refresh_token":"rt-1"}`
+	for name, late := range map[string]func(captured) (int, string){
+		"fails": answer(http.StatusServiceUnavailable, "down"), "rotates nothing": answer(http.StatusOK, okToken),
+		"repeats it": answer(http.StatusOK, rotated),
+	} {
+		st := &fakeStore{initial: firstRT, saved: make(chan string, 8), saveErr: errStore}
+		answers := []func(captured) (int, string){answer(http.StatusOK, rotated), late, answer(http.StatusOK, okToken)}
+		var exchanges atomic.Int32
+		idp := newRecording(t, func(c captured) (int, string) {
+			return answers[min(int(exchanges.Add(1)), len(answers))-1](c)
+		})
+		src := newRefresh(t, nil, idp.srv.URL, st)
+		for range 2 {
+			tok, err := src.Token(t.Context())
+			if tok != nil || !errors.Is(err, ErrRotationNotSaved) || !errors.Is(err, errStore) ||
+				err.Error() != "cred: rotated refresh token not saved: test: store failed" {
+				t.Fatalf("Token() = %v, %v, want no token and ErrRotationNotSaved wrapping errStore", tok, err)
+			}
 		}
-	}
-	if saved := drained(st.saved); !slices.Equal(saved, []string{rotatedRT, rotatedRT}) || len(idp.requests()) != 1 {
-		t.Fatalf("saves = %v after %d exchanges, want rt-1 twice after 1: no exchange presents an unsaved rotation",
-			saved, len(idp.requests()))
-	}
-}
-
-// TestRefreshTokenTokenPendingRotation fails the exchange that follows a
-// rotation the store missed: that rotation is saved first.
-func TestRefreshTokenTokenPendingRotation(t *testing.T) {
-	st := &fakeStore{initial: firstRT, saved: make(chan string, 4), saveErr: errStore}
-	var calls atomic.Int32
-	rec := newRecording(t, func(captured) (int, string) {
-		if calls.Add(1) == 1 {
-			return http.StatusOK, `{"access_token":"at","refresh_token":"` + rotatedRT + `"}`
+		st.saveErr = nil
+		if tok, err := src.Token(t.Context()); (tok == nil) != (name == "fails") {
+			t.Fatalf("Token() whose exchange %s = %v, %v", name, tok, err)
 		}
-		return http.StatusServiceUnavailable, `{"error":"temporarily_unavailable"}`
-	})
-	src := newRefresh(t, nil, rec.srv.URL, st)
-	if _, err := src.Token(t.Context()); !errors.Is(err, ErrRotationNotSaved) {
-		t.Fatalf("first exchange = %v, want ErrRotationNotSaved", err)
-	}
-	st.saveErr = nil
-	_, err := src.Token(t.Context())
-	var oe *OAuth2Error
-	if !errors.As(err, &oe) || oe.Status != http.StatusServiceUnavailable {
-		t.Fatalf("second exchange = %v, want the 503 as an *OAuth2Error", err)
-	}
-	if saved := drained(st.saved); !slices.Equal(saved, []string{rotatedRT, rotatedRT}) {
-		t.Fatalf("ErrRotationNotSaved godoc: \"the next exchange saves it again\"; saved %v, want rt-1 twice", saved)
-	}
-	if reqs := rec.requests(); len(reqs) != 2 || reqs[1].form.Get(oauthwire.ParamRefreshToken) != rotatedRT {
-		t.Fatalf("exchanges = %+v, want the second presenting rt-1", reqs)
-	}
-}
-
-func TestRefreshTokenTokenSaveRetried(t *testing.T) {
-	st := &fakeStore{initial: firstRT, saved: make(chan string, 4), saveErr: errStore}
-	var calls atomic.Int32
-	rec := newRecording(t, func(captured) (int, string) {
-		if calls.Add(1) == 1 {
-			return http.StatusOK, `{"access_token":"at","refresh_token":"rt-1"}`
+		mustToken(t, src)
+		mustToken(t, src)
+		reqs := idp.requests()
+		presented := make([]string, len(reqs))
+		for i, c := range reqs {
+			presented[i] = c.form.Get(oauthwire.ParamRefreshToken)
 		}
-		return http.StatusOK, okToken
-	})
-	src := newRefresh(t, nil, rec.srv.URL, st)
-	if _, err := src.Token(t.Context()); !errors.Is(err, ErrRotationNotSaved) {
-		t.Fatalf("first exchange = %v, want ErrRotationNotSaved", err)
-	}
-	st.saveErr = nil
-	mustToken(t, src)
-	mustToken(t, src)
-	if n := len(st.saved); n != 2 {
-		t.Fatalf("%d saves, want the failed one and its retry", n)
-	}
-	if got := fmt.Sprint(<-st.saved, <-st.saved); got != rotatedRT+rotatedRT {
-		t.Fatalf("saves = %s, want rt-1 twice", got)
-	}
-	if reqs := rec.requests(); reqs[1].form.Get("refresh_token") != rotatedRT ||
-		reqs[2].form.Get("refresh_token") != rotatedRT {
-		t.Fatalf("exchanges = %+v, want the second and third presenting rt-1", reqs)
+		got := fmt.Sprintf("%d load, saves %s, exchanges of %s", st.loads.Load(), strings.Join(drained(st.saved), ","),
+			strings.Join(presented, ","))
+		if want := "1 load, saves rt-1,rt-1,rt-1, exchanges of rt-0,rt-1,rt-1,rt-1"; got != want {
+			t.Errorf("%s: %s; want %s: no exchange while Save fails, no Save once it succeeded", name, got, want)
+		}
 	}
 }
 
 func TestRefreshTokenTokenNotRotated(t *testing.T) {
-	st := &fakeStore{initial: firstRT, saved: make(chan string, 1)}
-	echo := `{"access_token":"at","refresh_token":"` + firstRT + `"}`
+	st := &fakeStore{initial: rotatedRT, saved: make(chan string, 1)}
+	echo := `{"access_token":"at","refresh_token":"` + rotatedRT + `"}`
 	var calls atomic.Int32
 	rec := newRecording(t, func(captured) (int, string) {
 		if calls.Add(1) == 1 {
@@ -396,11 +405,13 @@ func TestRefreshTokenTokenNotRotated(t *testing.T) {
 		return http.StatusOK, echo
 	})
 	src := newRefresh(t, nil, rec.srv.URL, st)
-	mustToken(t, src)
+	if tok := nextToken(t, src); tok.Type != "Bearer" || tok.Expires.IsZero() {
+		t.Fatalf("Token = %v, want the type and the expiry of the answer", tok)
+	}
 	mustToken(t, src)
 	for _, c := range rec.requests() {
-		if c.form.Get(oauthwire.ParamRefreshToken) != firstRT || c.form.Get("grant_type") != "refresh_token" {
-			t.Fatalf("form = %v, want a refresh_token grant of %s", c.form, firstRT)
+		if c.form.Get(oauthwire.ParamRefreshToken) != rotatedRT || c.form.Get("grant_type") != "refresh_token" {
+			t.Fatalf("form = %v, want a refresh_token grant of %s", c.form, rotatedRT)
 		}
 	}
 	if len(st.saved) != 0 {
@@ -408,27 +419,21 @@ func TestRefreshTokenTokenNotRotated(t *testing.T) {
 	}
 }
 
+// TestRefreshTokenTokenRejected presents the token of the store, read once, each time,
+// and names the grant in the refusal of the server.
 func TestRefreshTokenTokenRejected(t *testing.T) {
 	st := &fakeStore{initial: firstRT, saved: make(chan string, 1)}
 	rec := newRecording(t, answer(http.StatusBadRequest, `{"error":"invalid_grant"}`))
-	_, err := newRefresh(t, nil, rec.srv.URL, st).Token(t.Context())
-	var oe *OAuth2Error
-	if !errors.As(err, &oe) || oe.Code != "invalid_grant" || oe.Transient() || len(st.saved) != 0 {
-		t.Fatalf("Token = %v, want a permanent invalid_grant and no save", err)
+	src := newRefresh(t, nil, rec.srv.URL, st)
+	for range 2 {
+		_, err := src.Token(t.Context())
+		var oe *OAuth2Error
+		if !errors.As(err, &oe) || oe.Code != "invalid_grant" || oe.Transient() ||
+			!strings.HasPrefix(err.Error(), "cred: refresh token: ") {
+			t.Fatalf("Token = %v, want a permanent invalid_grant named after the grant", err)
+		}
 	}
-}
-
-func TestRefreshTokenTokenStoreErrors(t *testing.T) {
-	rec := newRecording(t, answer(http.StatusOK, okToken))
-	empty := &fakeStore{}
-	if _, err := newRefresh(t, nil, rec.srv.URL, empty).Token(t.Context()); !errors.Is(err, ErrNoRefreshToken) {
-		t.Fatalf("Token(empty store) = %v, want ErrNoRefreshToken", err)
-	}
-	broken := &fakeStore{loadErr: errStore}
-	if _, err := newRefresh(t, nil, rec.srv.URL, broken).Token(t.Context()); !errors.Is(err, broken.loadErr) {
-		t.Fatalf("Token(failing store) = %v, want errStore", err)
-	}
-	if len(rec.requests()) != 0 {
-		t.Fatalf("exchanges = %d, want 0 without a refresh token", len(rec.requests()))
+	if st.loads.Load() != 1 || len(st.saved) != 0 {
+		t.Fatalf("%d loads and %d saves, want 1 and none", st.loads.Load(), len(st.saved))
 	}
 }

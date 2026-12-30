@@ -12,10 +12,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -24,10 +25,13 @@ import (
 	"github.com/ubyte-source/go-authware/v2/secret"
 )
 
-const storeCapacity = 16
-
-// unauthorizedBody is the fixed body of a 401 from Verifier.Middleware.
-const unauthorizedBody = "unauthorized\n"
+// The capacity of the small store of a test, the documented default window, 5m, in
+// seconds, and the body limit of signing and verifying, 1 MiB.
+const (
+	storeCapacity = 16
+	windowSeconds = 300
+	mib           = 1 << 20
+)
 
 // errStoreDown is a nonce store failure whose text must not reach clients.
 var errStoreDown = errors.New("dial tcp 10.0.0.5:6379: connect: connection refused")
@@ -48,13 +52,14 @@ func (s *stubStore) Seen(context.Context, string, time.Time) (bool, error) {
 type ctxKey struct{}
 
 // ctxStore finds every nonce fresh and records the mark on the context of its
-// last call.
+// last call and the nonce.
 type ctxStore struct {
-	got any
+	got   any
+	nonce string
 }
 
-func (s *ctxStore) Seen(ctx context.Context, _ string, _ time.Time) (bool, error) {
-	s.got = ctx.Value(ctxKey{})
+func (s *ctxStore) Seen(ctx context.Context, nonce string, _ time.Time) (bool, error) {
+	s.got, s.nonce = ctx.Value(ctxKey{}), nonce
 	return true, nil
 }
 
@@ -63,11 +68,10 @@ var (
 	lowerHex64       = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
-// The documented forms of the envelope: a decimal timestamp, a nonce of 16 random
-// bytes and a signature of 64 hex digits.
+// The documented forms of the envelope: a decimal timestamp and a signature of 64 hex
+// digits.
 const (
 	decimal      = 10
-	nonceSize    = 16
 	sigHexDigits = 64
 )
 
@@ -210,37 +214,6 @@ func TestNewVerifier(t *testing.T) {
 	}
 }
 
-func TestVerifierVerifyRoundTrip(t *testing.T) {
-	t.Parallel()
-	s, v := newTestSigner(t), newTestVerifier(t)
-	for _, target := range []string{testURL, "https://api.example/a%2Fb?x=1&y=%20"} {
-		for _, body := range []string{"", `{"a":1}`} {
-			r := signedRequest(t, s, http.MethodPost, target, body)
-			if err := v.Verify(t.Context(), r); err != nil {
-				t.Fatalf("Verify(%s %q) = %v, want nil", target, body, err)
-			}
-			if body == "" {
-				continue
-			}
-			if b, err := io.ReadAll(r.Body); err != nil || string(b) != body {
-				t.Fatalf("body after Verify = %q, %v, want %q", b, err, body)
-			}
-		}
-	}
-}
-
-func TestVerifierVerifyReplay(t *testing.T) {
-	t.Parallel()
-	s, v := newTestSigner(t), newTestVerifier(t)
-	r := signedRequest(t, s, http.MethodGet, testURL, "")
-	if err := v.Verify(t.Context(), r); err != nil {
-		t.Fatalf("Verify = %v, want nil", err)
-	}
-	if err := v.Verify(t.Context(), r); !errors.Is(err, ErrNonceReplayed) {
-		t.Fatalf("replay: err = %v, want ErrNonceReplayed", err)
-	}
-}
-
 // tamperCases returns one edit per signed input of a request, each breaking
 // its signature.
 func tamperCases() map[string]func(r *http.Request) {
@@ -277,28 +250,11 @@ func TestVerifierVerifyTamper(t *testing.T) {
 				t.Errorf("%s: err = %v, want ErrInvalidSignature", name, err)
 			}
 		}
-		r := signedRequest(t, s, http.MethodGet, "https://api.example/items", "")
-		r.Host = "API.EXAMPLE"
-		if err := v.Verify(t.Context(), r); err != nil {
-			t.Fatalf("Verify(upper-case host) = %v, want nil", err)
-		}
 	})
 }
 
-func TestVerifierVerifyForgedThenLegit(t *testing.T) {
-	t.Parallel()
-	s, v := newTestSigner(t), newTestVerifier(t)
-	legit := signedRequest(t, s, http.MethodGet, testURL, "")
-	forged := legit.Clone(t.Context())
-	forged.Header.Set(HeaderSignature, tweakHex(legit.Header.Get(HeaderSignature), 0))
-	if err := v.Verify(t.Context(), forged); !errors.Is(err, ErrInvalidSignature) {
-		t.Fatalf("forged: err = %v, want ErrInvalidSignature", err)
-	}
-	if err := v.Verify(t.Context(), legit); err != nil {
-		t.Fatalf("Verify(legit after forged) = %v, want nil", err)
-	}
-}
-
+// TestVerifierVerifyStoreAfterMAC asks the store of no refused request, and then of the
+// genuine one whose nonce a forgery carried.
 func TestVerifierVerifyStoreAfterMAC(t *testing.T) {
 	t.Parallel()
 	s := newTestSigner(t)
@@ -307,103 +263,116 @@ func TestVerifierVerifyStoreAfterMAC(t *testing.T) {
 	if err != nil {
 		t.Fatalf(wantVerifier, err)
 	}
-	bad := signedRequest(t, s, http.MethodGet, testURL, "")
+	genuine := signedRequest(t, s, http.MethodPost, testURL, "")
+	bad := genuine.Clone(t.Context())
 	bad.Header.Set(HeaderSignature, tweakHex(bad.Header.Get(HeaderSignature), 0))
 	stale := signedRequest(t, s, http.MethodGet, testURL, "")
 	stale.Header.Set(HeaderTimestamp, "1")
+	bare := newRequest(t, http.MethodGet, testURL, "")
+	stale.Body, bare.Body = errBody{}, errBody{}
 	for name, tc := range map[string]struct {
 		req     *http.Request
 		wantErr error
 	}{
 		"bad signature":   {bad, ErrInvalidSignature},
 		"stale timestamp": {stale, ErrTimestampSkew},
-		"no headers":      {newRequest(t, http.MethodGet, testURL, ""), ErrMissingHeaders},
+		"no headers":      {bare, ErrMissingHeaders},
 	} {
 		if err = v.Verify(t.Context(), tc.req); !errors.Is(err, tc.wantErr) || store.calls.Load() != 0 {
 			t.Fatalf("%s: err = %v, store calls %d; want %v, 0", name, err, store.calls.Load(), tc.wantErr)
 		}
 	}
-	if err = v.Verify(t.Context(), signedRequest(t, s, http.MethodGet, testURL, "")); err != nil {
-		t.Fatalf("Verify(valid) = %v, want nil", err)
+	if err = v.Verify(t.Context(), genuine); err != nil {
+		t.Fatalf("Verify(genuine) = %v, want nil", err)
 	}
 	if store.calls.Load() != 1 {
 		t.Fatalf("store calls = %d, want 1", store.calls.Load())
 	}
 }
 
+// TestVerifierVerifyStoreErrors returns the failure of the store, asked once, and no
+// rejection, whatever the store says of the nonce beside it, to a caller that gave up.
 func TestVerifierVerifyStoreErrors(t *testing.T) {
 	t.Parallel()
-	s := newTestSigner(t)
-	for _, store := range []*stubStore{{err: errBoom}, {fresh: false}} {
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, fresh := range []bool{false, true} {
+		store := &stubStore{err: errBoom, fresh: fresh}
 		v, err := NewVerifier(testKey(), store)
 		if err != nil {
 			t.Fatalf(wantVerifier, err)
 		}
-		err = v.Verify(t.Context(), signedRequest(t, s, http.MethodGet, testURL, ""))
-		switch {
-		case store.err != nil && (!errors.Is(err, errBoom) || errors.Is(err, ErrRejected)):
-			t.Fatalf("store error: err = %v, want the store error, not a rejection", err)
-		case store.err == nil && !errors.Is(err, ErrNonceReplayed):
-			t.Fatalf("stale nonce: err = %v, want ErrNonceReplayed", err)
+		err = v.Verify(canceled, signedRequest(t, newTestSigner(t), http.MethodGet, testURL, ""))
+		if n := store.calls.Load(); err == nil || !errors.Is(err, errBoom) || errors.Is(err, ErrRejected) || n != 1 ||
+			err.Error() != "replay: nonce store: "+errBoom.Error() {
+			t.Fatalf("store error beside fresh %t: err = %v after %d calls, want the store error after 1, no rejection",
+				fresh, err, n)
 		}
 	}
 }
 
-func TestVerifierVerifyConcurrentSameNonce(t *testing.T) {
+// TestVerifierVerifyKeepsTheRequest signs a request twice, then verifies it: all of it
+// stays but the three headers, new at each signing, and the Body, which reads the same.
+func TestVerifierVerifyKeepsTheRequest(t *testing.T) {
 	t.Parallel()
 	s, v := newTestSigner(t), newTestVerifier(t)
-	r := signedRequest(t, s, http.MethodGet, testURL, "")
-	const n = 64
-	errs := make(chan error, n)
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	for range n {
-		wg.Go(func() {
-			<-start
-			errs <- v.Verify(t.Context(), r.Clone(t.Context()))
-		})
-	}
-	close(start)
-	wg.Wait()
-	close(errs)
-	accepted := 0
-	for err := range errs {
-		switch {
-		case err == nil:
-			accepted++
-		case !errors.Is(err, ErrNonceReplayed):
-			t.Fatalf("err = %v, want ErrNonceReplayed", err)
+	r := newRequest(t, http.MethodGet, "https://api.example", oneByte)
+	r.Method, r.Host, r.ContentLength, r.TransferEncoding = "", "", -1, []string{"chunked"}
+	r.Trailer = http.Header{"X-Sum": nil}
+	rest := func() *http.Request {
+		c := r.Clone(t.Context())
+		for _, name := range envelopeNames() {
+			c.Header.Del(name)
 		}
+		c.Body, c.GetBody = nil, nil
+		return c
 	}
-	if accepted != 1 {
-		t.Fatalf("accepted %d copies of one request, want 1", accepted)
+	before, nonces := rest(), map[string]bool{}
+	for i, step := range []func(context.Context, *http.Request) error{s.Sign, s.Sign, v.Verify} {
+		err := step(t.Context(), r)
+		if after := rest(); err != nil || r.GetBody == nil || !reflect.DeepEqual(after, before) {
+			t.Fatalf("step %d = %v and leaves %+v, want nil and %+v", i, err, after, before)
+		}
+		for _, name := range envelopeNames() {
+			if got := r.Header.Values(name); len(got) != 1 {
+				t.Fatalf("step %d leaves %s = %q, want one value", i, name, got)
+			}
+		}
+		nonces[r.Header.Get(HeaderNonce)] = true
+	}
+	if len(nonces) != 2 {
+		t.Fatalf("nonces of two signings = %v, want two", nonces)
 	}
 }
 
-// TestVerifierVerifyRetention keeps the nonce of a request signed one window ahead
-// live up to its last admitted nanosecond, T+2w+1s-1ns, and frees its place in a
-// store of one at T+2w+1s, when a fresh request takes it.
+// TestVerifierVerifyRetention refuses a request signed more than a window ahead, and
+// keeps the nonce of one signed a window ahead up to its last admitted nanosecond,
+// T+2w+1s-1ns: at T+2w+1s a fresh request takes its place in a store of one.
 func TestVerifierVerifyRetention(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		const w = time.Minute
+		const w = 10 * time.Second
 		s := newTestSigner(t)
 		v, err := NewVerifier(testKey(), newTestStore(t, 1), WithWindow(w))
 		if err != nil {
 			t.Fatalf(wantVerifier, err)
 		}
 		r := signedRequest(t, s, http.MethodGet, testURL, "")
+		for _, ahead := range []int64{int64(w/time.Second) + 1, 1 << 55} {
+			resign(r, nil, testUnix+ahead)
+			if err = v.Verify(t.Context(), r); !errors.Is(err, ErrTimestampSkew) {
+				t.Fatalf("Verify(clock ahead by %ds) = %v, want ErrTimestampSkew", ahead, err)
+			}
+		}
 		resign(r, nil, testUnix+int64(w/time.Second))
 		if err = v.Verify(t.Context(), r); err != nil {
 			t.Fatalf("Verify(clock ahead by the window) = %v, want nil", err)
 		}
-		for _, at := range []time.Duration{w, 2 * w, 2*w + time.Second - time.Nanosecond} {
-			time.Sleep(time.Until(time.Unix(testUnix, 0).Add(at)))
-			if err = v.Verify(t.Context(), r); !errors.Is(err, ErrNonceReplayed) {
-				t.Fatalf("replay at T+%v: err = %v, want ErrNonceReplayed", at, err)
-			}
+		time.Sleep(2*w + time.Second - time.Nanosecond)
+		if err = v.Verify(t.Context(), r); !errors.Is(err, ErrNonceReplayed) {
+			t.Fatalf("replay at T+2w+1s-1ns: err = %v, want ErrNonceReplayed", err)
 		}
-		time.Sleep(time.Until(time.Unix(testUnix, 0).Add(2*w + time.Second)))
+		time.Sleep(time.Nanosecond)
 		if err = v.Verify(t.Context(), r); !errors.Is(err, ErrTimestampSkew) {
 			t.Fatalf("replay at T+2w+1s: err = %v, want ErrTimestampSkew", err)
 		}
@@ -423,96 +392,50 @@ func (f stall) Read([]byte) (int, error) {
 	return 0, io.EOF
 }
 
-// lateClone returns a copy of r whose body, oneByte, comes once wait returns.
-func lateClone(t *testing.T, r *http.Request, wait func()) *http.Request {
-	t.Helper()
-	c := r.Clone(t.Context())
-	c.Body = io.NopCloser(io.MultiReader(stall(wait), strings.NewReader(oneByte)))
-	return c
+// slowStore is a NonceStore that answers after a second.
+type slowStore struct{ NonceStore }
+
+func (s slowStore) Seen(ctx context.Context, nonce string, expires time.Time) (bool, error) {
+	time.Sleep(time.Second)
+	fresh, err := s.NonceStore.Seen(ctx, nonce, expires)
+	if err != nil {
+		return false, fmt.Errorf("slow store: %w", err)
+	}
+	return fresh, nil
 }
 
-const lateWindow = time.Minute
-
-// lateReplayAt is half a second before the record of a nonce signed at testUnix,
-// kept until ts+lateWindow+1s, expires.
-func lateReplayAt() time.Time { return time.Unix(testUnix, 0).Add(lateWindow + time.Second/2) }
-
-// TestVerifierVerifyReplayWithLateBody replays a verified request half a second
-// before its nonce's record expires, its body completing before the expiry and
-// after it: the store refuses the first, the window checked again the second.
-func TestVerifierVerifyReplayWithLateBody(t *testing.T) {
+// TestVerifierVerifyLateReplay replays a verified request half a second before its
+// nonce's record expires, its body or the answer of the store coming half a second
+// after: the window, checked again, refuses it.
+func TestVerifierVerifyLateReplay(t *testing.T) {
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		s, v := newTestSigner(t), newTestVerifier(t, WithWindow(lateWindow))
-		r := signedRequest(t, s, http.MethodPost, testURL, oneByte)
-		if err := v.Verify(t.Context(), lateClone(t, r, func() {})); err != nil {
-			t.Fatalf("Verify = %v, want nil", err)
-		}
-		time.Sleep(time.Until(lateReplayAt()))
-		for _, tc := range []struct {
-			delay   time.Duration
-			wantErr error
-		}{{2 * time.Second / 5, ErrNonceReplayed}, {time.Second, ErrTimestampSkew}} {
-			late := lateClone(t, r, func() { time.Sleep(tc.delay) })
-			if err := v.Verify(t.Context(), late); !errors.Is(err, tc.wantErr) {
+	const w = time.Minute
+	late := io.MultiReader(stall(func() { time.Sleep(time.Second) }), strings.NewReader(oneByte))
+	for name, tc := range map[string]struct {
+		store NonceStore
+		body  io.Reader
+	}{
+		"body":  {newTestStore(t, 1), late},
+		"store": {slowStore{newTestStore(t, 1)}, strings.NewReader(oneByte)},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			v, err := NewVerifier(testKey(), tc.store, WithWindow(w))
+			if err != nil {
+				t.Fatalf(wantVerifier, err)
+			}
+			r, first := signedRequest(t, newTestSigner(t), http.MethodPost, testURL, oneByte), time.Now()
+			if err = v.Verify(t.Context(), r); err != nil {
+				t.Fatalf("Verify = %v, want nil", err)
+			}
+			time.Sleep(time.Until(first.Add(w + time.Second/2)))
+			r.Body = io.NopCloser(tc.body)
+			if err = v.Verify(t.Context(), r); !errors.Is(err, ErrTimestampSkew) {
 				t.Errorf("Verify godoc: \"records the nonce and checks the window again\"; ErrTimestampSkew "+
-					"godoc: \"reports a timestamp outside the window\": replay whose body completes %v later: "+
-					"Verify = %v, want %v", tc.delay, err, tc.wantErr)
+					"godoc: \"reports a timestamp outside the window\": replay whose %s comes after its nonce's "+
+					"record expires: Verify = %v, want ErrTimestampSkew", name, err)
 			}
-		}
-	})
-}
-
-// TestVerifierMiddlewareReplayWithLateBody replays a served request half a second
-// before its nonce's record expires, its body completing after the expiry.
-func TestVerifierMiddlewareReplayWithLateBody(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		s, v := newTestSigner(t), newTestVerifier(t, WithWindow(lateWindow))
-		served := 0
-		h := v.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { served++ }))
-		r := signedRequest(t, s, http.MethodPost, testURL, oneByte)
-		h.ServeHTTP(httptest.NewRecorder(), lateClone(t, r, func() {}))
-		time.Sleep(time.Until(lateReplayAt()))
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, lateClone(t, r, func() { time.Sleep(time.Second) }))
-		if rec.Code != http.StatusUnauthorized || served != 1 {
-			t.Fatalf("Middleware godoc: \"passes next each request v verifies ...; it answers a rejected request "+
-				"401\": replay whose body completes after its nonce's record expires: %d, next served %d "+
-				"times; want 401, once", rec.Code, served)
-		}
-	})
-}
-
-// shortWindow is a window shorter than the default.
-const shortWindow = 10 * time.Second
-
-func TestVerifierVerifyWindow(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		s := newTestSigner(t)
-		for _, tc := range []struct {
-			opts   []VerifierOption
-			window time.Duration
-		}{{nil, windowSeconds * time.Second}, {[]VerifierOption{WithWindow(shortWindow)}, shortWindow}} {
-			secs := int64(tc.window / time.Second)
-			for _, offset := range []int64{-secs, secs, -secs - 1, secs + 1} {
-				r := signedRequest(t, s, http.MethodGet, testURL, "")
-				resign(r, nil, testUnix+offset)
-				err := newTestVerifier(t, tc.opts...).Verify(t.Context(), r)
-				inside := offset >= -secs && offset <= secs
-				if (inside && err != nil) || (!inside && !errors.Is(err, ErrTimestampSkew)) {
-					t.Errorf("window %ds, offset %ds: Verify = %v, want an error exactly outside the window",
-						secs, offset, err)
-				}
-			}
-			r := signedRequest(t, s, http.MethodGet, testURL, "")
-			resign(r, nil, math.MaxInt64)
-			if err := newTestVerifier(t, tc.opts...).Verify(t.Context(), r); !errors.Is(err, ErrTimestampSkew) {
-				t.Errorf("window %ds, timestamp MaxInt64: Verify = %v, want ErrTimestampSkew", secs, err)
-			}
-		}
-	})
+		})
+	}
 }
 
 func TestReadEnvelope(t *testing.T) {
@@ -536,13 +459,13 @@ func TestReadEnvelope(t *testing.T) {
 		"two timestamps":   {func(h http.Header) { h.Add(HeaderTimestamp, ts) }, ErrMalformedHeaders},
 		"two nonces":       {func(h http.Header) { h.Add(HeaderNonce, nonce) }, ErrMalformedHeaders},
 		"two signatures":   {func(h http.Header) { h.Add(HeaderSignature, sig) }, ErrMalformedHeaders},
-		"plus timestamp":   {func(h http.Header) { h.Set(HeaderTimestamp, "+"+ts) }, ErrMalformedHeaders},
-		"zero-padded ts":   {func(h http.Header) { h.Set(HeaderTimestamp, "0"+ts) }, ErrMalformedHeaders},
 		"empty timestamp":  {func(h http.Header) { h.Set(HeaderTimestamp, "") }, ErrMalformedHeaders},
 		"upper nonce":      {func(h http.Header) { h.Set(HeaderNonce, strings.ToUpper(nonce)) }, ErrMalformedHeaders},
 		"short nonce":      {func(h http.Header) { h.Set(HeaderNonce, nonce[2:]) }, ErrMalformedHeaders},
 		"long nonce":       {func(h http.Header) { h.Set(HeaderNonce, nonce+"00") }, ErrMalformedHeaders},
 		"non-hex nonce":    {func(h http.Header) { h.Set(HeaderNonce, "g"+nonce[1:]) }, ErrMalformedHeaders},
+		"colon nonce":      {func(h http.Header) { h.Set(HeaderNonce, ":"+nonce[1:]) }, ErrMalformedHeaders},
+		"backquote nonce":  {func(h http.Header) { h.Set(HeaderNonce, "`"+nonce[1:]) }, ErrMalformedHeaders},
 		"upper signature":  {func(h http.Header) { h.Set(HeaderSignature, strings.ToUpper(sig)) }, ErrMalformedHeaders},
 		"short signature":  {func(h http.Header) { h.Set(HeaderSignature, sig[1:]) }, ErrMalformedHeaders},
 		"non-hex sig tail": {func(h http.Header) { h.Set(HeaderSignature, sig[:63]+"/") }, ErrMalformedHeaders},
@@ -566,29 +489,11 @@ func TestParseTimestamp(t *testing.T) {
 		}
 	}
 	for _, s := range []string{
-		"", "+1", "-1", "-0", "00", "01700000000", " 1", "1 ", "1e3", "0x10",
+		"", "+1", "-1", "-0", "00", "01700000000", " 1", "1 ", "1e3", "0x10", "1_0",
 		"9223372036854775808", "-9223372036854775808",
 	} {
 		if got, ok := parseTimestamp(s); ok || got != 0 {
 			t.Errorf("parseTimestamp(%q) = %d, %t, want 0, false", s, got, ok)
-		}
-	}
-}
-
-// sampleHexLen is the length of the strings TestIsLowerHex checks.
-const sampleHexLen = 16
-
-func TestIsLowerHex(t *testing.T) {
-	t.Parallel()
-	if !isLowerHex("0123456789abcdef", sampleHexLen) {
-		t.Fatal("isLowerHex(0123456789abcdef, 16) = false, want true")
-	}
-	for _, s := range []string{
-		"0123456789abcdeF", "0123456789abcde", "0123456789abcdefa",
-		"0123456789abcde:", "0123456789abcde`", "0123456789abcdeg",
-	} {
-		if isLowerHex(s, sampleHexLen) {
-			t.Errorf("isLowerHex(%q, 16) = true, want false", s)
 		}
 	}
 }
@@ -654,7 +559,7 @@ func TestVerifierMiddleware(t *testing.T) {
 		req    *http.Request
 		status int
 	}{
-		{"valid", memory(), sign(func(*http.Request) {}), http.StatusOK},
+		{"valid", memory(), sign(func(r *http.Request) { r.ContentLength = -1 }), http.StatusOK},
 		{"missing", memory(), newRequest(t, http.MethodGet, testURL, ""), http.StatusUnauthorized},
 		{"malformed", memory(), sign(func(r *http.Request) { r.Header.Set(HeaderNonce, "x") }),
 			http.StatusUnauthorized},
@@ -667,7 +572,7 @@ func TestVerifierMiddleware(t *testing.T) {
 	}
 	answers := map[int]struct{ body, challenge, retry string }{
 		http.StatusOK:                 {"ok", "", ""},
-		http.StatusUnauthorized:       {unauthorizedBody, "X-Auth-Signature", ""},
+		http.StatusUnauthorized:       {"unauthorized\n", "X-Auth-Signature", ""},
 		http.StatusServiceUnavailable: {"service unavailable\n", "", "1"},
 	}
 	for _, tc := range cases {
@@ -677,8 +582,11 @@ func TestVerifierMiddleware(t *testing.T) {
 		}
 		called := false
 		h := v.Middleware(echoX(t, &called))
-		rec := httptest.NewRecorder()
+		rec, body := httptest.NewRecorder(), tc.req.Body
 		h.ServeHTTP(rec, tc.req)
+		if tc.req.Body != body {
+			t.Errorf("%s: Middleware replaced the Body of the caller's request, want it kept", tc.name)
+		}
 		want := answers[tc.status]
 		if rec.Code != tc.status || rec.Body.String() != want.body || called != (tc.status == http.StatusOK) ||
 			rec.Header().Get("WWW-Authenticate") != want.challenge || rec.Header().Get("Retry-After") != want.retry {
@@ -686,39 +594,6 @@ func TestVerifierMiddleware(t *testing.T) {
 				tc.name, rec.Code, rec.Body.String(), rec.Header().Get("WWW-Authenticate"),
 				rec.Header().Get("Retry-After"), called, tc.status, want.body, want.challenge, want.retry,
 				tc.status == http.StatusOK)
-		}
-	}
-}
-
-// TestVerifierMiddlewareServesACopy hands next a copy of a request with a body,
-// carrying the verified body, and a bodiless request itself; the caller's request
-// keeps its body.
-func TestVerifierMiddlewareServesACopy(t *testing.T) {
-	t.Parallel()
-	s, v := freshPair(t)
-	r := signedRequest(t, s, http.MethodPost, testURL, echoBody)
-	body := r.Body
-	var served *http.Request
-	called := false
-	echo := echoX(t, &called)
-	h := v.Middleware(http.HandlerFunc(func(w http.ResponseWriter, got *http.Request) {
-		served = got
-		echo.ServeHTTP(w, got)
-	}))
-	h.ServeHTTP(httptest.NewRecorder(), r)
-	if !called || served == nil || served == r || r.Body != body {
-		t.Fatalf("Middleware served %p (caller %p) after handler call %t, caller body replaced %t; want a copy "+
-			"and the caller's body kept", served, r, called, r.Body != body)
-	}
-	client := signedRequest(t, s, http.MethodGet, testURL, "")
-	for _, bodiless := range []*http.Request{client, bodilessServerRequest(t, s)} {
-		served = nil
-		v.Middleware(http.HandlerFunc(func(_ http.ResponseWriter, got *http.Request) { served = got })).
-			ServeHTTP(httptest.NewRecorder(), bodiless)
-		if served != bodiless {
-			t.Fatalf("Middleware godoc: \"passes next each request v verifies, a copy with the body restored when "+
-				"it has one\": served %p for the bodiless request %p (Body %T), want the request itself", served,
-				bodiless, bodiless.Body)
 		}
 	}
 }
@@ -739,10 +614,10 @@ type delivery struct {
 }
 
 // middlewareServer starts a TLS server, HTTP/2 when h2, that passes each request
-// through the Middleware of a verifier of freshPair and reports what next got.
+// through the Middleware of a verifier and reports what next got.
 func middlewareServer(t *testing.T, h2 bool) (*httptest.Server, *Signer, <-chan delivery) {
 	t.Helper()
-	s, v := freshPair(t)
+	s, v := newTestSigner(t), newTestVerifier(t)
 	got := make(chan delivery, 1)
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, outer *http.Request) {
 		v.Middleware(http.HandlerFunc(func(_ http.ResponseWriter, served *http.Request) {
@@ -759,34 +634,48 @@ func middlewareServer(t *testing.T, h2 bool) (*httptest.Server, *Signer, <-chan 
 	return srv, s, got
 }
 
+// statusOf returns the status srv answers r with, over the protocol it enables.
+func statusOf(t *testing.T, srv *httptest.Server, r *http.Request) int {
+	t.Helper()
+	resp, err := srv.Client().Do(r)
+	if err != nil {
+		t.Fatalf("Do = %v, want an answer", err)
+	}
+	if err = resp.Body.Close(); err != nil || (resp.ProtoMajor == 2) != srv.EnableHTTP2 {
+		t.Fatalf("HTTP/2 %t: %s, close %v; want the protocol asked", srv.EnableHTTP2, resp.Proto, err)
+	}
+	return resp.StatusCode
+}
+
 // TestVerifierMiddlewareServerRequests sends signed requests through HTTP/1.1 and
-// HTTP/2 servers: next gets a bodiless request itself, whatever Body the server
-// gives it, and a copy of a request with a body, carrying the body.
+// HTTP/2 servers: next gets a bodiless request itself, whatever Body the server gives
+// it, but not again, and a copy of a request with a body, carrying the body.
 func TestVerifierMiddlewareServerRequests(t *testing.T) {
 	t.Parallel()
 	for _, h2 := range []bool{false, true} {
 		srv, s, got := middlewareServer(t, h2)
-		for _, body := range []string{"", oneByte} {
-			resp, err := srv.Client().Do(signedRequest(t, s, http.MethodPost, srv.URL+"/p", body))
-			if err != nil {
-				t.Fatalf("Do = %v, want an answer", err)
-			}
-			if err = resp.Body.Close(); err != nil || resp.StatusCode != http.StatusOK || (resp.ProtoMajor == 2) != h2 {
-				t.Fatalf("HTTP/2 %t: %s %d, close %v; want 200 over the protocol asked", h2, resp.Proto,
-					resp.StatusCode, err)
+		for _, body := range []string{oneByte, `{"id":7}`, ""} {
+			r := signedRequest(t, s, http.MethodPost, srv.URL+"/a%2Fb/../c?x=%2F+%20", body)
+			if status := statusOf(t, srv, r); status != http.StatusOK {
+				t.Fatalf("HTTP/2 %t: request of the body %q = %d, want 200", h2, body, status)
 			}
 			if d := <-got; (d.served == d.outer) != (body == "") || d.body != body {
 				t.Errorf("Middleware godoc: \"passes next each request v verifies, a copy with the body restored "+
-					"when it has one\": %s, body %q: next got the request itself %t (Body %T, ContentLength %d) "+
-					"and the body %q; want itself only without a body", resp.Proto, body, d.served == d.outer,
+					"when it has one\": HTTP/2 %t, body %q: next got the request itself %t (Body %T, length %d) "+
+					"and the body %q; want itself only without a body", h2, body, d.served == d.outer,
 					d.outer.Body, d.outer.ContentLength, d.body)
 			}
+		}
+		again := signedRequest(t, s, http.MethodPost, srv.URL, "")
+		statuses := []int{statusOf(t, srv, again), statusOf(t, srv, again)}
+		if !slices.Equal(statuses, []int{http.StatusOK, http.StatusUnauthorized}) {
+			t.Fatalf("HTTP/2 %t: one signed request sent twice = %v, want [200 401]", h2, statuses)
 		}
 	}
 }
 
-// TestVerifierVerifyPassesTheContext hands the store the context Verify gets,
-// and Middleware the context of the request.
+// TestVerifierVerifyPassesTheContext hands the store the nonce and the context Verify
+// gets, and Middleware the context of the request.
 func TestVerifierVerifyPassesTheContext(t *testing.T) {
 	t.Parallel()
 	store := &ctxStore{}
@@ -802,50 +691,9 @@ func TestVerifierVerifyPassesTheContext(t *testing.T) {
 	r := signedRequest(t, s, http.MethodGet, testURL, "")
 	r = r.WithContext(context.WithValue(t.Context(), ctxKey{}, "middleware"))
 	v.Middleware(http.NotFoundHandler()).ServeHTTP(httptest.NewRecorder(), r)
-	if store.got != "middleware" {
-		t.Fatalf("Middleware gave the store the mark %v, want the request's context", store.got)
-	}
-}
-
-// roundTrip sends a fresh copy of the body of r through c and returns the
-// status and the response body.
-func roundTrip(t *testing.T, c *http.Client, r *http.Request) (status int, body string) {
-	t.Helper()
-	rc, err := r.GetBody()
-	if err != nil {
-		t.Fatalf("GetBody = %v, want a copy", err)
-	}
-	r.Body = rc
-	resp, err := c.Do(r)
-	if err != nil {
-		t.Fatalf("Do = %v, want an answer", err)
-	}
-	b, err := io.ReadAll(resp.Body)
-	if err = errors.Join(err, resp.Body.Close()); err != nil {
-		t.Fatalf("read and close answer = %v, want nil", err)
-	}
-	return resp.StatusCode, string(b)
-}
-
-func TestVerifierMiddlewareOverHTTP(t *testing.T) {
-	t.Parallel()
-	s, v := newTestSigner(t), newTestVerifier(t)
-	srv := httptest.NewServer(v.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, err := io.Copy(w, r.Body); err != nil {
-			t.Errorf("Copy = %v, want nil", err)
-		}
-	})))
-	defer srv.Close()
-	r := newRequest(t, http.MethodPost, srv.URL+"/a%2Fb/c?q=%C3%A9&x=1", `{"id":7}`)
-	r.Header.Set("X-Other", "not signed")
-	if err := s.Sign(t.Context(), r); err != nil {
-		t.Fatalf("Sign = %v, want nil", err)
-	}
-	if status, body := roundTrip(t, srv.Client(), r); status != http.StatusOK || body != `{"id":7}` {
-		t.Fatalf("first send = %d %q, want 200 with the body echoed", status, body)
-	}
-	if status, body := roundTrip(t, srv.Client(), r); status != http.StatusUnauthorized || body != unauthorizedBody {
-		t.Fatalf("replayed send = %d %q, want 401 %q", status, body, unauthorizedBody)
+	if store.got != "middleware" || store.nonce != r.Header.Get(HeaderNonce) {
+		t.Fatalf("Middleware gave the store the mark %v and the nonce %s, want those of the request %v", store.got,
+			store.nonce, r.Header)
 	}
 }
 
@@ -956,12 +804,15 @@ func FuzzVerifierVerify(f *testing.F) {
 	})
 }
 
-// addVerifierSeeds adds the seeds of FuzzVerifierVerify: valid and skewed requests,
-// a body over the limit, one of each mutation, the edge envelope values and two hosts
-// that Sign refuses: net/http sends one empty and cuts the punycode of the other.
+// addVerifierSeeds adds to FuzzVerifierVerify valid, long and skewed requests, a body
+// over the limit, one of each mutation, the edge envelope values and two hosts that
+// Sign refuses: net/http sends one empty and cuts the punycode of the other.
 func addVerifierSeeds(f *testing.F) {
 	f.Helper()
-	f.Add(http.MethodGet, "api.example", "/v1/items", "a=1", []byte(nil),
+	long := strings.Repeat("l", sigHexDigits)
+	f.Add(http.MethodGet, "api.example", "/v1/items", "a=", []byte(nil),
+		int32(0), uint8(0), uint16(0), byte(0), "")
+	f.Add(http.MethodGet, long+"=", "/"+long, " \x01\xff"+long+"/", []byte(nil),
 		int32(0), uint8(0), uint16(0), byte(0), "")
 	f.Add(http.MethodPost, "API.example:8443", "/a b", "x=%2F", []byte(`{"a":1}`),
 		int32(-windowSeconds), uint8(0), uint16(0), byte(0), "")

@@ -3,9 +3,9 @@ package replay
 import (
 	"container/heap"
 	"errors"
+	"maps"
 	"math/rand/v2"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,16 +20,8 @@ func TestNewMemoryStore(t *testing.T) {
 			t.Errorf("capacity %d: err = %v, want ErrInvalidCapacity", capacity, err)
 		}
 	}
-	store, err := NewMemoryStore(1)
-	if err != nil {
-		t.Fatalf("NewMemoryStore = %v, want a store", err)
-	}
-	fresh, err := store.Seen(t.Context(), testNonce, time.Now().Add(time.Hour))
-	if err != nil || !fresh {
-		t.Fatalf("first Seen = %t, %v, want true, nil", fresh, err)
-	}
-	if fresh, err = store.Seen(t.Context(), testNonce, time.Now().Add(time.Hour)); err != nil || fresh {
-		t.Fatalf("second Seen = %t, %v, want false, nil", fresh, err)
+	if store, err := NewMemoryStore(1); err != nil || store == nil {
+		t.Errorf("capacity 1: NewMemoryStore = %v, %v, want a store", store, err)
 	}
 }
 
@@ -52,20 +44,20 @@ func TestMemoryStoreSeenExpiry(t *testing.T) {
 	})
 }
 
-func TestMemoryStoreSeenKeepsLaterExpiry(t *testing.T) {
+// TestMemoryStoreSeenExactNonce tells each nonce from the ones near it, and records
+// none of them twice.
+func TestMemoryStoreSeenExactNonce(t *testing.T) {
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		m := newTestStore(t, smallCapacity)
-		for _, d := range []time.Duration{shortTTL, time.Minute, time.Second} {
-			if _, err := m.Seen(t.Context(), testNonce, time.Unix(testUnix, 0).Add(d)); err != nil {
-				t.Fatalf("Seen = %v, want nil", err)
+	nonces := []string{"", " ", "\t", "\n", "\r", "  ", "a", "A", " a", "a ", "\ta", "\na", "\ra",
+		"Aa", "aA", "aa", "AA"}
+	m, expires := newTestStore(t, len(nonces)), time.Now().Add(time.Hour)
+	for _, want := range []bool{true, false} {
+		for _, nonce := range nonces {
+			if fresh, err := m.Seen(t.Context(), nonce, expires); err != nil || fresh != want {
+				t.Errorf("Seen(%q) = %t, %v, want %t", nonce, fresh, err, want)
 			}
 		}
-		time.Sleep(59 * time.Second)
-		if fresh, err := m.Seen(t.Context(), testNonce, time.Now()); err != nil || fresh {
-			t.Fatalf("Seen before the later expiry = %t, %v, want false, nil", fresh, err)
-		}
-	})
+	}
 }
 
 // TestMemoryStoreAddKeepsLaterExpiry adds a nonce that another caller recorded,
@@ -78,7 +70,7 @@ func TestMemoryStoreAddKeepsLaterExpiry(t *testing.T) {
 	for _, tc := range []struct {
 		expires time.Time
 		fresh   bool
-	}{{later, true}, {now.Add(shortTTL), false}} {
+	}{{later, true}, {later.Add(-time.Nanosecond), false}} {
 		if fresh, err := m.add(testNonce, tc.expires, now); err != nil || fresh != tc.fresh {
 			t.Fatalf("add(expiring %v) = %t, %v, want %t, nil", tc.expires, fresh, err, tc.fresh)
 		}
@@ -88,65 +80,50 @@ func TestMemoryStoreAddKeepsLaterExpiry(t *testing.T) {
 	}
 }
 
-func TestMemoryStoreSeenCapacity(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		m := newTestStore(t, 2)
-		long, short := time.Unix(testUnix+3600, 0), time.Unix(testUnix+1, 0)
-		for _, e := range []memoryEntry{{nonce: "long", expires: long}, {nonce: "short", expires: short}} {
-			if fresh, err := m.Seen(t.Context(), e.nonce, e.expires); err != nil || !fresh {
-				t.Fatalf("Seen(%s) = %t, %v, want true, nil", e.nonce, fresh, err)
-			}
-		}
-		if fresh, err := m.Seen(t.Context(), "third", long); fresh || !errors.Is(err, ErrStoreFull) {
-			t.Fatalf("Seen(third nonce, full of live ones) = %t, %v, want false, ErrStoreFull", fresh, err)
-		}
-		if fresh, err := m.Seen(t.Context(), "long", long); err != nil || fresh {
-			t.Fatalf("Seen(known nonce, full store) = %t, %v, want false, nil", fresh, err)
-		}
-		time.Sleep(2 * time.Second)
-		if fresh, err := m.Seen(t.Context(), "third", long); err != nil || !fresh {
-			t.Fatalf("Seen after the short entry expired behind a long one = %t, %v, want true, nil", fresh, err)
-		}
-	})
-}
-
+// TestMemoryStoreSeenModel compares a store that nonces fill, and then reach ever
+// slower, with a map of their expiries, and checks its heap after each.
 func TestMemoryStoreSeenModel(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		m := newTestStore(t, 1<<20)
-		model := make(map[string]time.Time)
+		m, model := newTestStore(t, churnCapacity), make(map[string]time.Time)
 		src := rand.NewChaCha8([32]byte{1})
 		var op [3]byte
 		for i := range stressEntries {
 			if _, err := src.Read(op[:]); err != nil {
 				t.Fatalf("Read = %v, want random bytes", err)
 			}
-			time.Sleep(time.Duration(op[0]) * 4 * time.Millisecond)
+			time.Sleep(time.Duration(op[0]) * time.Duration(i/100) * time.Millisecond)
 			now := time.Now()
-			nonce := strconv.Itoa(int(op[1]))
-			expires := now.Add(time.Duration(op[2]) * 250 * time.Millisecond)
-			prev, known := model[nonce]
-			wantFresh := !known || !prev.After(now)
-			if wantFresh || expires.After(prev) {
+			maps.DeleteFunc(model, func(_ string, expires time.Time) bool { return !expires.After(now) })
+			nonce, expires := testKeyRaw+testKeyRaw+string(op[1:2]), now.Add(time.Duration(op[2])*250*time.Millisecond)
+			last, known := model[nonce]
+			var want error
+			if !known && len(model) == churnCapacity {
+				want = ErrStoreFull
+			} else if expires.After(last) {
 				model[nonce] = expires
 			}
 			fresh, err := m.Seen(t.Context(), nonce, expires)
-			if err != nil || fresh != wantFresh {
-				t.Fatalf("op %d nonce %s: Seen = %t, %v; want fresh %t", i, nonce, fresh, err, wantFresh)
+			if !errors.Is(err, want) || fresh != (!known && want == nil) {
+				t.Fatalf("op %d nonce %q: Seen = %t, %v; want fresh %t, %v", i, nonce, fresh, err, !known, want)
 			}
+			checkHeap(t, &m.heap)
 		}
-		checkHeap(t, &m.heap)
 	})
 }
 
 // checkHeap fails unless every entry knows its index and expires no earlier
-// than its parent.
+// than its parent, and no slot past the last entry holds one.
 func checkHeap(t *testing.T, h *expiryHeap) {
 	t.Helper()
 	for i, e := range h.entries {
 		if e.index != i || (i > 0 && e.expires.Before(h.entries[(i-1)/2].expires)) {
 			t.Fatalf("heap entry %d = index %d expiring %v, want index %d after its parent", i, e.index, e.expires, i)
+		}
+	}
+	for _, e := range h.entries[len(h.entries):cap(h.entries)] {
+		if e != nil {
+			t.Fatalf("slot past the end of the heap = %v, want nil", e)
 		}
 	}
 }
@@ -213,57 +190,41 @@ func TestMemoryStoreSeenConcurrent(t *testing.T) {
 	}
 }
 
-// The capacities and sizes of the store tests, the nonce they reuse and a TTL
-// shorter than a minute.
+// TestMemoryStoreSeenExtendedConcurrent extends one nonce from many goroutines at once,
+// for the race detector.
+func TestMemoryStoreSeenExtendedConcurrent(t *testing.T) {
+	t.Parallel()
+	m, expires := newTestStore(t, smallCapacity), time.Now().Add(time.Hour)
+	if fresh, err := m.Seen(t.Context(), testNonce, expires); err != nil || !fresh {
+		t.Fatalf("Seen = %t, %v, want true, nil", fresh, err)
+	}
+	var last atomic.Int64
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 4096 {
+				i := last.Add(1)
+				fresh, err := m.Seen(t.Context(), testNonce, expires.Add(time.Duration(i)))
+				if fresh || err != nil {
+					t.Errorf("Seen(extension %d) = %t, %v, want false, nil", i, fresh, err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// The capacities and sizes of the store tests, and the nonce they reuse.
 const (
 	smallCapacity = 4
 	churnCapacity = 64
 	stressEntries = 20000
 	testNonce     = "n"
-	shortTTL      = 10 * time.Second
-	// heapEntries, and the benchHeapEntries of BenchmarkExpiryHeap, enter the
-	// heap in the order of a stride coprime with their count, so the pushes are
-	// out of order.
-	heapEntries      = 10
+	// benchHeapEntries enter the heap in the order of a stride coprime with their
+	// count, so the pushes are out of order.
 	benchHeapEntries = 1 << 10
 	heapStride       = 3
 )
-
-func TestExpiryHeap(t *testing.T) {
-	t.Parallel()
-	base := time.Unix(testUnix, 0)
-	var h expiryHeap
-	entries := make(map[string]*memoryEntry)
-	for i := range heapEntries {
-		sec := i * heapStride % heapEntries
-		e := &memoryEntry{nonce: strconv.Itoa(sec), expires: base.Add(time.Duration(sec) * time.Second)}
-		entries[e.nonce] = e
-		h.push(e)
-		checkHeap(t, &h)
-	}
-	for nonce, later := range map[string]time.Duration{"9": time.Hour, "0": time.Hour / 2} {
-		e, ok := entries[nonce]
-		if !ok {
-			t.Fatalf("entry %s = none, want one", nonce)
-		}
-		e.expires = base.Add(later)
-		h.down(e.index)
-		checkHeap(t, &h)
-	}
-	var order []string
-	for len(h.entries) > 0 {
-		n := len(h.entries)
-		e := h.popMin()
-		if h.entries[:n][n-1] != nil {
-			t.Fatal("entry past the end after popMin = kept, want nil")
-		}
-		checkHeap(t, &h)
-		order = append(order, e.nonce)
-	}
-	if got := strings.Join(order, " "); got != "1 2 3 4 5 6 7 8 0 9" {
-		t.Fatalf("pop order = %s, want expiry order", got)
-	}
-}
 
 // stdHeap orders entries through container/heap, the reference of
 // BenchmarkExpiryHeap; popped is the entry Pop removed last.

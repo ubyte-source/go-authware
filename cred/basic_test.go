@@ -14,28 +14,34 @@ const (
 )
 
 func TestBasic(t *testing.T) {
-	tok, err := Basic(basicUser, secret.New("p:w"))
-	if err != nil {
-		t.Fatalf("Basic = %v, want a token", err)
+	for user, password := range map[string]string{
+		basicUser: "p:w", oddValue + "/": oddText + "=", oddValue + "=": oddText + "/",
+	} {
+		tok, err := Basic(user, secret.New(password))
+		if err != nil {
+			t.Fatalf("Basic(%q) = %v, want a token", user, err)
+		}
+		r := newReq(t, http.MethodGet, testAPIURL, http.NoBody)
+		tok.Apply(r)
+		if gotUser, got, ok := r.BasicAuth(); !ok || gotUser != user || got != password {
+			t.Errorf("BasicAuth() = %q, %q, %v, want %q, %q", gotUser, got, ok, user, password)
+		}
 	}
-	r := newReq(t, http.MethodGet, testAPIURL, http.NoBody)
-	tok.Apply(r)
-	user, password, ok := r.BasicAuth()
-	if !ok || user != basicUser || password != "p:w" {
-		t.Fatalf("BasicAuth() = %q, %q, %v, want svc, p:w", user, password, ok)
-	}
-	if tok, err = Basic(basicUser, secret.Value{}); err != nil || tok.Value.Reveal() != "c3ZjOg==" {
-		t.Fatalf("Basic(svc, empty) = %v, %v, want c3ZjOg==", tok, err)
-	}
-	if tok, err = Basic(basicUser, secret.New(">>>")); err != nil || tok.Value.Reveal() != "c3ZjOj4+Pg==" {
-		t.Fatalf("Basic(svc, >>>) = %v, %v, want the standard alphabet c3ZjOj4+Pg==", tok, err)
+	for password, want := range map[string]string{"": "c3ZjOg==", ">>>": "c3ZjOj4+Pg==", "??": "c3ZjOj8/"} {
+		if tok, err := Basic(basicUser, secret.New(password)); err != nil || tok.Type != "Basic" ||
+			tok.Value.Reveal() != want {
+			t.Errorf("Basic(svc, %s) = %v, %v, want Basic %s in the standard alphabet", password, tok, err, want)
+		}
 	}
 }
 
 func TestBasicRejects(t *testing.T) {
+	const want = "cred: invalid config: basic user must be a header value without a colon"
 	for _, user := range []string{"", "a:b", "svc\n", " svc", "s\x00vc"} {
-		if _, err := Basic(user, secret.New("p")); !errors.Is(err, ErrInvalidConfig) {
-			t.Errorf("Basic(%q) err = %v, want ErrInvalidConfig", user, err)
+		for _, password := range []secret.Value{{}, secret.New("p")} {
+			if _, err := Basic(user, password); err == nil || !errors.Is(err, ErrInvalidConfig) || err.Error() != want {
+				t.Errorf("Basic(%q, %s) err = %v, want ErrInvalidConfig: %s", user, password, err, want)
+			}
 		}
 	}
 }

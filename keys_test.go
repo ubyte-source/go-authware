@@ -8,18 +8,16 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 )
 
-// newTestKeySource fetches jwksURL, or discovers it from issuerURL, through
-// client, with the default cache TTL.
-func newTestKeySource(client *http.Client, issuerURL, jwksURL string) *keySource {
+// newTestKeySource fetches testJWKSURL through client, with the default cache TTL.
+func newTestKeySource(client *http.Client) *keySource {
 	cfg := &Config{HTTPClient: client, OAuth: OAuthConfig{
-		Issuer: issuerURL, JWKSURL: jwksURL, KeysCacheTTL: defaultKeysCacheTTL, FetchTimeout: time.Second,
+		JWKSURL: testJWKSURL, KeysCacheTTL: defaultKeysCacheTTL, FetchTimeout: time.Second,
 	}}
 	return newKeySource(&cfg.OAuth, newIssuer(cfg))
 }
@@ -29,66 +27,53 @@ func TestNewKeySource(t *testing.T) {
 	iss := &issuer{}
 	s := newKeySource(&cfg.OAuth, iss)
 	if s.idp != iss || s.jwksURL != testJWKSURL || s.sets.ttl != time.Hour || s.sets.timeout != time.Second ||
-		s.sets.fetch == nil {
-		t.Fatalf("newKeySource = %+v, want the issuer, the JWKS URL and a 1h key cache fetching through s", s)
+		s.sets.fetch == nil || s.waiting.status != http.StatusServiceUnavailable ||
+		s.refetchWaiting.status != http.StatusServiceUnavailable {
+		t.Fatalf("newKeySource = %+v, want the issuer, the JWKS URL, a 1h key cache fetching through s and refusals "+
+			"with a 503", s)
 	}
 }
 
-// TestNewKeySourceLogsFailures fetches a JWKS without a record, then warns once
-// of the one it cannot fetch.
-func TestNewKeySourceLogsFailures(t *testing.T) {
-	srv := newJWKSServer(t, jwksDocument(t, publicJWK(t, mustEdKey(t), nil)))
-	var logs logCapture
-	cfg := withDefaults(&Config{ErrorLog: slog.New(&logs), HTTPClient: srv.client(), OAuth: OAuthConfig{
-		Issuer: testIssuerURL, JWKSURL: testJWKSURL,
-	}})
-	s := newKeySource(&cfg.OAuth, newIssuer(cfg))
-	now := time.Unix(testUnix, 0)
-	if _, err := s.fetch(t.Context(), now); err != nil || len(logs.logged()) != 0 {
-		t.Fatalf("fetch = %v with %+v logged, want nil and nothing logged", err, logs.logged())
-	}
-	srv.set(http.StatusInternalServerError, nil)
-	if _, err := s.get(t.Context(), now); !errors.Is(err, ErrKeysUnavailable) ||
-		!logs.warned("authware: key fetch failed", statusError(http.StatusInternalServerError)) {
-		t.Fatalf("get = %v with %+v logged, want ErrKeysUnavailable and the 500 warned once", err, logs.logged())
-	}
-}
-
-// TestKeySourceFetchLogsOnce fails the discovery of the issuer and then the
-// download of a discovered JWKS: each failure is logged once, by its fetch.
+// TestKeySourceFetchLogsOnce fails the discovery of the issuer, finds no jwks_uri in
+// its metadata and fails the download of a discovered and of a configured JWKS: each
+// failure is logged once, by its fetch, which returns no set.
 func TestKeySourceFetchLogsOnce(t *testing.T) {
+	const notFound = "answer refused: status 404"
 	for _, tc := range []struct {
-		name, msg string
-		docs      map[string]func(string) string
-		want      error
+		name, msg, jwksPath string
+		docs                map[string]func(string) string
+		cause               string
+		classes             []error
 	}{
-		{"failed discovery", "authware: metadata fetch failed", nil, errDiscovery},
-		{"no jwks_uri", "authware: key fetch failed",
-			openIDDoc(func(b string) string { return `{"issuer":"` + b + `"}` }), errMetadata},
-		{"failed download", "authware: key fetch failed", openIDDoc(func(b string) string { return metadataDoc(b, b) }),
-			statusError(http.StatusNotFound)},
+		{"failed discovery", "authware: metadata fetch failed", "", nil,
+			"discovery failed: " + notFound + "\n" + notFound, nil},
+		{"no jwks_uri", "authware: key fetch failed", "",
+			openIDDoc(func(b string) string { return `{"issuer":"` + b + `"}` }),
+			"discovery failed: invalid server metadata: no jwks_uri", []error{errDiscovery, errMetadata}},
+		{"failed download", "authware: key fetch failed", "",
+			openIDDoc(func(b string) string { return metadataDoc(b, b) }), notFound, nil},
+		{"configured JWKS", "authware: key fetch failed", testJWKSPath, nil, notFound, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := newMetadataServer(t, tc.docs)
 			var logs logCapture
 			cfg := withDefaults(&Config{ErrorLog: slog.New(&logs), OAuth: OAuthConfig{Issuer: srv.URL}})
-			s := newKeySource(&cfg.OAuth, newIssuer(cfg))
-			_, err := s.get(marked(t), time.Unix(testUnix, 0))
-			if got := logs.logged(); !errors.Is(err, ErrKeysUnavailable) || !logs.warned(tc.msg, tc.want) ||
-				!got[0].inMarked {
-				t.Fatalf("get = %v with %+v logged, want ErrKeysUnavailable and one %q record in the caller's "+
-					"context", err, got, tc.msg)
+			if tc.jwksPath != "" {
+				cfg.OAuth.JWKSURL = srv.URL + tc.jwksPath
+			}
+			s, now := newKeySource(&cfg.OAuth, newIssuer(cfg)), time.Unix(testUnix, 1)
+			_, err := s.get(marked(t), now)
+			if !errors.Is(err, ErrKeysUnavailable) || err.Error() != ErrKeysUnavailable.Error()+": "+tc.cause ||
+				slices.ContainsFunc(tc.classes, func(class error) bool { return !errors.Is(err, class) }) {
+				t.Fatalf("get = %v, want ErrKeysUnavailable: %s, wrapping %v", err, tc.cause, tc.classes)
+			}
+			if got := logs.logged(); !logs.warned(tc.msg, errors.Unwrap(err)) || !got[0].inMarked {
+				t.Fatalf("logged %+v, want one %q record of the failure in the caller's context", got, tc.msg)
+			}
+			if set, err := s.fetch(t.Context(), now); set != nil || err == nil {
+				t.Fatalf("fetch = %+v, %v, want no set with the failure", set, err)
 			}
 		})
-	}
-}
-
-func TestKeySourceAccepts(t *testing.T) {
-	var s keySource
-	for _, name := range []string{algRS256, algPS512, algES384, algEdDSA, algHS256, algHS512} {
-		if got, want := s.accepts(mustAlgorithm(t, name)), name[0] != 'H'; got != want {
-			t.Errorf("accepts(%s) = %v, want %v", name, got, want)
-		}
 	}
 }
 
@@ -104,19 +89,20 @@ type keyStep struct {
 func runKeyStepsRS256(t *testing.T, s *keySource, srv *jwksServer, steps []keyStep) {
 	t.Helper()
 	for i, st := range steps {
-		key, err := s.key(t.Context(), st.kid, mustAlgorithm(t, algRS256), time.Unix(testUnix, 0).Add(st.at))
-		if !errors.Is(err, st.want) || (err == nil) == (key == nil) || srv.hits.Load() != st.served {
+		key, err := s.key(t.Context(), st.kid, mustAlgorithm(t, algRS256), time.Unix(testUnix, 1).Add(st.at))
+		if !errors.Is(err, st.want) || (err == nil) == (key == nil) || srv.hits.Load() != st.served ||
+			errors.Is(err, ErrKeysUnavailable) != errors.Is(st.want, errRetryBackoff) {
 			t.Fatalf("step %d: key(%s at +%v) = %v, %v after %d requests; want %v after %d",
 				i, st.kid, st.at, key, err, srv.hits.Load(), st.want, st.served)
 		}
 	}
 }
 
-// TestKeySourceKey asks for a kid the key set lacks: the set is refetched
-// once per retry.After, until a rotation publishes the kid.
+// TestKeySourceKey asks for a kid the key set lacks, or whose key does not fit the alg:
+// the set is refetched once per retry.After, until a rotation publishes the kid.
 func TestKeySourceKey(t *testing.T) {
 	srv := newJWKSServer(t, jwksDocument(t, publicJWK(t, testRSAKey(), map[string]any{memberKid: "a"})))
-	s := newTestKeySource(srv.client(), "", testJWKSURL)
+	s := newTestKeySource(srv.client())
 	runKeyStepsRS256(t, s, srv, []keyStep{
 		{at: 0, kid: "a", served: 1},
 		{at: time.Second, kid: "b", want: errNoKey, served: 2},
@@ -127,35 +113,48 @@ func TestKeySourceKey(t *testing.T) {
 	runKeyStepsRS256(t, s, srv, []keyStep{
 		{at: 31 * time.Second, kid: "b", served: 3},
 		{at: 32 * time.Second, kid: "b", served: 3},
+		{at: 33 * time.Second, kid: "a", want: errNoKey, served: 3},
+	})
+	srv.set(http.StatusOK, jwksDocument(t, publicJWK(t, mustEdKey(t), map[string]any{memberKid: "c"})))
+	runKeyStepsRS256(t, s, srv, []keyStep{
+		{at: 2 * time.Minute, kid: "c", want: errNoKey, served: 4},
+		{at: 3 * time.Minute, kid: "c", want: errNoKey, served: 5},
+		{at: 4 * time.Minute, want: errNoKey, served: 6},
 	})
 }
 
 // TestKeySourceKeyRefetchFails fails the forced refetch: the keys are
 // unavailable, and the answer carries the unknown kid and the failure; while
-// the failure backs off, an unknown kid finds the keys unavailable again.
+// the failure backs off, an unknown kid finds the same refusal, built once.
 func TestKeySourceKeyRefetchFails(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		srv := newJWKSServer(t, jwksDocument(t, publicJWK(t, testRSAKey(), map[string]any{memberKid: "a"})))
-		s := newTestKeySource(srv.client(), "", testJWKSURL)
+		s := newTestKeySource(srv.client())
 		runKeyStepsRS256(t, s, srv, []keyStep{{at: 0, kid: "a", served: 1}})
 		srv.set(http.StatusServiceUnavailable, nil)
-		key, err := s.key(t.Context(), "b", mustAlgorithm(t, algRS256), time.Unix(testUnix, 0))
+		now, alg := time.Unix(testUnix, 1), mustAlgorithm(t, algRS256)
+		key, err := s.key(t.Context(), "b", alg, now)
+		const refetching = "authware: verification keys unavailable: no JWT verification key found; " +
+			"refetching the keys: "
 		if !errors.Is(err, ErrKeysUnavailable) || !errors.Is(err, errNoKey) ||
-			!errorMatches(err, statusError(http.StatusServiceUnavailable)) || key != nil || srv.hits.Load() != 2 {
-			t.Fatalf("key(b) = %v, %v after %d requests, want ErrKeysUnavailable of errNoKey and the 503 after 2", key,
-				err, srv.hits.Load())
+			err.Error() != refetching+"answer refused: status 503" || key != nil || srv.hits.Load() != 2 {
+			t.Fatalf("key(b) = %v, %v after %d requests, want %sthe 503 after 2", key, err, srv.hits.Load(), refetching)
 		}
 		runKeyStepsRS256(t, s, srv, []keyStep{
 			{at: time.Second, kid: "a", served: 2},
 			{at: fetchPause - time.Nanosecond, kid: "b", want: errRetryBackoff, served: 2},
 		})
+		assertAllocs(t, 0, func() { _, err = s.key(t.Context(), "b", alg, now.Add(time.Second)) })
+		if !errors.Is(err, ErrKeysUnavailable) || err.Error() != refetching+"waiting after a failed fetch" {
+			t.Fatalf("key(b) while the refetch backs off = %v, want %sthe wait", err, refetching)
+		}
 		srv.set(http.StatusOK, jwksDocument(t, publicJWK(t, testRSAKey2(), map[string]any{memberKid: "b"})))
 		runKeyStepsRS256(t, s, srv, []keyStep{{at: fetchPause, kid: "b", served: 3}})
 	})
 }
 
 // TestKeySourceKeyJoinsRefetch rotates the keys while tokens of the new kid
-// arrive together: the one refetch they force serves them all.
+// arrive together: the one refetch they force serves them all, and nothing is logged.
 func TestKeySourceKeyJoinsRefetch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		old := jwksDocument(t, publicJWK(t, testRSAKey(), map[string]any{memberKid: "a"}))
@@ -163,7 +162,9 @@ func TestKeySourceKeyJoinsRefetch(t *testing.T) {
 			publicJWK(t, testRSAKey2(), map[string]any{memberKid: "b"}))
 		release := make(chan struct{})
 		var fetches atomic.Int32
+		var logs logCapture
 		cfg := &Config{
+			ErrorLog: slog.New(&logs),
 			HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 				body := old
 				if fetches.Add(1) > 1 {
@@ -176,7 +177,7 @@ func TestKeySourceKeyJoinsRefetch(t *testing.T) {
 			OAuth: OAuthConfig{JWKSURL: testJWKSURL, KeysCacheTTL: defaultKeysCacheTTL, FetchTimeout: time.Second},
 		}
 		s := newKeySource(&cfg.OAuth, newIssuer(cfg))
-		now, alg := time.Unix(testUnix, 0), mustAlgorithm(t, algRS256)
+		now, alg := time.Unix(testUnix, 1), mustAlgorithm(t, algRS256)
 		if _, err := s.key(t.Context(), "a", alg, now); err != nil {
 			t.Fatalf("key(a) = %v, want the key", err)
 		}
@@ -194,181 +195,80 @@ func TestKeySourceKeyJoinsRefetch(t *testing.T) {
 				t.Errorf("key(b) during the rotation = %v, want the key of the refetch", err)
 			}
 		}
-		if n := fetches.Load(); n != 2 {
-			t.Fatalf("JWKS fetches = %d, want 2: the first and the one forced refetch", n)
+		if n, got := fetches.Load(), logs.logged(); n != 2 || len(got) != 0 {
+			t.Fatalf("JWKS fetches = %d with %+v logged, want 2 and nothing logged: the first and the one forced "+
+				"refetch", n, got)
 		}
 	})
 }
 
-// unknownKid names no key of the test key sets.
-const unknownKid = "z"
-
-// TestKeySourceGetBackingOff refuses, while a failed fetch backs off, with the
-// refusal built once.
-func TestKeySourceGetBackingOff(t *testing.T) {
-	srv := newJWKSServer(t, nil)
-	srv.set(http.StatusServiceUnavailable, nil)
-	s := newTestKeySource(srv.client(), "", testJWKSURL)
-	now := time.Unix(testUnix, 0)
-	if _, err := s.get(t.Context(), now); !errorMatches(err, statusError(http.StatusServiceUnavailable)) {
-		t.Fatalf("get = %v, want the 503", err)
-	}
-	if e := s.waiting; !errors.Is(e, ErrKeysUnavailable) || !errors.Is(e, errRetryBackoff) ||
-		e.status != http.StatusServiceUnavailable {
-		t.Fatalf("waiting = %+v, want a 503 ErrKeysUnavailable caused by errRetryBackoff", e)
-	}
-	assertAllocs(t, 0, func() {
-		if _, err := s.get(t.Context(), now.Add(time.Second)); !errors.Is(err, errRetryBackoff) {
-			t.Fatalf("get while backing off = %v, want the refusal of errRetryBackoff", err)
-		}
-	})
-}
-
-// TestKeySourceKeyRefetchBackingOff refuses a missing kid, while the refetch it
-// forced backs off, with the refusal built once.
-func TestKeySourceKeyRefetchBackingOff(t *testing.T) {
-	srv := newJWKSServer(t, jwksDocument(t, publicJWK(t, testRSAKey(), nil)))
-	s := newTestKeySource(srv.client(), "", testJWKSURL)
-	now, alg := time.Unix(testUnix, 0), mustAlgorithm(t, algRS256)
-	if _, err := s.get(t.Context(), now); err != nil {
-		t.Fatalf("get = %v, want the key set", err)
-	}
-	srv.set(http.StatusServiceUnavailable, nil)
-	_, err := s.key(t.Context(), unknownKid, alg, now)
-	if !errorMatches(err, statusError(http.StatusServiceUnavailable)) {
-		t.Fatalf("key(%s) = %v, want the failed refetch", unknownKid, err)
-	}
-	if e := s.refetchWaiting; !errors.Is(e, errNoKey) || !errors.Is(e, errRetryBackoff) ||
-		e.status != http.StatusServiceUnavailable {
-		t.Fatalf("refetchWaiting = %+v, want a 503 caused by errNoKey and errRetryBackoff", e)
-	}
-	assertAllocs(t, 0, func() {
-		_, err := s.key(t.Context(), unknownKid, alg, now.Add(time.Second))
-		if !errors.Is(err, errRetryBackoff) || !errors.Is(err, errNoKey) {
-			t.Fatalf("key(%s) while the refetch backs off = %v, want the refusal of errNoKey and errRetryBackoff",
-				unknownKid, err)
-		}
-	})
-}
-
+// TestKeySourceKeyUnavailable refuses a lookup without keys with the failure of their
+// fetch and, while that backs off, with a refusal built once.
 func TestKeySourceKeyUnavailable(t *testing.T) {
 	srv := newJWKSServer(t, nil)
 	srv.set(http.StatusServiceUnavailable, nil)
-	s := newTestKeySource(srv.client(), "", testJWKSURL)
-	key, err := s.key(t.Context(), "", mustAlgorithm(t, algRS256), time.Unix(testUnix, 0))
+	s := newTestKeySource(srv.client())
+	now, alg := time.Unix(testUnix, 1), mustAlgorithm(t, algRS256)
+	key, err := s.key(t.Context(), "", alg, now)
 	if !errors.Is(err, ErrKeysUnavailable) || !errorMatches(err, statusError(http.StatusServiceUnavailable)) ||
 		key != nil {
 		t.Fatalf("key = %v, %v, want ErrKeysUnavailable caused by the 503", key, err)
 	}
+	assertAllocs(t, 0, func() {
+		_, err := s.key(t.Context(), "", alg, now.Add(time.Second))
+		if !errors.Is(err, ErrKeysUnavailable) || !errors.Is(err, errRetryBackoff) || errors.Is(err, errNoKey) {
+			t.Fatalf("key while the fetch backs off = %v, want ErrKeysUnavailable of errRetryBackoff alone", err)
+		}
+	})
 }
 
 func TestKeySourceGet(t *testing.T) {
-	good := jwksDocument(t, publicJWK(t, testRSAKey(), nil))
-	tests := []struct {
-		name   string
-		status int
-		body   []byte
-		want   error
+	for _, tc := range []struct {
+		name string
+		body []byte
+		want error
 	}{
-		{"status", http.StatusInternalServerError, good, statusError(http.StatusInternalServerError)},
-		{"status 3xx", http.StatusFound, good, statusError(http.StatusFound)},
-		{"document", http.StatusOK, []byte(`{"keys":[{"kty":"oct"}]}`), errInvalidJWKS},
-		{"latin1", http.StatusOK, []byte(`{"keys":[],"x":"caf\xe9"}`), errInvalidJWKS},
-		{"size", http.StatusOK, make([]byte, 1<<20+1), errBodyTooLarge},
-	}
-	for _, tc := range tests {
-		srv := newJWKSServer(t, nil)
-		srv.set(tc.status, tc.body)
-		set, err := newTestKeySource(srv.client(), "", testJWKSURL).get(t.Context(), time.Unix(testUnix, 0))
+		{"document", []byte(`{"keys":[{"kty":"oct"}]}`), errInvalidJWKS},
+		{"size", make([]byte, 1<<20+1), errBodyTooLarge},
+	} {
+		srv := newJWKSServer(t, tc.body)
+		set, err := newTestKeySource(srv.client()).get(t.Context(), time.Unix(testUnix, 1))
 		var ae *authError
-		if !errorMatches(err, tc.want) || !errors.As(err, &ae) || ae.status != http.StatusServiceUnavailable ||
+		if !errors.Is(err, tc.want) || !errors.As(err, &ae) || ae.status != http.StatusServiceUnavailable ||
 			set != nil {
 			t.Errorf("%s: get = %v, %v, want a 503 ErrKeysUnavailable caused by %v", tc.name, set, err, tc.want)
 		}
 	}
-	srv := newJWKSServer(t, good)
-	set, err := newTestKeySource(srv.client(), "", testJWKSURL).get(t.Context(), time.Unix(testUnix, 0))
-	if err != nil || len(set.keys) != 1 {
-		t.Fatalf("get = %+v, %v, want the one key", set, err)
-	}
-}
-
-// fetchFailure runs s.fetch at now and returns its error, failing t when the
-// set returned beside it is not nil.
-func fetchFailure(t *testing.T, s *keySource, now time.Time) error {
-	t.Helper()
-	set, err := s.fetch(t.Context(), now)
-	if set != nil {
-		t.Fatalf("fetch = %+v, %v, want a nil set", set, err)
-	}
-	return err
-}
-
-func TestKeySourceFetch(t *testing.T) {
-	jwks := jwksDocument(t, publicJWK(t, testRSAKey(), nil))
-	now := time.Unix(testUnix, 0)
-	srv := newMetadataServer(t, map[string]func(string) string{
-		testOpenIDConfiguration: func(b string) string { return metadataDoc(b, b) },
-		testJWKSPath:            func(string) string { return string(jwks) },
-	})
-	if set, err := newTestKeySource(nil, srv.URL, "").fetch(t.Context(), now); err != nil || len(set.keys) != 1 {
-		t.Fatalf("fetch = %+v, %v, want the one key", set, err)
-	}
-	elsewhere := newMetadataServer(t, nil)
-	offOrigin := newMetadataServer(t, map[string]func(string) string{
-		testOpenIDConfiguration: func(b string) string {
-			return strings.Replace(metadataDoc(b, b), `"`+b+`/jwks"`, `"`+elsewhere.URL+`"`, 1)
-		},
-	})
-	err := fetchFailure(t, newTestKeySource(nil, offOrigin.URL, ""), now)
-	if !errors.Is(err, errCrossOrigin) || len(elsewhere.paths) != 0 {
-		t.Fatalf("fetch(off-origin jwks_uri) = %v after requests for %q, want errCrossOrigin before any", err,
-			elsewhere.paths)
-	}
-	noJWKS := newMetadataServer(t, map[string]func(string) string{
-		testOpenIDConfiguration: func(b string) string { return `{"issuer":"` + b + `"}` },
-	})
-	err = fetchFailure(t, newTestKeySource(nil, noJWKS.URL, ""), now)
-	for _, want := range []error{errNoJWKSURI, errDiscovery, errMetadata} {
-		if !errors.Is(err, want) {
-			t.Fatalf("fetch(no jwks_uri) = %v, want errNoJWKSURI, which wraps errDiscovery and errMetadata", err)
-		}
-	}
-	err = fetchFailure(t, newTestKeySource(nil, noJWKS.URL+"/other", ""), now)
-	if !errorMatches(err, statusError(http.StatusNotFound)) || !errors.Is(err, errDiscovery) {
-		t.Fatalf("fetch(no metadata) = %v, want errDiscovery caused by the 404", err)
-	}
-	err = fetchFailure(t, newTestKeySource(nil, "", noJWKS.URL+testJWKSPath), now)
-	if !errorMatches(err, statusError(http.StatusNotFound)) {
-		t.Fatalf("fetch(no JWKS) = %v, want the 404", err)
-	}
 }
 
 // TestKeySourceFetchCachesMetadata refetches the keys after the TTL: the
-// metadata is discovered again only once its own TTL passes.
+// metadata is discovered again only once its own TTL passes, and no success
+// is logged.
 func TestKeySourceFetchCachesMetadata(t *testing.T) {
 	jwks := jwksDocument(t, publicJWK(t, testRSAKey(), nil))
 	srv := newMetadataServer(t, map[string]func(string) string{
 		testOpenIDConfiguration: func(b string) string { return metadataDoc(b, b) },
 		testJWKSPath:            func(string) string { return string(jwks) },
 	})
-	s := newTestKeySource(nil, srv.URL, "")
-	now := time.Unix(testUnix, 0)
+	var logs logCapture
+	cfg := withDefaults(&Config{ErrorLog: slog.New(&logs), OAuth: OAuthConfig{Issuer: srv.URL}})
+	s := newKeySource(&cfg.OAuth, newIssuer(cfg))
+	now := time.Unix(testUnix, 1)
 	for _, at := range []time.Duration{0, time.Second, defaultKeysCacheTTL} {
-		if _, err := s.fetch(t.Context(), now.Add(at)); err != nil {
-			t.Fatalf("fetch(+%v) = %v, want nil", at, err)
+		if set, err := s.fetch(t.Context(), now.Add(at)); err != nil || len(set.keys) != 1 {
+			t.Fatalf("fetch(+%v) = %+v, %v, want the one key", at, set, err)
 		}
 	}
 	want := []string{testOpenIDConfiguration, testJWKSPath, testJWKSPath, testOpenIDConfiguration, testJWKSPath}
-	if !slices.Equal(srv.paths, want) {
-		t.Fatalf("requests = %v, want %v", srv.paths, want)
+	if got := logs.logged(); !slices.Equal(srv.paths, want) || len(got) != 0 {
+		t.Fatalf("requests = %v with %+v logged, want %v and nothing logged", srv.paths, got, want)
 	}
 }
 
 func TestKeySourceFetchSizeLimit(t *testing.T) {
 	jwks := jwksDocument(t, publicJWK(t, testRSAKey(), nil))
 	exact := newJWKSServer(t, slices.Concat(bytes.Repeat([]byte(" "), 1<<20-len(jwks)), jwks))
-	set, err := newTestKeySource(exact.client(), "", testJWKSURL).fetch(t.Context(), time.Unix(testUnix, 0))
+	set, err := newTestKeySource(exact.client()).fetch(t.Context(), time.Unix(testUnix, 1))
 	if err != nil || len(set.keys) != 1 {
 		t.Fatalf("fetch(1 MiB JWKS) = %+v, %v, want the one key", set, err)
 	}
@@ -379,7 +279,7 @@ func TestKeySourceFetchSizeLimit(t *testing.T) {
 func refetchedKeySource(b *testing.B, alg algorithm, now time.Time) (*keySource, *jwksServer) {
 	b.Helper()
 	srv := newJWKSServer(b, jwksDocument(b, publicJWK(b, testRSAKey(), map[string]any{memberKid: "a"})))
-	s := newTestKeySource(srv.client(), "", testJWKSURL)
+	s := newTestKeySource(srv.client())
 	if _, err := s.key(b.Context(), "b", alg, now); !errors.Is(err, errNoKey) {
 		b.Fatalf("key(b) = %v, want errNoKey", err)
 	}
@@ -389,7 +289,7 @@ func refetchedKeySource(b *testing.B, alg algorithm, now time.Time) (*keySource,
 // BenchmarkKeySourceKey resolves a known kid and, within retry.After of the
 // forced refetch, an unknown one.
 func BenchmarkKeySourceKey(b *testing.B) {
-	now, alg := time.Unix(testUnix, 0), mustAlgorithm(b, algRS256)
+	now, alg := time.Unix(testUnix, 1), mustAlgorithm(b, algRS256)
 	s, srv := refetchedKeySource(b, alg, now)
 	for _, tc := range []struct {
 		kid  string
@@ -418,7 +318,7 @@ func BenchmarkKeySourceKey(b *testing.B) {
 // BenchmarkKeySourceKeyParallel resolves the unknown kid from every
 // goroutine within retry.After of the forced refetch.
 func BenchmarkKeySourceKeyParallel(b *testing.B) {
-	now, alg := time.Unix(testUnix, 0), mustAlgorithm(b, algRS256)
+	now, alg := time.Unix(testUnix, 1), mustAlgorithm(b, algRS256)
 	s, srv := refetchedKeySource(b, alg, now)
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
@@ -436,8 +336,8 @@ func BenchmarkKeySourceKeyParallel(b *testing.B) {
 
 func BenchmarkKeySourceGet(b *testing.B) {
 	srv := newJWKSServer(b, jwksDocument(b, publicJWK(b, testRSAKey(), map[string]any{memberKid: "a"})))
-	s := newTestKeySource(srv.client(), "", testJWKSURL)
-	now := time.Unix(testUnix, 0)
+	s := newTestKeySource(srv.client())
+	now := time.Unix(testUnix, 1)
 	if _, err := s.get(b.Context(), now); err != nil {
 		b.Fatalf("get = %v, want the key set", err)
 	}

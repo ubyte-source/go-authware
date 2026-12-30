@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/ubyte-source/go-authware/v2/internal/oauthwire"
 )
@@ -22,31 +24,17 @@ func requestAuthorize(t *testing.T, f *facade, rawQuery string) *httptest.Respon
 	return serve(http.HandlerFunc(f.serveAuthorize), r)
 }
 
-// upstreamAuthorize splits the redirect in w into its endpoint and query.
+// upstreamAuthorize splits the redirect in w into its endpoint and its query, which is
+// encoded as a form.
 func upstreamAuthorize(tb testing.TB, w *httptest.ResponseRecorder) (endpoint string, query url.Values) {
 	tb.Helper()
 	loc, err := url.Parse(w.Header().Get(headerLocation))
-	if w.Code != http.StatusFound || err != nil || w.Header().Get("Cache-Control") != oauthwire.CacheNoStore {
-		tb.Fatalf("authorize = %d %v %v, want 302 no-store with a Location", w.Code, w.Header(), err)
+	if w.Code != http.StatusFound || err != nil || loc.RawQuery != loc.Query().Encode() || len(w.Header()) != 2 ||
+		w.Header().Get("Cache-Control") != oauthwire.CacheNoStore || w.Body.Len() != 0 {
+		tb.Fatalf("authorize = %d %v %s %v, want 302 with no-store and the Location alone", w.Code, w.Header(), w.Body,
+			err)
 	}
 	return loc.Scheme + "://" + loc.Host + loc.Path, loc.Query()
-}
-
-func TestFacadeServeAuthorize(t *testing.T) {
-	for _, c := range claudeClients() {
-		f := testFacade(t, facadeConfig(newFakeIDP(t)))
-		q := claudeAuthorizeQuery()
-		q.Set(paramRedirectURI, c.redirectURI)
-		q.Set(oauthwire.ParamClientID, "stale-registration")
-		endpoint, got := upstreamAuthorize(t, requestAuthorize(t, f, q.Encode()))
-		want := claudeAuthorizeQuery()
-		want.Del(oauthwire.ParamResource)
-		want.Set(paramRedirectURI, c.redirectURI)
-		want.Set(oauthwire.ParamScope, "openid offline_access "+testScopePrefix+"/"+testScopeMemory)
-		if endpoint != testIDPAuthorize || !maps.EqualFunc(got, want, slices.Equal) {
-			t.Errorf("%s: authorize redirect = %s?%v, want %s?%v", c.name, endpoint, got, testIDPAuthorize, want)
-		}
-	}
 }
 
 // TestFacadeServeAuthorizePassesTheContext discovers the upstream endpoints
@@ -62,117 +50,112 @@ func TestFacadeServeAuthorizePassesTheContext(t *testing.T) {
 	}
 }
 
-// TestFacadeServeAuthorizeDefaultScopes asks upstream for RequiredScopes when
-// the client requests no scope.
-func TestFacadeServeAuthorizeDefaultScopes(t *testing.T) {
-	q := without(claudeAuthorizeQuery(), oauthwire.ParamScope)
-	_, got := upstreamAuthorize(t, requestAuthorize(t, testFacade(t, facadeConfig(newFakeIDP(t))), q.Encode()))
-	want := "openid offline_access " + testScopePrefix + "/" + testScopeMemory
-	if got.Get(oauthwire.ParamScope) != want {
-		t.Fatalf("authorize scope = %q, want %q", got.Get(oauthwire.ParamScope), want)
-	}
-}
-
-// TestFacadeServeAuthorizeRelaysKnownParams drops every client parameter the
-// facade does not relay, so none reaches the issuer.
-func TestFacadeServeAuthorizeRelaysKnownParams(t *testing.T) {
-	q := claudeAuthorizeQuery()
-	for k, v := range smuggled() {
-		if k != paramRequest && k != paramRequestURI {
-			q[k] = v
-		}
-	}
-	for _, k := range []string{paramNonce, paramPrompt, paramLoginHint} {
-		q.Set(k, k+"-value")
-	}
-	_, got := upstreamAuthorize(t, requestAuthorize(t, testFacade(t, facadeConfig(newFakeIDP(t))), q.Encode()))
-	want := without(claudeAuthorizeQuery(), oauthwire.ParamResource)
-	want.Set(oauthwire.ParamScope, "openid offline_access "+testScopePrefix+"/"+testScopeMemory)
-	for _, k := range []string{paramNonce, paramPrompt, paramLoginHint} {
-		want.Set(k, k+"-value")
-	}
-	if !maps.EqualFunc(got, want, slices.Equal) {
-		t.Fatalf("authorize relayed %v, want %v", got, want)
-	}
-}
-
+// TestFacadeServeAuthorizeKeepsEndpointQuery relays the parameters of the authorization
+// endpoint in place of those the client sends under their names, and none that another
+// client sent before.
 func TestFacadeServeAuthorizeKeepsEndpointQuery(t *testing.T) {
 	idp := newFakeIDP(t)
 	idp.doc = func() (int, string) {
 		return http.StatusOK, `{"issuer":"` + testIDPIssuer + `","authorization_endpoint":"` + testIDPAuthorize +
-			`?p=b2c_1_signin","token_endpoint":"` + testIDPToken + `"}`
+			`?p=b2c_1_signin&p=2&prompt=login","token_endpoint":"` + testIDPToken + `"}`
 	}
-	q := claudeAuthorizeQuery()
+	fac, q := testFacade(t, facadeConfig(idp)), claudeAuthorizeQuery()
 	q.Set("p", "attacker_policy")
-	endpoint, got := upstreamAuthorize(t, requestAuthorize(t, testFacade(t, facadeConfig(idp)), q.Encode()))
-	if endpoint != testIDPAuthorize || !slices.Equal(got["p"], []string{"b2c_1_signin"}) ||
-		got.Get("state") != "state-1" {
-		t.Fatalf("authorize redirect = %s?%v, want %s with p=b2c_1_signin and state-1", endpoint, got, testIDPAuthorize)
-	}
-}
-
-func TestFacadeServeAuthorizeRejects(t *testing.T) {
-	valid := claudeAuthorizeQuery().Encode()
-	for name, tc := range map[string]struct{ query, code string }{
-		"bad escape":     {valid + "&x=%zz", codeInvalidRequest},
-		"repeated state": {valid + "&state=other", codeInvalidRequest},
-		"encoded repeat": {valid + "&response%5Ftype=token", codeInvalidRequest},
-		"no redirect":    {without(claudeAuthorizeQuery(), paramRedirectURI).Encode(), codeInvalidRequest},
-		"request object": {valid + "&request=eyJhbGciOiJub25lIn0.e30.", codeInvalidRequest},
-		"request_uri":    {valid + "&request_uri=https%3A%2F%2Fattacker.example%2Freq.jwt", codeInvalidRequest},
-		"empty request":  {valid + "&request=", codeInvalidRequest},
-		"graph scope": {with(claudeAuthorizeQuery(), oauthwire.ParamScope,
-			"memory https://graph.microsoft.com/.default").Encode(),
-			testInvalidScope},
-	} {
-		idp := newFakeIDP(t)
-		w := requestAuthorize(t, testFacade(t, facadeConfig(idp)), tc.query)
-		if code := oauthErrorCode(t, w); w.Code != http.StatusBadRequest || code != tc.code ||
-			w.Header().Get(headerLocation) != "" || idp.discoveries.Load() != 0 {
-			t.Errorf("%s: authorize = %d %s, Location %q after %d discoveries; want 400 %s, no Location, no discovery",
-				name, w.Code, code, w.Header().Get(headerLocation), idp.discoveries.Load(), tc.code)
+	q.Set("prompt", "none")
+	for _, state := range []string{"state-1", ""} {
+		if state == "" {
+			q.Del("state")
+		}
+		endpoint, got := upstreamAuthorize(t, requestAuthorize(t, fac, q.Encode()))
+		if endpoint != testIDPAuthorize || !slices.Equal(got["p"], []string{"b2c_1_signin", "2"}) ||
+			!slices.Equal(got["prompt"], []string{"login"}) || got.Get("state") != state {
+			t.Fatalf("authorize redirect = %s?%v, want %s with p=b2c_1_signin&p=2, prompt=login and the state %q",
+				endpoint, got, testIDPAuthorize, state)
 		}
 	}
 }
 
-// TestFacadeServeAuthorizeMalformed tells the client why its query cannot be read.
-func TestFacadeServeAuthorizeMalformed(t *testing.T) {
-	const want = `{"error":"invalid_request","error_description":"malformed or repeated parameters"}`
-	w := requestAuthorize(t, testFacade(t, facadeConfig(newFakeIDP(t))), "state=%zz")
-	if w.Code != http.StatusBadRequest || w.Body.String() != want {
-		t.Fatalf("authorize?state=%%zz = %d %s, want 400 %s", w.Code, w.Body, want)
+// TestFacadeServeAuthorizeRejects refuses a request without redirecting it or asking
+// the issuer for its endpoints.
+func TestFacadeServeAuthorizeRejects(t *testing.T) {
+	const badChallenge = "code_challenge must be a base64url SHA-256 digest"
+	valid := claudeAuthorizeQuery()
+	hashed := valid.Get(paramCodeChallenge)
+	for name, tc := range map[string]struct{ query, code, desc string }{
+		"bad escape": {valid.Encode() + "&x=%zz", "invalid_request", "malformed or repeated parameters"},
+		"no redirect": {without(valid, paramRedirectURI).Encode(), codeInvalidRequest,
+			"redirect_uri must be an https or loopback http URL"},
+		"request object": {valid.Encode() + "&request=eyJhbGciOiJub25lIn0.e30.", codeInvalidRequest,
+			"request objects are not supported"},
+		"no response type": {without(valid, paramResponseType).Encode(), unsupportedResponse,
+			"response_type must be code"},
+		"no method": {without(valid, paramCodeChallengeMethod).Encode(), codeInvalidRequest,
+			"code_challenge_method must be S256"},
+		"no challenge": {without(valid, paramCodeChallenge).Encode(), codeInvalidRequest, badChallenge},
+		"standard alphabet": {with(valid, paramCodeChallenge, "+"+hashed[1:]).Encode(), codeInvalidRequest,
+			badChallenge},
+		"short challenge": {with(valid, paramCodeChallenge, hashed[1:]).Encode(), codeInvalidRequest, badChallenge},
+		"verifier":        {with(valid, paramCodeChallenge, "a"+hashed).Encode(), codeInvalidRequest, badChallenge},
+	} {
+		idp := newFakeIDP(t)
+		w := requestAuthorize(t, testFacade(t, facadeConfig(idp)), tc.query)
+		if code, desc := oauthRefusal(t, w); w.Code != http.StatusBadRequest || code != tc.code || desc != tc.desc ||
+			w.Header().Get(headerLocation) != "" || idp.discoveries.Load() != 0 {
+			t.Errorf("%s: authorize = %d %s, Location %q after %d discoveries; want 400 %s %q, no Location, no "+
+				"discovery", name, w.Code, w.Body, w.Header().Get(headerLocation), idp.discoveries.Load(), tc.code,
+				tc.desc)
+		}
 	}
 }
 
+// TestCheckAuthorize refuses every response type but code, the hybrid one among them,
+// and every challenge method but S256, plain among them.
+func TestCheckAuthorize(t *testing.T) {
+	refused := func(param, value, code string) {
+		if e := checkAuthorize(with(claudeAuthorizeQuery(), param, value)); e == nil || e.code != code {
+			t.Errorf("checkAuthorize(%s=%q) = %+v, want %s", param, value, e, code)
+		}
+	}
+	for _, responseType := range append(near("code"), "code id_token") {
+		refused(paramResponseType, responseType, unsupportedResponse)
+	}
+	for _, param := range []string{paramRequest, paramRequestURI} {
+		refused(param, "", codeInvalidRequest)
+	}
+	for _, method := range append(near("S256"), "plain") {
+		refused(paramCodeChallengeMethod, method, codeInvalidRequest)
+	}
+}
+
+// TestFacadeServeAuthorizeUnavailable answers 503, never a redirect, when the issuer
+// fails and while that failure backs off, without asking it again, and redirects then.
 func TestFacadeServeAuthorizeUnavailable(t *testing.T) {
-	idp := newFakeIDP(t)
-	idp.doc = func() (int, string) { return http.StatusInternalServerError, "" }
-	w := requestAuthorize(t, testFacade(t, facadeConfig(idp)), claudeAuthorizeQuery().Encode())
-	if code := oauthErrorCode(t, w); w.Code != http.StatusServiceUnavailable ||
-		code != oauthwire.CodeTemporarilyUnavailable || w.Header().Get("Retry-After") != "30" ||
-		w.Header().Get(headerLocation) != "" {
-		t.Fatalf("authorize = %d %s, Retry-After %q, Location %q; want 503 %s, Retry-After 30, no Location",
-			w.Code, code, w.Header().Get("Retry-After"), w.Header().Get(headerLocation),
-			oauthwire.CodeTemporarilyUnavailable)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		idp := newFakeIDP(t)
+		up := idp.doc
+		idp.doc = func() (int, string) { return http.StatusInternalServerError, "" }
+		f := testFacade(t, facadeConfig(idp))
+		for range 2 {
+			w := requestAuthorize(t, f, claudeAuthorizeQuery().Encode())
+			if !unavailableAnswer(t, w) || w.Header().Get(headerLocation) != "" || idp.discoveries.Load() != 1 {
+				t.Fatalf("authorize = %d %v %s after %d discoveries; want the 503 to retry in 30s, no Location, "+
+					"after 1", w.Code, w.Header(), w.Body, idp.discoveries.Load())
+			}
+		}
+		idp.doc = up
+		time.Sleep(fetchPause)
+		if w := requestAuthorize(t, f, claudeAuthorizeQuery().Encode()); w.Code != http.StatusFound {
+			t.Fatalf("authorize once the issuer answers and the pause is over = %d %s, want 302", w.Code, w.Body)
+		}
+	})
 }
 
-// redirectCase is a redirect_uri and whether the facade accepts it.
-type redirectCase struct {
-	uri   string
-	valid bool
-}
-
-// headerLocation names a redirect target, and longChallenge is the length of
-// a verifier sent as a challenge.
-const (
-	headerLocation = "Location"
-	longChallenge  = 64
-)
+// headerLocation names a redirect target.
+const headerLocation = "Location"
 
 // FuzzFacadeServeAuthorize answers structured authorization requests with a
 // reference: a redirect upstream in its client's terms exactly when every
-// check passes, and otherwise a 400 without a Location.
+// check passes, and otherwise a 400 without a Location; it logs none.
 func FuzzFacadeServeAuthorize(f *testing.F) {
 	_, codeChallenge := pkcePair("claude")
 	for _, seed := range []struct {
@@ -180,30 +163,31 @@ func FuzzFacadeServeAuthorize(f *testing.F) {
 		responseType, method, pkce, scope, x string
 	}{
 		{0, responseTypeCode, pkceMethodS256, codeChallenge, testScopeMemory, ""},
-		{1, responseTypeCode, pkceMethodS256, codeChallenge, "", "state=s&resource=r"},
+		{1, responseTypeCode, pkceMethodS256, codeChallenge, "", "resource=r&state=YWJj/w=="},
 		{0, "token", pkceMethodS256, codeChallenge, "", ""},
 		{0, responseTypeCode, "plain", codeChallenge, "", ""},
 		{0, responseTypeCode, pkceMethodS256, codeChallenge + "=", "", ""},
+		{0, responseTypeCode, pkceMethodS256, " " + codeChallenge + " ", "", ""},
 		{0, responseTypeCode, pkceMethodS256, codeChallenge, "memory https://graph.microsoft.com/.default", ""},
 		{0, responseTypeCode, pkceMethodS256, codeChallenge, "openid " + testScopePrefix + "/x urn:x", ""},
 		{0, responseTypeCode, pkceMethodS256, codeChallenge, "memory\turn:other:admin", ""},
 		{0, responseTypeCode, pkceMethodS256, codeChallenge, "", "redirect%5Furi=https://evil.example/cb"},
-		{0, responseTypeCode, pkceMethodS256, codeChallenge, "", "audience=x&claims=%7B%7D&nonce=n&prompt=login"},
+		{0, responseTypeCode, pkceMethodS256, codeChallenge, "", "audience=x&claims=%7B%7D&nonce=n&prompt=login" +
+			"&x-unknown=1&client_secret=s&client_assertion=jwt&login_hint=h/"},
 		{0, responseTypeCode, pkceMethodS256, codeChallenge, "", "request_uri=https://evil.example/r"},
+		{0, responseTypeCode, pkceMethodS256, codeChallenge, "openid", "state="},
+		{0, responseTypeCode, pkceMethodS256, codeChallenge, "memory+x,y", "state=a%3Bb"},
+		{0, responseTypeCode, pkceMethodS256, codeChallenge, "", "state=a;b"},
 		{2, responseTypeCode, pkceMethodS256, codeChallenge, "", "x=%zz"},
 	} {
 		f.Add(seed.pick, seed.responseType, seed.method, seed.pkce, seed.scope, seed.x)
 	}
-	redirects := []redirectCase{
-		{"https://claude.ai/api/mcp/auth_callback", true}, {testLoopbackURI, true}, {"http://evil.example/cb", false},
-		{"https://claude.ai/cb#x", false}, {"https://u@claude.ai/cb", false}, {"javascript:alert(1)", false}, {"",
-			false},
-	}
+	redirects := redirectCases()
 	for pick := range redirects {
 		f.Add(uint8(pick), responseTypeCode, pkceMethodS256, codeChallenge, "", "")
 	}
 	f.Fuzz(func(t *testing.T, pick uint8, responseType, method, pkce, scope, extra string) {
-		fac := testFacade(t, facadeConfig(newFakeIDP(t)))
+		fac := testFacade(t, silent(t, facadeConfig(newFakeIDP(t))))
 		redirect := redirects[int(pick)%len(redirects)]
 		raw := url.Values{
 			paramRedirectURI: {redirect.uri}, paramResponseType: {responseType}, paramCodeChallengeMethod: {method},
@@ -227,8 +211,12 @@ func FuzzFacadeServeAuthorize(f *testing.F) {
 	})
 }
 
-// formScope is the scope parameter the facade qualifies upstream.
-const formScope = "scope"
+// The scope parameter the facade qualifies upstream, and the OAuth error code of a
+// response type it does not serve.
+const (
+	formScope           = "scope"
+	unsupportedResponse = "unsupported_response_type"
+)
 
 // referenceAuthorize returns the upstream query the facade redirects the
 // query raw to, or the OAuth error code of its refusal; redirect is the case
@@ -270,7 +258,7 @@ func refusedAuthorize(vals url.Values, redirectValid bool) string {
 	case vals.Has("request") || vals.Has("request_uri") || !redirectValid:
 		return codeInvalidRequest
 	case vals.Get("response_type") != "code":
-		return codeUnsupportedResponse
+		return unsupportedResponse
 	case vals.Get("code_challenge_method") != "S256" || !s256Challenge(vals.Get("code_challenge")):
 		return codeInvalidRequest
 	}
@@ -295,70 +283,19 @@ func referenceScope(scope string) (string, bool) {
 	return referenceUpstreamScope([]string{scopeOpenID, scopeOfflineAccess}, requested)
 }
 
-func TestCheckAuthorize(t *testing.T) {
-	_, codeChallenge := pkcePair("claude")
-	const redirect, method, pkce = paramRedirectURI, "code_challenge_method", "code_challenge"
-	valid := claudeAuthorizeQuery()
-	for name, tc := range map[string]struct {
-		query url.Values
-		code  string
-	}{
-		"valid":               {valid, ""},
-		"no redirect":         {without(valid, redirect), codeInvalidRequest},
-		"plain http redirect": {with(valid, redirect, "http://evil.example/cb"), codeInvalidRequest},
-		"script redirect":     {with(valid, redirect, "javascript:alert(1)"), codeInvalidRequest},
-		"fragment redirect": {with(valid, redirect, "https://claude.ai/api/mcp/auth_callback#x"),
-			codeInvalidRequest},
-		"userinfo redirect":     {with(valid, redirect, "https://u@claude.ai/cb"), codeInvalidRequest},
-		"implicit":              {with(valid, paramResponseType, "token"), codeUnsupportedResponse},
-		"hybrid":                {with(valid, paramResponseType, "code id_token"), codeUnsupportedResponse},
-		"no response type":      {without(valid, paramResponseType), codeUnsupportedResponse},
-		"plain method":          {with(valid, method, "plain"), codeInvalidRequest},
-		"lowercase method":      {with(valid, method, "s256"), codeInvalidRequest},
-		"no method":             {without(valid, method), codeInvalidRequest},
-		"no challenge":          {without(valid, pkce), codeInvalidRequest},
-		"short challenge":       {with(valid, pkce, codeChallenge[:42]), codeInvalidRequest},
-		"padded challenge":      {with(valid, pkce, codeChallenge+"="), codeInvalidRequest},
-		"standard alphabet":     {with(valid, pkce, "+"+codeChallenge[1:]), codeInvalidRequest},
-		"verifier as challenge": {with(valid, pkce, strings.Repeat("a", longChallenge)), codeInvalidRequest},
-	} {
-		e := checkAuthorize(tc.query)
-		switch {
-		case tc.code == "" && e != nil:
-			t.Errorf("%s: checkAuthorize = %+v, want nil", name, e)
-		case tc.code != "" && (e == nil || e.code != tc.code || e.status != http.StatusBadRequest):
-			t.Errorf("%s: checkAuthorize = %+v, want 400 %s", name, e, tc.code)
-		}
-	}
-}
-
+// TestValidChallenge accepts the digest of a published example and refuses an empty
+// one, one of 31 bytes, 43 bytes that end in a line break, and the example one letter
+// longer, with either unused bit set and with a line break.
 func TestValidChallenge(t *testing.T) {
-	_, codeChallenge := pkcePair("x")
+	const example = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
 	for c, want := range map[string]bool{
-		codeChallenge: true,
-		"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM": true,
-		"":                                  false,
-		codeChallenge[:minVerifier-1]:       false,
-		codeChallenge + "A":                 false,
-		codeChallenge[:minVerifier-1] + "_": false,
-		strings.Repeat("-", minVerifier):    false,
-		codeChallenge + "\n":                false,
-		codeChallenge[:minVerifier/2] + "\r" + codeChallenge[minVerifier/2:]: false,
-		strings.Repeat("A", minVerifier-1) + "\n":                            false,
+		example: true, strings.Repeat("A", minVerifier-1): false, example + "A": false,
+		example[:minVerifier-1] + "N": false, example[:minVerifier-1] + "O": false,
+		example + "\n": false, example[:minVerifier/2] + "\r" + example[minVerifier/2:]: false,
+		strings.Repeat("A", minVerifier-1) + "\n": false, "": false,
 	} {
 		if got := validChallenge(c); got != want {
 			t.Errorf("validChallenge(%q) = %v, want %v", c, got, want)
 		}
-	}
-}
-
-// claudeAuthorizeQuery returns the authorization request Claude Code sends.
-func claudeAuthorizeQuery() url.Values {
-	_, codeChallenge := pkcePair("claude")
-	return url.Values{
-		"response_type": {responseTypeCode}, oauthwire.ParamClientID: {testFacadeClient},
-		"code_challenge": {codeChallenge}, "code_challenge_method": {pkceMethodS256},
-		paramRedirectURI: {testLoopbackURI}, "state": {"state-1"}, oauthwire.ParamScope: {testScopeMemory},
-		oauthwire.ParamResource: {testMCPResource},
 	}
 }

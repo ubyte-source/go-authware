@@ -19,19 +19,8 @@ var (
 // A length bound of a problem, and the problems Unwrap returns.
 const (
 	minBytes       = 32
-	joinedProblems = 3
+	joinedProblems = 4
 )
-
-func TestListAddf(t *testing.T) {
-	t.Parallel()
-	l := New(errSentinel)
-	l.Addf("%s is shorter than %d bytes", "token", minBytes)
-	err := l.Err()
-	if want := "pkg: invalid config: token is shorter than 32 bytes"; !errors.Is(err, errSentinel) ||
-		err.Error() != want {
-		t.Fatalf("Err = %v, want %q wrapping the sentinel", err, want)
-	}
-}
 
 func TestListWrap(t *testing.T) {
 	t.Parallel()
@@ -61,18 +50,15 @@ func TestListAdd(t *testing.T) {
 func TestListScopes(t *testing.T) {
 	t.Parallel()
 	l := New(errSentinel)
-	l.Scopes([]string{"a", "b:c", "a", "", "d e", "a"})
-	want := "pkg: invalid config: scope \"a\" is repeated\n" +
+	l.Scopes([]string{" a", "a", "A", "a/", "a=", " a", "", "a", "a"})
+	want := "pkg: invalid config: scope \" a\" is not a scope token\n" +
+		"pkg: invalid config: scope \" a\" is not a scope token\n" +
+		"pkg: invalid config: scope \" a\" is repeated\n" +
 		"pkg: invalid config: scope \"\" is not a scope token\n" +
-		"pkg: invalid config: scope \"d e\" is not a scope token\n" +
+		"pkg: invalid config: scope \"a\" is repeated\n" +
 		"pkg: invalid config: scope \"a\" is repeated"
 	if err := l.Err(); !errors.Is(err, errSentinel) || err.Error() != want {
 		t.Fatalf("Err = %v, want %q", err, want)
-	}
-	valid := New(errSentinel)
-	valid.Scopes([]string{"openid", "api://app/read"})
-	if err := valid.Err(); err != nil {
-		t.Fatalf("Err of valid scopes = %v, want nil", err)
 	}
 }
 
@@ -80,9 +66,6 @@ func TestListScopeToken(t *testing.T) {
 	t.Parallel()
 	l := New(errSentinel)
 	l.ScopeToken("scope prefix", "api://app/")
-	if err := l.Err(); err != nil {
-		t.Fatalf("ScopeToken(api://app/) = %v, want no problem", err)
-	}
 	l.ScopeToken("scope prefix", `a"b`)
 	if want := `pkg: invalid config: scope prefix "a\"b" is not a scope token`; !errors.Is(l.Err(), errSentinel) ||
 		l.Err().Error() != want {
@@ -93,20 +76,19 @@ func TestListScopeToken(t *testing.T) {
 func TestListErr(t *testing.T) {
 	t.Parallel()
 	l := New(errSentinel)
-	if err := l.Err(); err != nil {
-		t.Fatalf("Err of an empty List = %v, want nil", err)
-	}
-	l.Addf("first")
+	l.Addf("no key")
+	l.Addf("%s is shorter than %d bytes", "token", minBytes)
 	l.Add(errOwn)
-	l.Wrap("third", errCause)
+	l.Wrap("fourth", errCause)
 	var joined interface{ Unwrap() []error }
 	if !errors.As(l.Err(), &joined) {
 		t.Fatalf("Err = %T, want the joined problems", l.Err())
 	}
 	got := joined.Unwrap()
-	if len(got) != joinedProblems || got[0].Error() != "pkg: invalid config: first" || !errors.Is(got[1], errOwn) ||
-		!errors.Is(got[2], errCause) {
-		t.Fatalf("problems = %v, want the three in the order recorded", got)
+	if len(got) != joinedProblems || got[0].Error() != "pkg: invalid config: no key" ||
+		got[1].Error() != "pkg: invalid config: token is shorter than 32 bytes" || !errors.Is(got[2], errOwn) ||
+		!errors.Is(got[3], errCause) {
+		t.Fatalf("problems = %v, want the four in the order recorded", got)
 	}
 }
 

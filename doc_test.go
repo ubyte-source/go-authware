@@ -18,7 +18,6 @@ import (
 	"encoding/asn1"
 	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -54,16 +53,13 @@ import (
 // states and cached keys: the header and claims text, the identity, its scopes.
 const verifiedTokenAllocs = 3
 
-// testInput is the signing input of the verification tests.
-const testInput = "header.payload"
-
 const jwsSeparator = "."
 
-// The shortest PKCE verifier and the last success status.
-const (
-	minVerifier = 43
-	lastSuccess = 299
-)
+// byteValues is how many values a byte has.
+const byteValues = 256
+
+// minVerifier is the length of the shortest PKCE verifier.
+const minVerifier = 43
 
 // Leak check of TestMain: the module whose frames mark a goroutine as ours,
 // the bytes of every stack it reads, how often it yields to goroutines that
@@ -115,6 +111,24 @@ func moduleStacks() string {
 
 // allocRuns is how many runs assertAllocs averages.
 const allocRuns = 100
+
+// callers is how many goroutines share a value at once.
+const callers = 16
+
+// atOnce runs f in callers goroutines that start together: the race detector sees what
+// they share unguarded, and one of them at least the pooled memory given back early.
+func atOnce(f func()) {
+	var start, end sync.WaitGroup
+	start.Add(callers)
+	for range callers {
+		end.Go(func() {
+			start.Done()
+			start.Wait()
+			f()
+		})
+	}
+	end.Wait()
+}
 
 // raceEnabled reports whether the test binary runs the race detector.
 func raceEnabled() bool {
@@ -179,18 +193,13 @@ func assertLinearCost(t *testing.T, small, large func()) {
 		costScale, scaled, base, costMargin*costScale)
 }
 
-// Literals of the fixtures: an hour, the digits that name a SHA-2 size, the
-// repeats of a PKCE seed and JSON numbers Claim decodes.
+// Literals of the fixtures: an hour, the digits that name a SHA-2 size and the
+// repeats of a PKCE seed.
 const (
 	hourSeconds = 3600
 	hashDigits  = 3
 	seedRepeats = 32
-	claimSmall  = 12
-	claimKilo   = 1000.0
-	claimHuge   = 1e20
 )
-
-const headerChallenge = "WWW-Authenticate"
 
 var (
 	// errNoRoute is the failure of an in-memory transport for an unknown host.
@@ -222,34 +231,35 @@ func errorMatches(err, want error) bool {
 }
 
 const (
-	testJWKSPath   = "/jwks"
-	testLongSecret = "0123456789abcdef0123456789abcdef"
-	testWideSecret = testLongSecret + testLongSecret
-	testUser       = "user"
-	testAdmin      = "admin"
-	testRead       = "read"
-	testWrite      = "write"
-	testReadW      = "read write"
-	testClientID   = "client-id"
-	testIssuerURL  = "https://issuer.example.com"
+	testJWKSPath   = "/Jwks-of-a-name-past-the-64-bytes-that-a-cut-might-keep="
+	testLongSecret = "0123456789abcdef0123456789AB!~/="
+	testWideSecret = " " + testLongSecret + testLongSecret + "\n"
+	testUser       = "user of a long Name, past the 64 bytes that a cut might keep of a text/"
+	testAdmin      = "admin of a long Name past the 64 bytes that a cut might keep of a text/"
+	testRead       = "read/Orders="
+	testWrite      = "Write/Orders-of-a-name-past-the-64-bytes-that-a-cut-might-keep-of-a-text/"
+	testReadW      = testRead + " " + testWrite
+	testClientID   = "client-id of a long Name, past the 64 bytes that a cut might keep of a text="
+	testIssuerURL  = "https://issuer.example.com/Tenant-of-a-name-past-the-64-bytes-that-a-cut-might-keep="
 	testIssuerHost = "issuer.example.com"
-	testJWKSURL    = "https://issuer.example.com/jwks"
+	testJWKSURL    = "https://" + testIssuerHost + testJWKSPath
 	testHTTPS      = "https://example.com"
 	testTypeJSON   = "application/json"
-	testMCPServer  = "mcp-server"
-	testCN         = "client"
-	testAdminDN    = "CN=admin,O=corp"
+	testMCPServer  = "mcp-server of a long Name, past the 64 bytes that a cut might keep of a text/"
+	testCN         = "client of a long Name past the 64 bytes that a cut might keep of a text/"
+	testAdminDN    = "CN=" + testAdmin + ",O=corp"
 	testNameIssuer = "internal-svc"
-	testPublicURL  = "https://public.example"
-	testAPIOrigin  = "http://api.example"
+	testPublicURL  = "https://public-of-a-name-past-the-64-bytes-that-a-cut-might-keep.example"
+	testRealm      = " Realm of a long name, past the 64 bytes that a cut might keep of a text/"
 )
 
-// Documented spellings of claim and JWK member names, discovery paths and an
-// OAuth error code.
+// Documented spellings of the challenge header, claim and JWK member names, discovery
+// paths and an OAuth error code.
 const (
+	headerChallenge         = "WWW-Authenticate"
 	testClaimNbf            = "nbf"
-	testClaimNonce          = "nonce"
 	testMemberKty           = "kty"
+	testMemberCrv           = "crv"
 	testOpenIDConfiguration = "/.well-known/openid-configuration"
 	testServerMetadata      = "/.well-known/oauth-authorization-server"
 	testInvalidScope        = "invalid_scope"
@@ -276,18 +286,6 @@ func withDefaults(c *Config) *Config {
 	return c
 }
 
-// newTestOAuth builds the authenticator of oc, prepared with client as its HTTP
-// client; it fails tb when oc is invalid.
-func newTestOAuth(tb testing.TB, oc *OAuthConfig, client *http.Client) *oauthAuthenticator {
-	tb.Helper()
-	cfg, err := (&Config{Mode: ModeOAuth, OAuth: *oc, HTTPClient: client}).prepare()
-	if err != nil {
-		tb.Fatalf("prepare = %v, want a valid config", err)
-	}
-	prepared := &cfg.OAuth
-	return newOAuthAuthenticator(prepared, prepared.keys(func() *issuer { return newIssuer(cfg) }))
-}
-
 func mustGate(tb testing.TB, cfg *Config) *Gate {
 	tb.Helper()
 	g, err := New(cfg)
@@ -297,16 +295,68 @@ func mustGate(tb testing.TB, cfg *Config) *Gate {
 	return g
 }
 
-// The claims of scoped: their names, the level, the ratio and the team, a
-// string as long as a typical claim value.
+// near returns texts that only a loose comparison takes for s: s and its first letter
+// in the other case, then s a byte shorter or longer.
+func near(s string) []string {
+	folded := strings.ToUpper(s)
+	if folded == s {
+		folded = strings.ToLower(s)
+	}
+	return []string{folded, folded[:1] + s[1:], s[1:], s[:len(s)-1], "x" + s, " " + s, s + "x", s + " ", s + "/",
+		s + "=", s + "\x7f"}
+}
+
+// variations returns the JSON object doc with one member changed at a time: left out,
+// under each name near its own, a text with a space at either end, and with a value of
+// each kind.
+func variations(tb testing.TB, doc string) []string {
+	tb.Helper()
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(doc), &members); err != nil {
+		tb.Fatalf("Unmarshal(%s) = %v, want an object", doc, err)
+	}
+	const deepest = 31 // the object is a level of the 32
+	arrays := func(n int) string { return strings.Repeat("[", n) + strings.Repeat("]", n) }
+	docs := []string{"\ufeff" + doc, doc + "x"}
+	for _, value := range []string{
+		"\"\xff\"", `"\ud800"`, `{"a":1,"a":1}`, "[1e400]", arrays(deepest), arrays(deepest + 1),
+	} {
+		docs = append(docs, `{"x":`+value+","+strings.TrimPrefix(doc, "{"))
+	}
+	for name, value := range members {
+		var others strings.Builder
+		for other, v := range members {
+			if other != name {
+				others.WriteString(strconv.Quote(other) + ":" + string(v) + ",")
+			}
+		}
+		add := func(name, value string) { docs = append(docs, "{"+others.String()+`"`+name+`":`+value+"}") }
+		add("left out", jsonNull)
+		for _, other := range near(name) {
+			add(other, string(value))
+		}
+		for _, kind := range []string{
+			jsonNull, "true", "false", "0", "-1", "1.5", "1e400", `""`, `" "`, `"1"`, `"a b"`, "[]", "[null]",
+			`["a",1]`, "{}", `{"a":1}`,
+		} {
+			add(name, kind)
+		}
+		if text, ok := strings.CutPrefix(string(value), `"`); ok {
+			add(name, `" `+text)
+			add(name, `"`+strings.TrimSuffix(text, `"`)+` "`)
+		}
+	}
+	slices.Sort(docs)
+	return docs
+}
+
+// The claims of scoped: their names and the team.
 const (
-	claimLvl   = "lvl"
-	claimRatio = "ratio"
-	claimTeam  = "team"
-	claimOn    = "on"
-	lvl        = 5
-	ratio      = 0.5
-	testTeam   = "platform-engineering"
+	claimLvl   = " Level\x7f of a name past the 64 bytes that a cut might keep of a text="
+	claimRatio = " Ratio\x7f of a name past the 64 bytes that a cut might keep of a text="
+	claimTeam  = " https://claims.example/Team\x7f-of-a-name-past-the-64-bytes-that-a-cut-might-keep="
+	claimOn    = " On\x7f of a name past the 64 bytes that a cut might keep of a text="
+	testTeam   = " Platform engineering\x7f, a team of a name past the 64 bytes that a cut might keep="
 )
 
 // scoped returns an OAuth identity of testUser granted scopes, with a numeric,
@@ -315,6 +365,38 @@ func scoped(scopes ...string) *Identity {
 	claims := `{"` + claimLvl + `":5,"` + claimRatio + `":0.5,"` + claimTeam + `":"` + testTeam + `","` + claimOn +
 		`":true}`
 	return &Identity{mode: ModeOAuth, subject: testUser, scopes: scopes, claims: claims}
+}
+
+// Values as long as typical ones: the identity that the benchmarks verify and read.
+const (
+	benchIssuer   = "https://issuer.example.com"
+	benchAudience = "mcp-server"
+	benchUser     = "user"
+	benchRead     = "read"
+	benchReadW    = benchRead + " write"
+	benchTeam     = "platform-engineering"
+)
+
+// benchIdentity returns an OAuth identity granted benchRead, with a numeric, a
+// fractional, a string and a boolean claim.
+func benchIdentity() *Identity {
+	return &Identity{mode: ModeOAuth, subject: benchUser, scopes: []string{benchRead},
+		claims: `{"lvl":5,"ratio":0.5,"team":"` + benchTeam + `","on":true}`}
+}
+
+// benchClaims returns the claims of a token granted scope, valid for the next hour.
+func benchClaims(scope string) map[string]any {
+	return map[string]any{
+		claimIss: benchIssuer, claimAud: benchAudience, claimSub: benchUser,
+		claimExp: time.Now().Add(time.Hour).Unix(), claimScope: scope,
+	}
+}
+
+// benchOAuth returns an HMAC-mode OAuth Config that accepts benchClaims.
+func benchOAuth() *Config {
+	c := validOAuth()
+	c.OAuth.Issuer, c.OAuth.Audience = benchIssuer, benchAudience
+	return c
 }
 
 // scopeTokenPattern matches an OAuth scope-token: '!' and the visible ASCII
@@ -357,15 +439,14 @@ func mtlsRequest(tb testing.TB, cert *x509.Certificate) *http.Request {
 func verifiedMTLSRequest(tb testing.TB, cert *x509.Certificate) *http.Request {
 	tb.Helper()
 	r := mtlsRequest(tb, cert)
-	r.TLS.VerifiedChains = [][]*x509.Certificate{{cert}}
+	ca := &x509.Certificate{Subject: pkix.Name{CommonName: "issuer"}, RawSubjectPublicKeyInfo: []byte("issuer")}
+	r.TLS.PeerCertificates = append(r.TLS.PeerCertificates, ca)
+	r.TLS.VerifiedChains = [][]*x509.Certificate{r.TLS.PeerCertificates}
 	return r
 }
 
 // testUnix is the fixed verification time of the JWT tests, in seconds.
 const testUnix = 1_800_000_000
-
-// errOther is an error that no classification knows.
-var errOther = errors.New("test: other")
 
 // tokenLimit is the largest encoded token accepted, 16 KiB.
 const tokenLimit = 16 << 10
@@ -379,85 +460,15 @@ func mustAlgorithm(tb testing.TB, name string) algorithm {
 	return a
 }
 
-// testRSAKeyPEM and testRSAKey2PEM hold distinct 2048-bit PKCS #8 signing
-// keys; the PEM label keeps secret scanners from taking them for real keys.
-const (
-	testRSAKeyPEM = `-----BEGIN TESTING KEY-----
-MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDQWXgZHfDdiHcd
-eHLjUrgKoGHuw/acGhxsJzfS+enPnvcj3FpW3kWAWW5KCPhktHrWtafCGM+cULTB
-ZHdfEDZxJ5QfmXNPkO5PBBq2lzN5laFIQwrI/QQ4Q/zZ0XkwI8uMeiUYdoCSzbrV
-rNXz2ClmTpTvHTR9+UJbOrevNis2dgf6ldBFBMOmUYyiTn6vUz3KNlhxfQcl5fj5
-32pdPUp+3Eh2GbEHpE8ackW+ie0ckkXIdSjb5oTzIM8Uezg0gZsLMLGDS1pNdRnK
-uFCOz3HVjZkdF0/TfyZaYxWtvxOsic2G1QUDM68ZpaO3bevQznR9UtjN6CSePGt6
-Dmk4Qrm7AgMBAAECggEAEOdBVCBWu1Jn/48XGxRJ9CrA50MkzdNcfPXNlKNL8dk+
-yb0F40hTMS+QQBdsN5dg4+yG+LtUlKUDlTEWcjL5h8KjRNEJRupGO0jk9e1ccr/N
-/vPZeybz4bC6Yd2ZzGsLB5GdUtfCZKamQtGr5gWijjdP4/plmNbRKF+iKWfmp5tU
-Sn2nPKmo6i9Um2v1Flydc0nO/YUZDlSMiC++6U0Y4kdyrDFgI8WroWSvFe98HG+H
-Vk+A5LVGN1QrWTwxx2BIDkJBLdRDyltTIn34Z/QhE0FlVGxC50zu/x3JB63RnIla
-g9dLrpHGBiOXVTkX5hgEaw4V4cxctm6o6gvFcOdFGQKBgQDYVxFMnhSCZL2O0kP7
-WD8q1NwRm3/abIVfTCMWrjRBbamx9bZ2th9b9iRezR9NADmlkm0CUfTaO87hcy7B
-IVR4kntSDJ7fWIMZrBNlvVabU7wkngj8Zq8Jm0DUkfZiLmnxckgowpVW1DC+bNY+
-TKbopung+IEOwNa5KZF95E6+pQKBgQD2i2YAe7UBd+BpVn1eTKUOGaSzAeUrZ04R
-9ra8sOmiZhDKa/iEXLLc8Vli5JTx3nInqFdwiAKR/Mc7IMRaA7fToMzlW4udKOQP
-679OlVu1EwIanR6h1IfHz+ZNv7u6SVtFauNChitvuSxpOW51LLkF751zrKh+Qibl
-RMFQNmeI3wKBgQDMQ9FCrVOiFmpgiqnDjPv/fgHX4iGi46o+Y44R4SPXzypVrDG+
-/pC3bL3EgRqXwqmraojgku+Eisn4VqADnGu8eFpWCzKKoXEPcUjTXCWE/Vf8nvbP
-Ekkc4ekhjDu9UiOX5Ja7XZZR6IGpmuvi4M8LhmX3k8uPWYakR9pmqoWrPQKBgCoh
-MgH9IbYphPibJfs6P65EJYfNWBrtoUKilSFzXck5hb8Baks8B/iHaY3jn6whJgKu
-2ppJM588wdLRy5vSLNSGEt1Som3tseMiluNX1H8By4c+uCBRUA6N8T3x+KNhq64W
-ENWqVbvWuccVYFG3nbps8sv0gippJXpiIGKTmWejAoGBAISNYI+Nz8um1TBMcNMC
-LuakfqR/Xot3i/5tLjW+gMhoqBxSw/V4PXY1PRRplQIkiHBeWUwKZfqOEz08g6KN
-9gg++In1n2A0tfYZQ114dQpq6VhbKxK/jX2DXxulzyQIIWmKTGibaOwloMBgzynE
-U2VR5AfztMGGSOA5O1sVrWBC
------END TESTING KEY-----`
-	testRSAKey2PEM = `-----BEGIN TESTING KEY-----
-MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCpBBhPYYNuuTfC
-4NoFqok1xVLKidiZWJCgp2t6qNVMfM9xTEh8uV0o/K4IuIyGz9f5qsSn+gGmPr4r
-ceAQb1zE6VIIxjO2kzRc/L6If47cEEOCwCnuWPBlhKA4IlViwNve8Zo/r8wx5e/k
-reLlbRD28HCJBWg85LAXBtf8TGhgApUXsW4apzUjt2rRZG8Ii7rwbTfbSwpMdqmx
-1W30VfTSi8ZNGV/0IAU/i9GI4ZgqMGLGNO04S4BlmYC3k67yxENx0mGLXSRg3tyt
-WKhOC+kFRSJs/ySzrTWnNBH6DaxEmw+DsZxJirXrCZyiiSccm96mvkuCses3s/8e
-/DGQobFtAgMBAAECggEACl6IskgQhPjCkcdzQNE9YUnloizyV7geCWk0GB6nFW37
-2R7dvJ8vtr3H3Jub7YJvZO8j6Q1W0BD94FL4dPGsHp2U7ZphXlRqLEFKXDv9MwWh
-arJo8ClPOF86aC89D1W3N5aZiMo7jB0oCl7bsokuNwQ510I4arH6FrOSCTXT2n38
-iBAsec7dhpRut16IP30IoGAgdXL24GnBw/XO9jLCYM+Y01iaTFb2A06w+FnJ1asI
-53dSA7zaDMTfj171Lvgmo1fjPoUFOv5P3SSfxJEWll2eT5MZzk/Vu03qg3W6xmEf
-Yq2PNzBsCFmk+voEu5j0my/nQQcuDceHntIvBCGCcQKBgQDJuN/vmVpEcrxZJJAs
-VfSwkIWxd3nFq9/JdfIRSJp5Yog9EyCjAV1Lao5kSGVmgs4JOdclVBsaYTurSszI
-Vjrf/NicXfgiFlzr8fRYCxeWkvbYu4IXfs6MlYvzi4X8Q+iwuL9EUKGSBOScJN/d
-/tAL3YpccwdbCl0KaTM81WSSMQKBgQDWflZzMF7bnsIIscN99Paya7Lxv4XMeXSw
-mF0afFkXeLz3I9GzCQ91EUm/w+IJrApWddQxGhP7xsVfHGy1jwBhX0M9T+L+0fZS
-X1OCqO47VluNQCFTue41f+Qz7Z1+z5kXq6P9KdkY5g29zheUfnNjnAtlWRTm/kxg
-j2eVYcPn/QKBgE8/vWJxGeB4Pvy6e5Wfc1EGhi+RY5rAClwoZSBbKKz1g9aStCi1
-+YQOacCGHKgoTW+cdKSqpTc46etCqK8wCVNED4lm9XvW00yysq8ANJUoSageCl7W
-p6jde60DrHDN8RW0jxf0oXUvTOz3I6ggWnW+5IOrgUFIEgNsDwAgSbGRAoGBAK2N
-pB2oMdi6aH3oeCneoA5WHoCFW5nLXKPXZN4dZ2kahKvkC7U1y5AJ4QaNVMRGtEap
-KHxigXDjsKf4s+1kPAaNsjZWAXH2Kb0U7Nl4HutcQM/V6CF6/EfFp7xss1b8Wv9Q
-HmymA8elvdCqhWHdvzgF9yKWJdeSQ/KNll7EsGNxAoGBAI5iUmuONbxp76M/MIMH
-DXoiEHsiwHNgO7nYwgfKv8A/LS/wsd3IZhsew9zDVdm6ZJ4LqMIxPWglx6TlNI4C
-4/IxE8gpctvbkZTDkQKUjEyiwtoE+lAEM3ArLIvdd7eTPBF8xoBaq5Ln/fanuB0C
-Yg+zzrUjPLbGLluPEhL10JIq
------END TESTING KEY-----`
-)
+// testRSAKey and testRSAKey2 return two distinct 2048-bit signing keys, each made once.
+//
+//nolint:gochecknoglobals // two test keys that nothing changes, each slow to make
+var testRSAKey, testRSAKey2 = sync.OnceValue(newRSAKey), sync.OnceValue(newRSAKey)
 
-func testRSAKey() *rsa.PrivateKey { return mustRSAKey(testRSAKeyPEM) }
-
-func testRSAKey2() *rsa.PrivateKey { return mustRSAKey(testRSAKey2PEM) }
-
-// mustRSAKey parses the RSA key of a PEM block; it panics if text holds no
-// PKCS #8 RSA key.
-func mustRSAKey(text string) *rsa.PrivateKey {
-	block, _ := pem.Decode([]byte(text))
-	if block == nil {
-		panic("test RSA key is not PEM")
-	}
-	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+func newRSAKey() *rsa.PrivateKey {
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		panic(err)
-	}
-	k, ok := key.(*rsa.PrivateKey)
-	if !ok {
-		panic("test RSA key is not RSA")
 	}
 	return k
 }
@@ -556,7 +567,7 @@ func signInput(tb testing.TB, alg string, key any, input string) []byte {
 		_, _ = d.Write([]byte(input))
 		sum = d.Sum(nil)
 	}
-	var sig []byte
+	sig := []byte{}
 	var err error
 	switch k := key.(type) {
 	case []byte:
@@ -607,10 +618,10 @@ func publicJWK(tb testing.TB, key any, extra map[string]any) map[string]any {
 			tb.Fatalf("Bytes = %v, want the point", err)
 		}
 		size := (len(b) - 1) / 2
-		m[testMemberKty], m[memberCrv] = "EC", k.Params().Name
+		m[testMemberKty], m[testMemberCrv] = "EC", k.Params().Name
 		m[memberX], m[memberY] = enc.EncodeToString(b[1:1+size]), enc.EncodeToString(b[1+size:])
 	case ed25519.PrivateKey:
-		m[testMemberKty], m[memberCrv], m[memberX] = "OKP", "Ed25519", enc.EncodeToString(k[ed25519.SeedSize:])
+		m[testMemberKty], m[testMemberCrv], m[memberX] = "OKP", "Ed25519", enc.EncodeToString(k[ed25519.SeedSize:])
 	}
 	maps.Copy(m, extra)
 	return m
@@ -690,6 +701,18 @@ func validOAuth() *Config {
 	}}
 }
 
+// staticConfigs returns a config of each mode, named as AUTH_MODE spells it.
+func staticConfigs() map[Mode]*Config {
+	long := secret.New(testLongSecret)
+	return map[Mode]*Config{
+		ModeNone:   {Mode: "none"},
+		ModeBearer: {Mode: "bearer", Bearer: BearerConfig{Token: long}},
+		ModeAPIKey: {Mode: "apikey", APIKey: APIKeyConfig{Key: long}},
+		ModeMTLS:   {Mode: "mtls", MTLS: MTLSConfig{AllowedSubjects: []string{testCN}}},
+		ModeOAuth:  validOAuth(),
+	}
+}
+
 // metadataServer answers each path with a document built from its own URL
 // and records the paths it served.
 type metadataServer struct {
@@ -705,9 +728,9 @@ func newMetadataServer(tb testing.TB, docs map[string]func(base string) string) 
 	s := &metadataServer{docs: docs}
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
-		s.paths = append(s.paths, r.URL.Path)
+		s.paths = append(s.paths, r.URL.EscapedPath())
 		s.mu.Unlock()
-		doc, ok := s.docs[r.URL.Path]
+		doc, ok := s.docs[r.URL.EscapedPath()]
 		if !ok {
 			http.NotFound(w, r)
 			return
@@ -720,7 +743,7 @@ func newMetadataServer(tb testing.TB, docs map[string]func(base string) string) 
 
 // metadataDoc renders a document for issuerURL with endpoints under base.
 func metadataDoc(issuerURL, base string) string {
-	return `{"issuer":"` + issuerURL + `","jwks_uri":"` + base + `/jwks","authorization_endpoint":"` + base +
+	return `{"issuer":"` + issuerURL + `","jwks_uri":"` + base + testJWKSPath + `","authorization_endpoint":"` + base +
 		`/authorize","token_endpoint":"` + base + `/token","scopes_supported":["openid"],"extra":{"a":[1,2]}}`
 }
 
@@ -730,16 +753,17 @@ const (
 	testIDPIssuer    = "https://" + testIDPHost + "/tenant/v2.0"
 	testIDPAuthorize = "https://" + testIDPHost + "/tenant/oauth2/v2.0/authorize"
 	testIDPToken     = "https://" + testIDPHost + "/tenant/oauth2/v2.0/token"
-	testFacadeClient = "5f1c7a2e-8d44-4b3a-9e61-2c0d9a7b4e10"
-	testFacadeSecret = "Q~8s+t&x=y%zz/Ab" //nolint:gosec // G101: a fixture value, not a credential
-	testScopePrefix  = "api://memory-app"
+	testFacadeClient = "5f1c7a2e-8D44-4b3a-9e61-2c0d9a7b4e10, past the 64 bytes that a cut might keep/"
+	//nolint:gosec // G101: a fixture value, not a credential
+	testFacadeSecret = " Q~8s+t&x=y%zz/Ab, past the 64 bytes that a cut might keep of it="
+	testScopePrefix  = "api://Memory-App-of-a-name-past-the-64-bytes-that-a-cut-might-keep="
 	testScopeMemory  = "memory"
 	testMCPOrigin    = "https://mcp.example.com"
 	testMCPResource  = "https://mcp.example.com/mcp"
-	testLoopbackURI  = "http://localhost:53682/callback"
-	testRefreshToken = "0.AAAA-refresh"
-	testUpstreamRes  = "api://upstream"
-	testTokenReply   = `{"token_type":"Bearer","scope":"api://memory-app/memory","expires_in":3599,` +
+	testLoopbackURI  = "http://localhost:53682/Callback-of-a-name-past-the-64-bytes-that-a-cut-might-keep/"
+	testRefreshToken = "0.AAAAAAAAAAAAAA-Refresh-past-the-64-bytes-that-a-cut-might-keep-of-a-text="
+	testUpstreamRes  = "api://Upstream-of-a-name-past-the-64-bytes-that-a-cut-might-keep/"
+	testTokenReply   = `{"token_type":"Bearer","scope":"` + testScopePrefix + `/memory","expires_in":3599,` +
 		`"access_token":"eyJ0eXAiOiJKV1QifQ.e30.c2ln","refresh_token":"` + testRefreshToken + `"}`
 )
 
@@ -793,7 +817,7 @@ func (p *fakeIDP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.TrimPrefix(testIDPToken, "https://"+testIDPHost):
 		body, err := io.ReadAll(r.Body)
 		form, parseErr := url.ParseQuery(string(body))
-		if err != nil || parseErr != nil || r.Method != http.MethodPost {
+		if err != nil || parseErr != nil || r.Method != http.MethodPost || r.URL.RawQuery != "" {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
@@ -815,18 +839,19 @@ func (p *fakeIDP) received() []idpRequest {
 	return slices.Clone(p.requests)
 }
 
-// logRecord is what a logCapture keeps of a record: level, message, the error
-// attribute and whether its context carries the mark.
+// logRecord is what a logCapture keeps of a record: level, message, the error among its
+// attributes, how many these are and whether its context carries the mark.
 type logRecord struct {
 	level    slog.Level
 	msg      string
 	err      error
+	attrs    int
 	inMarked bool
 }
 
-// logCapture is a slog.Handler that keeps every record it handles; with
-// onlyMarked it handles only the records of a marked context, and with hold it
-// keeps each record once hold closes.
+// logCapture is a slog.Handler that keeps every record it handles; with onlyMarked
+// it handles only the info records of a marked context, and with hold it keeps each
+// record once hold closes.
 type logCapture struct {
 	hold       chan struct{}
 	mu         sync.Mutex
@@ -834,10 +859,10 @@ type logCapture struct {
 	onlyMarked bool
 }
 
-// Enabled reports every level as enabled, under onlyMarked for a marked
-// context alone.
-func (c *logCapture) Enabled(ctx context.Context, _ slog.Level) bool {
-	return !c.onlyMarked || isMarked(ctx)
+// Enabled reports every level as enabled, under onlyMarked the info level alone and
+// for a marked context alone.
+func (c *logCapture) Enabled(ctx context.Context, level slog.Level) bool {
+	return !c.onlyMarked || isMarked(ctx) && level == slog.LevelInfo
 }
 
 // Handle keeps the level, message and error attribute of r, once hold closes.
@@ -847,7 +872,7 @@ func (c *logCapture) Handle(ctx context.Context, r slog.Record) error {
 	if c.hold != nil {
 		<-c.hold
 	}
-	rec := logRecord{level: r.Level, msg: r.Message, inMarked: isMarked(ctx)}
+	rec := logRecord{level: r.Level, msg: r.Message, attrs: r.NumAttrs(), inMarked: isMarked(ctx)}
 	r.Attrs(func(a slog.Attr) bool {
 		if err, ok := a.Value.Any().(error); ok && a.Key == "error" {
 			rec.err = err
@@ -873,11 +898,25 @@ func (c *logCapture) logged() []logRecord {
 	return slices.Clone(c.records)
 }
 
-// warned reports whether c kept exactly one record, a warning with msg and
-// an error that errorMatches want.
-func (c *logCapture) warned(msg string, want error) bool {
-	got := c.logged()
-	return len(got) == 1 && got[0].level == slog.LevelWarn && got[0].msg == msg && errorMatches(got[0].err, want)
+// warned reports whether c kept one record for each cause, in order, and no other: a
+// warning with msg and nothing but an error that errorMatches the cause.
+func (c *logCapture) warned(msg string, causes ...error) bool {
+	return slices.EqualFunc(c.logged(), causes, func(rec logRecord, cause error) bool {
+		return rec.level == slog.LevelWarn && rec.msg == msg && rec.attrs == 1 && errorMatches(rec.err, cause)
+	})
+}
+
+// silent returns cfg with an ErrorLog that fails tb when it holds a record at the end.
+func silent(tb testing.TB, cfg *Config) *Config {
+	tb.Helper()
+	logs := &logCapture{}
+	cfg.ErrorLog = slog.New(logs)
+	tb.Cleanup(func() {
+		if got := logs.logged(); len(got) != 0 {
+			tb.Errorf("logged %+v, want nothing", got)
+		}
+	})
+	return cfg
 }
 
 // ctxKey keys the mark that a test puts on the context it passes.
@@ -946,25 +985,47 @@ func facadeMux(tb testing.TB, cfg *Config) *http.ServeMux {
 	return mux
 }
 
+// serve returns the answer of h to r, and panics on a header set after the status,
+// which a recorder shows and a connection does not carry.
 func serve(h http.Handler, r *http.Request) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
+	if sent := w.Result().Header; !maps.EqualFunc(w.Header(), sent, slices.Equal) {
+		panic(fmt.Sprintf("header after the status = %v, want it as sent: %v", w.Header(), sent))
+	}
 	return w
 }
 
-// oauthErrorCode returns the error member of an OAuth JSON error body.
+// oauthErrorCode returns the error member of an OAuth JSON error body, which quotes no
+// cause and no grant, scope or URL of its client: all of them have a colon.
 func oauthErrorCode(tb testing.TB, w *httptest.ResponseRecorder) string {
 	tb.Helper()
+	code, _ := oauthRefusal(tb, w)
+	return code
+}
+
+// oauthRefusal returns the error and the description of the OAuth JSON error in w.
+func oauthRefusal(tb testing.TB, w *httptest.ResponseRecorder) (code, description string) {
+	tb.Helper()
 	var body struct {
-		Error string `json:"error"`
+		Error       string `json:"error"`
+		Description string `json:"error_description"`
 	}
-	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
-		tb.Fatalf("error body = %q (%v), want an OAuth JSON error", w.Body.String(), err)
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || strings.Contains(body.Description, ":") {
+		tb.Fatalf("error body = %q (%v), want an OAuth JSON error in words of its own", w.Body.String(), err)
 	}
-	if w.Header().Get("Cache-Control") != oauthwire.CacheNoStore {
-		tb.Fatalf("error Cache-Control = %q, want %q", w.Header().Get("Cache-Control"), oauthwire.CacheNoStore)
+	if h := w.Header(); h.Get("Cache-Control") != oauthwire.CacheNoStore || h.Get("Content-Type") != testTypeJSON {
+		tb.Fatalf("error headers = %v, want %s and %s", h, oauthwire.CacheNoStore, testTypeJSON)
 	}
-	return body.Error
+	return body.Error, body.Description
+}
+
+// unavailableAnswer reports whether w is what the facade answers while its provider has
+// nothing to give: a 503 to retry in 30s.
+func unavailableAnswer(tb testing.TB, w *httptest.ResponseRecorder) bool {
+	tb.Helper()
+	return w.Code == http.StatusServiceUnavailable && w.Header().Get("Retry-After") == "30" &&
+		oauthErrorCode(tb, w) == oauthwire.CodeTemporarilyUnavailable
 }
 
 // readBack fails tb unless out is a UTF-8 JSON object that the strict readers of
@@ -1019,40 +1080,32 @@ func testFacade(tb testing.TB, cfg *Config) *facade {
 	return mustGate(tb, cfg).authServer
 }
 
-// claudeClient is how a Claude client registers and authorizes.
-type claudeClient struct {
-	name         string
-	registration string
-	redirectURI  string
-	refreshScope string
-}
-
-// claudeClients returns the claude.ai web client and Claude Code.
-func claudeClients() []claudeClient {
-	return []claudeClient{
-		{
-			name: "claude.ai",
-			registration: `{"client_name":"claude.ai","grant_types":["authorization_code","refresh_token"],` +
-				`"response_types":["code"],"token_endpoint_auth_method":"none",` +
-				`"redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}`,
-			redirectURI:  "https://claude.ai/api/mcp/auth_callback",
-			refreshScope: testScopeMemory,
-		},
-		{
-			name: "Claude Code",
-			registration: `{"client_name":"Claude Code (memory)","redirect_uris":["` + testLoopbackURI + `"],` +
-				`"grant_types":["authorization_code","refresh_token"],"response_types":["code"],` +
-				`"token_endpoint_auth_method":"none"}`,
-			redirectURI: testLoopbackURI,
-		},
-	}
-}
-
 // pkcePair returns a code verifier and its S256 challenge.
 func pkcePair(seed string) (verifier, codeChallenge string) {
 	verifier = segment(strings.Repeat(seed, seedRepeats))[:minVerifier]
 	sum := sha256.Sum256([]byte(verifier))
 	return verifier, segment(string(sum[:]))
+}
+
+// claudeAuthorizeQuery returns the authorization request Claude Code sends.
+func claudeAuthorizeQuery() url.Values {
+	_, codeChallenge := pkcePair("claude")
+	return url.Values{
+		"response_type": {responseTypeCode}, oauthwire.ParamClientID: {testFacadeClient},
+		"code_challenge": {codeChallenge}, "code_challenge_method": {pkceMethodS256},
+		paramRedirectURI: {testLoopbackURI}, "state": {"state-1"}, oauthwire.ParamScope: {testScopeMemory},
+		oauthwire.ParamResource: {testMCPResource},
+	}
+}
+
+// codeExchange returns the code exchange Claude Code sends.
+func codeExchange() url.Values {
+	verifier, _ := pkcePair("claude")
+	return url.Values{
+		oauthwire.ParamGrantType: {grantAuthorizationCode}, "code": {"0.AXcode"}, paramCodeVerifier: {verifier},
+		paramRedirectURI: {testLoopbackURI}, oauthwire.ParamClientID: {testFacadeClient},
+		oauthwire.ParamResource: {testMCPResource},
+	}
 }
 
 // with returns a copy of v with key set to value.
@@ -1096,26 +1149,6 @@ func (w *benchWriter) reset() {
 	w.status = 0
 }
 
-// claimValues maps JSON values to what Claim returns for them.
-func claimValues() map[string]any {
-	return map[string]any{
-		`"s"`: "s", `"\ufffd"`: "\ufffd", "\"\ufffd\"": "\ufffd", `"\ud83d\ude00"`: "\U0001F600",
-		jsonNull: nil, "true": true, "false": false, "-0": int64(0), "-0.0": math.Copysign(0, -1),
-		"12": int64(claimSmall), "1e3": claimKilo, "1.0": 1.0, "99999999999999999999": claimHuge, "1e400": "1e400",
-		"[1]": "[1]", `{"a":1}`: `{"a":1}`, longDate(): float64(testUnix + hourSeconds),
-	}
-}
-
-// sameValue reports whether got equals want, a float64 bit for bit, so the
-// sign of zero counts.
-func sameValue(got, want any) bool {
-	if g, ok := got.(float64); ok {
-		w, isFloat := want.(float64)
-		return isFloat && math.Float64bits(g) == math.Float64bits(w)
-	}
-	return got == want
-}
-
 // bearerRequest returns a GET of / that carries token as a bearer
 // credential, or no credential when token is empty.
 func bearerRequest(tb testing.TB, token string) *http.Request {
@@ -1135,9 +1168,6 @@ func smuggled() url.Values {
 		"client_secret": {"evil"}, "client_assertion": {"jwt"}, "client_assertion_type": {"bearer"},
 	}
 }
-
-// verifyRoom returns the room that parseJWS leaves for a verification.
-func verifyRoom() []byte { return make([]byte, 0, verifyScratch) }
 
 // writeBody writes s from a handler, where Fatalf is not allowed.
 func writeBody(tb testing.TB, w io.Writer, s string) {
@@ -1296,12 +1326,11 @@ const jsonEmptyArray = "[]"
 
 const emptyObject = "{}"
 
-// Documented durations: the key cache TTL and fetch timeout defaults, how long
-// stale keys and metadata serve, and the pause after a failed or forced fetch.
+// Documented durations: the key cache TTL and fetch timeout defaults, and the
+// pause after a failed or forced fetch.
 const (
 	wantKeysTTL      = 5 * time.Minute
 	wantFetchTimeout = 10 * time.Second
-	staleLimit       = 24 * time.Hour
 	fetchPause       = 30 * time.Second
 )
 
@@ -1639,15 +1668,32 @@ func stringOrStrings(value json.RawMessage) ([]string, bool) {
 	return stringValues(value)
 }
 
+// redirectCase is a redirect_uri and whether the facade accepts it.
+type redirectCase struct {
+	uri   string
+	valid bool
+}
+
+// redirectCases returns the forms of a redirect_uri, for each endpoint that takes one.
+func redirectCases() []redirectCase {
+	return []redirectCase{
+		{"https://claude.ai/api/mcp/auth_callback", true}, {testLoopbackURI, true}, {"https://CLAUDE.ai/cb", true},
+		{"https://claude.ai:8443/cb?x=1", true}, {"http://127.0.0.1:1/cb", true}, {"http://[::1]:1/cb", true},
+		{"http://evil.example/cb", false}, {"http://localhost.evil.example/cb", false},
+		{"http://127.0.0.1.evil.example/cb", false}, {"https://claude.ai/cb#x", false},
+		{"https://claude.ai/cb#", false}, {"https://u@claude.ai/cb", false}, {"https://u:p@claude.ai/cb", false},
+		{"javascript:alert(1)", false},
+		{"cursor://callback", false}, {"claude.ai/cb", false}, {"/relative", false}, {" https://claude.ai/cb", false},
+		{"", false},
+	}
+}
+
 // referenceRedirectURI reports whether uri passes the outbound URL policy and
 // carries no fragment.
 func referenceRedirectURI(uri string) bool {
 	_, err := netguard.Check(uri, errNoRoute)
 	return err == nil && !strings.Contains(uri, "#")
 }
-
-// bearerPrefix starts an Authorization header of the Bearer scheme.
-const bearerPrefix = "Bearer "
 
 // Two scopes of the claims and scope tests.
 const (

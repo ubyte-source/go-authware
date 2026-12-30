@@ -1,10 +1,10 @@
 package authware
 
 import (
-	"errors"
+	"math"
 	"net/http"
 	"slices"
-	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -22,11 +22,14 @@ func TestCapabilityAllow(t *testing.T) {
 }
 
 func TestCapabilityDenial(t *testing.T) {
+	var last *authError
+	want := authError{class: ErrInsufficientScope, msg: "capability not satisfied", status: http.StatusForbidden}
 	for _, c := range []Capability{{}, NewCapability(func(*Identity) bool { return false }), HasMode(ModeNone)} {
-		if e := c.denial(); !errors.Is(e, ErrInsufficientScope) || e.status != http.StatusForbidden ||
-			e.code != "" || e.scope != "" {
-			t.Fatalf("denial = %+v, want a 403 without challenge code or scope", e)
+		e := c.denial()
+		if *e != want || e == last {
+			t.Fatalf("denial = %+v, want %+v, one of its own", *e, want)
 		}
+		last = e
 	}
 	e := HasAllScopes(testRead, testWrite).denial()
 	scope := testRead + " " + testWrite
@@ -35,26 +38,16 @@ func TestCapabilityDenial(t *testing.T) {
 	}
 }
 
-func TestForbidden(t *testing.T) {
-	e := forbidden()
-	if !errors.Is(e, ErrInsufficientScope) || e.status != http.StatusForbidden || e.code != "" || e.scope != "" ||
-		e.msg != "capability not satisfied" {
-		t.Fatalf("forbidden = %+v, want a 403 capability failure without challenge code", e)
-	}
-	if forbidden() == e {
-		t.Fatal("forbidden() = the same value twice, want a fresh one per call")
-	}
-}
-
 func TestHasAnyScope(t *testing.T) {
-	scopes := []string{testRead, testWrite}
+	scopes := []string{testRead, testWrite, scopeA}
 	c := HasAnyScope(scopes...)
 	scopes[0] = testAdmin
-	allowed := []bool{c.Allow(scoped(testWrite)), c.Allow(scoped(testRead)), c.Allow(scoped(testAdmin))}
-	if !slices.Equal(allowed, []bool{true, true, false}) {
-		t.Fatalf("HasAnyScope.Allow(write, read, admin) = %v, want [true true false] after the slice edit", allowed)
+	for scope, want := range map[string]bool{testRead: true, testWrite: true, scopeA: true, testAdmin: false} {
+		if got := c.Allow(scoped(scope)); got != want {
+			t.Errorf("HasAnyScope.Allow(%s) = %t, want %t after the slice edit", scope, got, want)
+		}
 	}
-	if got, want := c.denial().scope, testRead+" "+testWrite; got != want {
+	if got, want := c.denial().scope, testRead+" "+testWrite+" "+scopeA; got != want {
 		t.Fatalf("denial scope = %q, want %q", got, want)
 	}
 	if HasAnyScope().Allow(scoped(testRead)) {
@@ -63,63 +56,72 @@ func TestHasAnyScope(t *testing.T) {
 }
 
 func TestHasAllScopes(t *testing.T) {
-	scopes := []string{testRead, testWrite}
+	scopes := []string{testRead, testWrite, scopeA}
 	c := HasAllScopes(scopes...)
 	scopes[0] = testAdmin
-	allowed := []bool{c.Allow(scoped(testRead, testWrite)), c.Allow(scoped(testRead)),
-		c.Allow(scoped(testAdmin, testWrite))}
+	allowed := []bool{c.Allow(scoped(testRead, testWrite, scopeA)), c.Allow(scoped(testRead, testWrite)),
+		c.Allow(scoped(testAdmin, testWrite, scopeA))}
 	if !slices.Equal(allowed, []bool{true, false, false}) {
-		t.Fatalf("HasAllScopes.Allow(read write, read, admin write) = %v, want [true false false] after the slice edit",
-			allowed)
+		t.Fatalf("HasAllScopes.Allow(read write a, read write, admin write a) = %v, want [true false false] after "+
+			"the slice edit", allowed)
 	}
-	if !HasAllScopes().Allow(scoped()) {
-		t.Fatal("HasAllScopes().Allow = false, want true")
-	}
-	one := HasAllScopes(testRead)
-	allowed = []bool{one.Allow(scoped(testRead)), one.Allow(scoped(testWrite)),
-		HasAllScopes("").Allow(scoped(testRead))}
-	if !slices.Equal(allowed, []bool{true, false, false}) {
-		t.Fatalf(`HasAllScopes(read).Allow(read, write), HasAllScopes("").Allow(read) = %v, want [true false false]`,
-			allowed)
-	}
-	if got := one.denial().scope; got != testRead {
-		t.Fatalf("denial scope = %q, want %q", got, testRead)
+	allowed = []bool{HasAllScopes().Allow(scoped()), HasAllScopes("").Allow(scoped(testRead))}
+	if !slices.Equal(allowed, []bool{true, false}) {
+		t.Fatalf(`HasAllScopes().Allow(no scope), HasAllScopes("").Allow(read) = %v, want [true false]`, allowed)
 	}
 }
 
 func TestHasClaim(t *testing.T) {
-	id := scoped()
-	pass := []Capability{
-		HasClaim(claimLvl, int64(lvl)), HasClaim(claimLvl, float64(lvl)), HasClaim(claimRatio, ratio),
-		HasClaim(claimTeam, testTeam), HasClaim(claimOn, true),
+	const name = "c"
+	values := []struct {
+		label string
+		c     Capability
+	}{
+		{"empty", HasClaim(name, "")}, {"'0'", HasClaim(name, "0")}, {"'false'", HasClaim(name, "false")},
+		{"'null'", HasClaim(name, jsonNull)}, {"int 0", HasClaim(name, int64(0))}, {"int 1", HasClaim(name, int64(1))},
+		{"int 2^53", HasClaim(name, int64(1<<53))}, {"int 2^53+1", HasClaim(name, int64(1<<53+1))},
+		{"int max", HasClaim(name, int64(math.MaxInt64))}, {"0.0", HasClaim(name, 0.0)}, {"0.5", HasClaim(name, 0.5)},
+		{"1.0", HasClaim(name, 1.0)}, {"1e20", HasClaim(name, 1e20)}, {"infinity", HasClaim(name, math.Inf(1))},
+		{"date", HasClaim(name, float64(testUnix+hourSeconds))},
+		{"false", HasClaim(name, false)}, {"true", HasClaim(name, true)},
+		{"'[0]'", HasClaim(name, "[0]")}, {"'{}'", HasClaim(name, "{}")},
 	}
-	for i, c := range pass {
-		if !c.Allow(id) {
-			t.Errorf("pass[%d].Allow = false, want true", i)
+	for claims, want := range map[string]string{
+		`{}`: "", `{"c":null}`: "", `{"c":[0]}`: "", `{"c":{}}`: "", `{"c":""}`: "empty", `{"c":"0"}`: "'0'",
+		`{"c":"\u0030"}`: "'0'", `{"c":"false"}`: "'false'", `{"c":"null"}`: "'null'", `{"c":0}`: "int 0, 0.0",
+		`{"c":0.5}`: "0.5", `{"c":1}`: "int 1, 1.0", `{"c":1.0}`: "1.0", `{"c":10e-1}`: "1.0",
+		`{"c":9007199254740993}`:      "int 2^53+1",
+		`{"c":100000000000000000000}`: "1e20", `{"c":` + longDate() + `}`: "date", `{"c":1e400}`: "",
+		`{"c":false}`: "false", `{"c":true}`: "true",
+	} {
+		var equal []string
+		for _, v := range values {
+			if v.c.Allow(&Identity{claims: claims}) {
+				equal = append(equal, v.label)
+			}
+		}
+		if got := strings.Join(equal, ", "); got != want {
+			t.Errorf("the claim of %s equals %q, want %q", claims, got, want)
 		}
 	}
-	fail := []Capability{
-		HasClaim(claimLvl, int64(lvl+1)), HasClaim(claimLvl, lvl+ratio), HasClaim(claimRatio, int64(0)),
-		HasClaim(claimTeam, testTeam[1:]), HasClaim("missing", ""),
-	}
-	for i, c := range fail {
-		if c.Allow(id) {
-			t.Errorf("fail[%d].Allow = true, want false", i)
+	const url = " \x01https://Team.example/of-a-name-past-the-64-bytes-that-a-cut-might-keep/"
+	long := strings.Repeat(testTeam, 64)
+	for _, team := range append(near(long), long) {
+		id := &Identity{claims: mustJSON(t, map[string]string{url: team})}
+		if got := HasClaim(url, long).Allow(id); got != (team == long) {
+			t.Errorf("HasClaim(%q, %s).Allow(%q) = %t, want %t", url, long, team, got, team == long)
 		}
-	}
-	if HasClaim("o", `{"k":1}`).Allow(&Identity{claims: `{"o":{"k":1}}`}) {
-		t.Error(`HasClaim(o, {"k":1}).Allow(object claim) = true, want false: only a JSON string equals a string`)
 	}
 }
 
 func BenchmarkHasClaim(b *testing.B) {
-	id := scoped()
+	id := benchIdentity()
 	for _, tc := range []struct {
 		name string
 		c    Capability
 	}{
-		{"string", HasClaim(claimTeam, testTeam)},
-		{"int64", HasClaim(claimLvl, int64(lvl))},
+		{"string", HasClaim("team", benchTeam)},
+		{"int64", HasClaim("lvl", int64(5))},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			if !tc.c.Allow(id) {
@@ -140,7 +142,7 @@ func TestCapabilityAllowAllocs(t *testing.T) {
 	for name, c := range map[string]Capability{
 		"scope": HasAnyScope(testRead), "all scopes": HasAllScopes(testRead), "mode": HasMode(ModeOAuth),
 		"subject": HasSubject(testUser), "string claim": HasClaim(claimTeam, testTeam),
-		"int64 claim": HasClaim(claimLvl, int64(lvl)),
+		"int64 claim": HasClaim(claimLvl, int64(5)),
 	} {
 		assertAllocs(t, 0, func() {
 			if !c.Allow(id) {
@@ -152,57 +154,23 @@ func TestCapabilityAllowAllocs(t *testing.T) {
 
 func TestHasMode(t *testing.T) {
 	oauth, bearer := scoped(), &Identity{mode: ModeBearer, subject: testUser}
-	allowed := []bool{
-		HasMode(ModeOAuth).Allow(oauth), HasMode(ModeBearer).Allow(oauth), HasMode(ModeOAuth).Allow(bearer),
-	}
-	if !slices.Equal(allowed, []bool{true, false, false}) {
-		t.Fatalf("HasMode = %v for an oauth identity asked for oauth and bearer and a bearer one asked for oauth, "+
-			"want [true false false]", allowed)
+	isOAuth := HasMode(ModeOAuth)
+	allowed := []bool{isOAuth.Allow(oauth), HasMode(ModeBearer).Allow(oauth), isOAuth.Allow(bearer),
+		HasMode(ModeAPIKey).Allow(bearer), HasMode("").Allow(bearer)}
+	if !slices.Equal(allowed, []bool{true, false, false, false, false}) {
+		t.Fatalf("HasMode = %v for an oauth identity asked for oauth and bearer, and a bearer one asked for oauth, "+
+			"apikey and no mode, want true for the first alone", allowed)
 	}
 }
 
 func TestHasSubject(t *testing.T) {
-	allowed := make([]bool, 0, 3)
-	for _, subject := range []string{testUser, testAdmin, testUser + "s"} {
-		allowed = append(allowed, HasSubject(subject).Allow(scoped()))
+	c := HasSubject(testUser)
+	if !c.Allow(scoped()) {
+		t.Errorf("HasSubject(%s).Allow(%s) = false, want true", testUser, testUser)
 	}
-	if !slices.Equal(allowed, []bool{true, false, false}) {
-		t.Fatalf("HasSubject(user, admin, users).Allow(user identity) = %v, want [true false false]", allowed)
-	}
-}
-
-// float64Bits is the size strconv.ParseFloat rounds a claim to.
-const float64Bits = 64
-
-// TestClaimOf decodes every claim value as each kind: a float64 reads any
-// number, integers included, as strconv.ParseFloat reads it.
-func TestClaimOf(t *testing.T) {
-	for raw, want := range claimValues() {
-		checkClaimOf[string](t, raw, want)
-		checkClaimOf[int64](t, raw, want)
-		checkClaimOf[bool](t, raw, want)
-		if _, integer := want.(int64); integer {
-			f, err := strconv.ParseFloat(raw, float64Bits)
-			if err != nil {
-				t.Fatalf("ParseFloat(%s) = %v, want the float of an integer claim", raw, err)
-			}
-			want = f
+	for _, subject := range near(testUser) {
+		if c.Allow(&Identity{subject: subject}) {
+			t.Errorf("HasSubject(%s).Allow(%q) = true, want false", testUser, subject)
 		}
-		checkClaimOf[float64](t, raw, want)
-	}
-}
-
-// checkClaimOf requires claimOf[T](raw) to return want and true exactly when want
-// is a T other than the JSON text of raw, and the zero T and false otherwise.
-func checkClaimOf[T string | int64 | float64 | bool](t *testing.T, raw string, want any) {
-	t.Helper()
-	w, isT := want.(T)
-	isT = isT && want != any(raw)
-	if !isT {
-		var zero T
-		w = zero
-	}
-	if got, ok := claimOf[T](raw); ok != isT || !sameValue(any(got), any(w)) {
-		t.Errorf("claimOf[%T](%s) = %v, %v, want %v, %v", w, raw, got, ok, w, isT)
 	}
 }

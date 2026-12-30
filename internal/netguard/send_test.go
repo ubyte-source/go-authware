@@ -28,27 +28,49 @@ func refusing(err error) *http.Client {
 	return &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) { return nil, err })}
 }
 
-// answering returns a client whose transport answers status and body.
-func answering(status int, rc io.ReadCloser) *http.Client {
-	return &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: status, Header: http.Header{}, Body: rc}, nil
+// expecting returns a client whose transport gives answer, to req as it is alone.
+func expecting(t *testing.T, req *http.Request, answer *http.Response) *http.Client {
+	t.Helper()
+	return &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r != req || len(r.Header) != 0 {
+			t.Errorf("sent %+v, want the request as it is, %+v", r, req)
+		}
+		return answer, nil
 	})}
 }
 
-// TestExchange hands read the response with its body open, then closes it
-// once and returns what read made.
+// TestExchange sends the request as it is, hands its answer to read, closes the body
+// once and returns what read made, or the zero value with the failure of the read, of
+// the close, or of both joined.
 func TestExchange(t *testing.T) {
 	t.Parallel()
-	rc := &trackedBody{Reader: strings.NewReader(atLimit)}
-	read := func(resp *http.Response) (string, error) {
-		if resp.StatusCode != http.StatusAccepted || resp.Body != rc || rc.closes != 0 {
-			t.Errorf("read got %+v after %d closes, want the 202 with its body open", resp, rc.closes)
+	for name, tc := range map[string]struct {
+		readErr, closeErr error
+		got               string
+		want              []error
+	}{
+		"none":  {nil, nil, atLimit, nil},
+		"read":  {errRead, nil, "", []error{errRead}},
+		"close": {nil, errClose, "", []error{errClose}},
+		"both":  {errRead, errClose, "", []error{errRead, errClose}},
+	} {
+		rc, req := &trackedBody{Reader: strings.NewReader(atLimit), err: tc.closeErr}, outbound(t, nil)
+		answer := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: rc}
+		got, err := Exchange(expecting(t, req, answer), req, func(resp *http.Response) (string, error) {
+			if resp != answer || resp.Body != io.ReadCloser(rc) {
+				t.Errorf("%s: read of %+v, want the answer as it is, %+v", name, resp, answer)
+			}
+			return atLimit, tc.readErr
+		})
+		if got != tc.got || rc.closes != 1 || (err == nil) != (tc.want == nil) {
+			t.Fatalf("%s: Exchange = %q, %v after %d closes, want %q, %v and 1 close", name, got, err, rc.closes,
+				tc.got, tc.want)
 		}
-		return atLimit, nil
-	}
-	if got, err := Exchange(answering(http.StatusAccepted, rc), outbound(t, nil), read); err != nil || got != atLimit ||
-		rc.closes != 1 {
-		t.Fatalf("Exchange = %q, %v after %d closes, want 12345 and 1 close", got, err, rc.closes)
+		for _, want := range tc.want {
+			if !errors.Is(err, want) {
+				t.Errorf("%s: Exchange = %v, want it to wrap %v", name, err, want)
+			}
+		}
 	}
 }
 
@@ -56,39 +78,13 @@ func TestExchange(t *testing.T) {
 // and closes it.
 func TestExchangeSwitchedProtocols(t *testing.T) {
 	t.Parallel()
-	conn := &trackedBody{Reader: iotest.ErrReader(errRead)}
-	got, err := Exchange(answering(http.StatusSwitchingProtocols, conn), outbound(t, nil),
-		func(resp *http.Response) ([]byte, error) { return io.ReadAll(resp.Body) })
+	conn, req := &trackedBody{Reader: iotest.ErrReader(errRead)}, outbound(t, nil)
+	answer := &http.Response{StatusCode: http.StatusSwitchingProtocols, Header: http.Header{}, Body: conn}
+	got, err := Exchange(expecting(t, req, answer), req, func(resp *http.Response) ([]byte, error) {
+		return io.ReadAll(resp.Body)
+	})
 	if len(got) != 0 || err != nil || conn.closes != 1 {
 		t.Fatalf("Exchange(101) = %q, %v after %d closes, want an empty body and 1 close", got, err, conn.closes)
-	}
-}
-
-// TestExchangeFailures returns the zero value with the failure of the read,
-// of the close, or of both joined.
-func TestExchangeFailures(t *testing.T) {
-	t.Parallel()
-	for name, tc := range map[string]struct {
-		readErr, closeErr error
-		want              []error
-	}{
-		"read":  {errRead, nil, []error{errRead}},
-		"close": {nil, errClose, []error{errClose}},
-		"both":  {errRead, errClose, []error{errRead, errClose}},
-	} {
-		rc := &trackedBody{Reader: strings.NewReader(atLimit), err: tc.closeErr}
-		got, err := Exchange(answering(http.StatusOK, rc), outbound(t, nil), func(*http.Response) (string, error) {
-			return atLimit, tc.readErr
-		})
-		if got != "" || rc.closes != 1 || err == nil {
-			t.Fatalf("%s: Exchange = %q, %v after %d closes, want the zero value, a failure and 1 close", name, got,
-				err, rc.closes)
-		}
-		for _, want := range tc.want {
-			if !errors.Is(err, want) {
-				t.Errorf("%s: Exchange = %v, want it to wrap %v", name, err, want)
-			}
-		}
 	}
 }
 
@@ -113,7 +109,7 @@ func TestExchangeTransportFailure(t *testing.T) {
 	} {
 		own := tc.err.Error()
 		r := outbound(t, nil)
-		r.URL.RawQuery = "key=s3cr3t"
+		r.URL.RawQuery = "key=s3cr3t?x"
 		got, err := Exchange(Client(refusing(tc.err), 0), r, func(*http.Response) (string, error) {
 			t.Error("read called after a failed send, want no read")
 			return atLimit, nil
@@ -158,7 +154,7 @@ func TestExchangeBrokenAnswer(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewRequestWithContext = %v, want a request", err)
 		}
-		_, err = Exchange(Client(nil, 0), req, func(resp *http.Response) ([]byte, error) {
+		_, err = Exchange(Client(srv.Client(), 0), req, func(resp *http.Response) ([]byte, error) {
 			return ReadSized(resp.Body, resp.ContentLength, testLimit, errTooLarge)
 		})
 		var quoting textproto.ProtocolError
@@ -180,12 +176,11 @@ func TestUnquoted(t *testing.T) {
 		err  error
 		want string
 	}{
-		{textproto.ProtocolError(answer), "malformed MIME header line"},
 		{fmt.Errorf("broken: %w, twice: %s", textproto.ProtocolError(answer), answer),
 			"broken: malformed MIME header line, twice: malformed MIME header line"},
 		{textproto.ProtocolError(`"`), "..."},
-		{fmt.Errorf(`got ["1" "\"2"] at once: %w`, errSigner), "got [..."},
 		{fmt.Errorf(`got ["1" "\"2"] at once: %w`, errSend), "got [...] at once: test: send failed"},
+		{fmt.Errorf(`got ["1" "\"2"] at once: %w`, errSigner), "got [..."},
 		{errSend, errSend.Error()},
 		{fmt.Errorf("handshake: %w", refused), "handshake: " + signed},
 		{fmt.Errorf("handshake with %q: %w", "b", refused), "handshake with ...: " + signed},

@@ -1,6 +1,8 @@
 package retry
 
 import (
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -12,28 +14,8 @@ const (
 	pause        = 30 * time.Second
 )
 
-// epoch is the instant the tests start their pauses at.
-func epoch() time.Time { return time.Unix(epochSeconds, 0) }
-
-func TestBackoffWaiting(t *testing.T) {
-	t.Parallel()
-	var b Backoff
-	if b.Waiting(epoch()) {
-		t.Fatal("zero Backoff Waiting = true, want false")
-	}
-	b.Hold(epoch())
-	for at, want := range map[time.Duration]bool{
-		-day:             true,
-		-time.Nanosecond: true,
-		0:                false,
-		time.Nanosecond:  false,
-		day:              false,
-	} {
-		if got := b.Waiting(epoch().Add(at)); got != want {
-			t.Errorf("Waiting(%v after the end of the pause) = %t, want %t", at, got, want)
-		}
-	}
-}
+// epoch is the instant the tests start their pauses at, past a whole second.
+func epoch() time.Time { return time.Unix(epochSeconds, 1) }
 
 func TestBackoffEnded(t *testing.T) {
 	t.Parallel()
@@ -55,9 +37,26 @@ func TestBackoffHold(t *testing.T) {
 	var b Backoff
 	for _, end := range []time.Duration{day, time.Minute} {
 		b.Hold(epoch().Add(end))
-		before, at := b.Waiting(epoch().Add(end-time.Nanosecond)), b.Waiting(epoch().Add(end))
-		if !before || at {
-			t.Fatalf("after Hold(+%v) Waiting = %t just before it and %t at it, want true and false", end, before, at)
+		for at, want := range map[time.Duration]bool{
+			0: true, end - time.Nanosecond: true, end: false, end + time.Nanosecond: false,
+		} {
+			if got := b.Waiting(epoch().Add(at)); got != want {
+				t.Errorf("after Hold(+%v) Waiting(+%v) = %t, want %t", end, at, got, want)
+			}
+		}
+	}
+}
+
+// TestBackoffKeepsTheMonotonicReading holds and claims a pause whose end keeps the
+// monotonic reading of the instant it comes from.
+func TestBackoffKeepsTheMonotonicReading(t *testing.T) {
+	t.Parallel()
+	var b Backoff
+	for name, start := range map[string]func(time.Time){"Hold": b.Hold, "Claim": b.Claim} {
+		b.Reset()
+		start(time.Now())
+		if end := b.until.Load().String(); !strings.Contains(end, " m=") {
+			t.Errorf("%s ends the pause at %s, want an instant with a monotonic reading", name, end)
 		}
 	}
 }
@@ -78,8 +77,7 @@ func TestBackoffClaim(t *testing.T) {
 	t.Parallel()
 	var b Backoff
 	for i, st := range []struct{ at, end time.Duration }{
-		{0, pause}, {0, pause}, {pause - time.Nanosecond, pause}, {pause, 2 * pause},
-		{2*pause - time.Nanosecond, 2 * pause}, {2 * pause, 2*pause + pause},
+		{0, pause}, {pause - time.Nanosecond, pause}, {pause, 2 * pause}, {day, day + pause},
 	} {
 		b.Claim(epoch().Add(st.at))
 		last, ended := b.Waiting(epoch().Add(st.end-time.Nanosecond)), b.Waiting(epoch().Add(st.end))
@@ -88,18 +86,33 @@ func TestBackoffClaim(t *testing.T) {
 				i, st.at, st.end, last, st.end, ended)
 		}
 	}
-	var failed Backoff
-	failed.Hold(epoch().Add(pause))
-	failed.Claim(epoch().Add(pause - time.Nanosecond))
-	if got := failed.Waiting(epoch().Add(pause)); got {
-		t.Fatalf("Claim during the pause of a failure, then Waiting(end of that pause) = %t, want false", got)
+}
+
+// TestBackoffConcurrent calls each method of one Backoff first in two goroutines, which
+// nothing orders.
+func TestBackoffConcurrent(t *testing.T) {
+	t.Parallel()
+	var b Backoff
+	var wg sync.WaitGroup
+	for _, use := range []func(){
+		func() { b.Claim(epoch()) },
+		func() { b.Hold(epoch()) },
+		b.Reset,
+		func() {
+			if b.Ended(epoch().Add(-time.Nanosecond)) {
+				t.Error("Ended before the end of any pause = true, want false")
+			}
+		},
+		func() {
+			if b.Waiting(epoch().Add(pause)) {
+				t.Error("Waiting at the end of the longest pause = true, want false")
+			}
+		},
+	} {
+		wg.Go(use)
+		wg.Go(use)
 	}
-	failed.Claim(epoch().Add(pause))
-	last, ended := failed.Waiting(epoch().Add(2*pause-time.Nanosecond)), failed.Waiting(epoch().Add(2*pause))
-	if !last || ended {
-		t.Fatalf("Claim at the end of the pause of a failure, then Waiting just before and at 30s later = %t, %t; "+
-			"want true, then false", last, ended)
-	}
+	wg.Wait()
 }
 
 // TestBackoffClaimAfterConcurrentHold replays a claim whose load a failure follows

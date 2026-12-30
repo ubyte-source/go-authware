@@ -4,10 +4,15 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 )
+
+// oddText is a text that a trim, a change of case, a repair of its UTF-8, a dropped
+// control byte and a cut at 64 bytes all alter; a test ends it in "/" or in "=".
+const oddText = " \x01\xffOdd bytes, and more of them than the 64 that a cut might keep of a text"
 
 func TestError(t *testing.T) {
 	t.Parallel()
@@ -15,7 +20,8 @@ func TestError(t *testing.T) {
 		status              int
 		name, header, value string
 	}{
-		{http.StatusUnauthorized, Challenge, "WWW-Authenticate", `Bearer realm="r"`},
+		{http.StatusUnauthorized, Challenge, "WWW-Authenticate", oddText + "/"},
+		{http.StatusUnauthorized, Challenge, "WWW-Authenticate", oddText + "="},
 		{http.StatusForbidden, Challenge, "WWW-Authenticate", ""},
 		{http.StatusServiceUnavailable, RetryAfter, "Retry-After", "30"},
 	} {
@@ -25,8 +31,7 @@ func TestError(t *testing.T) {
 			want.Header().Set(tc.header, tc.value)
 		}
 		http.Error(want, strings.ToLower(http.StatusText(tc.status)), tc.status)
-		if got.Code != want.Code || got.Body.String() != want.Body.String() ||
-			!maps.EqualFunc(got.Header(), want.Header(), slices.Equal[[]string]) {
+		if !reflect.DeepEqual(got.Result(), want.Result()) {
 			t.Errorf("Error(%d, %s, %q) = %d %v %q, want %d %v %q", tc.status, tc.name, tc.value,
 				got.Code, got.Header(), got.Body, want.Code, want.Header(), want.Body)
 		}

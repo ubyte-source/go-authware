@@ -2,7 +2,6 @@ package authware
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,66 +28,51 @@ import (
 // plainIDP is the identity provider of the tests over plain http.
 const plainIDP = "http://" + testIDPHost
 
-// callers is how many callers ask for the endpoints at once.
-const callers = 16
-
 // unusableDoc answers discovery with metadata that names no token endpoint.
 func unusableDoc() (status int, doc string) {
 	return http.StatusOK, `{"issuer":"` + testIDPIssuer + `","authorization_endpoint":"` + testIDPAuthorize + `"}`
 }
 
-func TestNewUpstream(t *testing.T) {
+// TestNewUpstreamWrapsTheCause refuses an endpoint outside the outbound URL policy, an
+// authorization endpoint with a fragment or a malformed query, and keeps the reason.
+func TestNewUpstreamWrapsTheCause(t *testing.T) {
+	const insecure = `insecure URL: scheme "http" to host "` + testIDPHost + `"`
 	for name, tc := range map[string]struct {
-		authorize string
-		token     string
-		base      string
-		query     url.Values
-		err       error
+		authorize, token string
+		cause            error
+		text             string
 	}{
-		"plain": {testIDPAuthorize, testIDPToken, testIDPAuthorize, url.Values{}, nil},
-		"b2c policy": {testIDPAuthorize + "?p=b2c_1_signin", testIDPToken, testIDPAuthorize,
-			url.Values{"p": {"b2c_1_signin"}}, nil},
-		"fragment":         {testIDPAuthorize + "#x", testIDPToken, "", nil, errUpstreamEndpoint},
-		"bad query":        {testIDPAuthorize + "?p=%zz", testIDPToken, "", nil, errUpstreamEndpoint},
-		"no authorize":     {"", testIDPToken, "", nil, errUpstreamEndpoint},
-		"no token":         {testIDPAuthorize, "", "", nil, errUpstreamEndpoint},
-		"plain http token": {testIDPAuthorize, plainIDP + "/token", "", nil, errUpstreamEndpoint},
-		"plain http authorize": {plainIDP + "/authorize", testIDPToken, "", nil,
-			errUpstreamEndpoint},
+		"token":     {testIDPAuthorize, plainIDP + "/token", ErrInsecureURL, "token endpoint: " + insecure},
+		"authorize": {plainIDP + "/authorize", testIDPToken, ErrInsecureURL, "authorization endpoint: " + insecure},
+		"none":      {"", testIDPToken, ErrInsecureURL, "authorization endpoint: insecure URL: missing host"},
+		"fragment": {testIDPAuthorize + "#f", testIDPToken, errUpstreamEndpoint,
+			"authorization endpoint has a fragment"},
+		"no fragment after #": {testIDPAuthorize + "#", testIDPToken, errUpstreamEndpoint,
+			"authorization endpoint has a fragment"},
+		"query": {testIDPAuthorize + "?p=%zz", testIDPToken, url.EscapeError("%zz"),
+			`authorization endpoint query: invalid URL escape "%zz"`},
 	} {
 		u, err := newUpstream(&serverMetadata{authorizationEndpoint: tc.authorize, tokenEndpoint: tc.token})
-		if !errors.Is(err, tc.err) {
-			t.Errorf("%s: newUpstream error = %v, want %v", name, err, tc.err)
-			continue
-		}
-		if err != nil {
-			if !reflect.ValueOf(u).IsZero() {
-				t.Errorf("%s: newUpstream = %+v, want the zero upstream with %v", name, u, err)
-			}
-			continue
-		}
-		if u.authorizeURL != tc.base || u.tokenURL.String() != tc.token ||
-			!maps.EqualFunc(u.authorizeQuery, tc.query, slices.Equal) {
-			t.Errorf("%s: newUpstream = %s %v %v, want %s %v %s", name, u.authorizeURL, u.authorizeQuery, u.tokenURL,
-				tc.base, tc.query, tc.token)
+		if !reflect.ValueOf(u).IsZero() || err == nil || !errors.Is(err, errUpstreamEndpoint) ||
+			!errors.Is(err, tc.cause) || err.Error() != "unusable upstream endpoint: "+tc.text {
+			t.Errorf("%s: newUpstream = %+v, %v, want the zero upstream, errUpstreamEndpoint wrapping %v in %q",
+				name, u, err, tc.cause, tc.text)
 		}
 	}
 }
 
-// TestNewUpstreamWrapsTheCause keeps the reason an endpoint is refused.
-func TestNewUpstreamWrapsTheCause(t *testing.T) {
-	for name, tc := range map[string]struct {
-		authorize, token string
-		cause            error
-	}{
-		"token":     {testIDPAuthorize, plainIDP + "/token", ErrInsecureURL},
-		"authorize": {plainIDP + "/authorize", testIDPToken, ErrInsecureURL},
-		"query":     {testIDPAuthorize + "?p=%zz", testIDPToken, url.EscapeError("%zz")},
-	} {
-		u, err := newUpstream(&serverMetadata{authorizationEndpoint: tc.authorize, tokenEndpoint: tc.token})
-		if !reflect.ValueOf(u).IsZero() || !errors.Is(err, errUpstreamEndpoint) || !errors.Is(err, tc.cause) {
-			t.Errorf("%s: newUpstream = %+v, %v, want the zero upstream, errUpstreamEndpoint wrapping %v", name, u, err,
-				tc.cause)
+// TestNewUpstream keeps each endpoint as the metadata names it, the parameters of the
+// authorization endpoint apart.
+func TestNewUpstream(t *testing.T) {
+	const base = "https://idp.example:8443/Tenant-of-a-name-past-the-64-bytes-that-a-cut-might-keep%2Fa"
+	for _, end := range []string{"/", "="} {
+		authorize, exchange := base+end, base+"/t?p=B2C_1_SignIn"+end
+		u, err := newUpstream(&serverMetadata{
+			authorizationEndpoint: authorize + "?p=B2C_1_SignIn&q", tokenEndpoint: exchange,
+		})
+		if err != nil || u.authorizeURL != authorize || u.authorizeQuery.Encode() != "p=B2C_1_SignIn&q=" ||
+			u.tokenURL.String() != exchange {
+			t.Errorf("newUpstream = %+v, %v; want %s with p=B2C_1_SignIn&q= and %s", u, err, authorize, exchange)
 		}
 	}
 }
@@ -112,7 +96,9 @@ func TestFacadeEndpointsPassesTheContext(t *testing.T) {
 }
 
 func TestNewFacade(t *testing.T) {
-	for _, required := range [][]string{nil, {testScopeMemory}, {scopeOfflineAccess, testScopeMemory}} {
+	for _, required := range [][]string{
+		{testScopeMemory, "Mail"}, {scopeOfflineAccess, testScopeMemory}, {testScopeMemory, scopeOfflineAccess},
+	} {
 		cfg := facadeConfig(newFakeIDP(t))
 		cfg.OAuth.RequiredScopes = required
 		iss := &issuer{url: testIDPIssuer}
@@ -156,74 +142,9 @@ func TestEndpointErrorWrite(t *testing.T) {
 	}
 }
 
-func TestFacadeEndpoints(t *testing.T) {
-	idp := newFakeIDP(t)
-	f := testFacade(t, facadeConfig(idp))
-	first, err := f.endpoints(t.Context())
-	if err != nil {
-		t.Fatalf("endpoints error = %v, want nil", err)
-	}
-	again, err := f.endpoints(t.Context())
-	if err != nil || again.authorizeURL != first.authorizeURL || again.tokenURL != first.tokenURL ||
-		idp.discoveries.Load() != 1 {
-		t.Fatalf("second endpoints = %+v, %v after %d discoveries; want the first endpoints %+v after 1",
-			again, err, idp.discoveries.Load(), first)
-	}
-	if first.authorizeURL != testIDPAuthorize || len(first.authorizeQuery) != 0 ||
-		first.tokenURL.String() != testIDPToken {
-		t.Fatalf("endpoints = %s %v %v, want %s without query and %s",
-			first.authorizeURL, first.authorizeQuery, first.tokenURL, testIDPAuthorize, testIDPToken)
-	}
-}
-
-func TestFacadeEndpointsBacksOffAfterFailure(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		idp := newFakeIDP(t)
-		doc := idp.doc
-		idp.doc = func() (int, string) { return http.StatusServiceUnavailable, "" }
-		f := testFacade(t, facadeConfig(idp))
-		if up, err := f.endpoints(t.Context()); !reflect.ValueOf(up).IsZero() ||
-			!errorMatches(err, statusError(http.StatusServiceUnavailable)) {
-			t.Fatalf("endpoints on a failed discovery = %+v, %v, want the zero upstream, a 503 answer", up, err)
-		}
-		idp.doc = doc
-		time.Sleep(fetchPause - time.Nanosecond)
-		if up, err := f.endpoints(t.Context()); !reflect.ValueOf(up).IsZero() ||
-			!errors.Is(err, errRetryBackoff) || idp.discoveries.Load() != 1 {
-			t.Fatalf("endpoints during backoff = %+v, %v after %d discoveries, want the zero upstream, "+
-				"errRetryBackoff after 1", up, err, idp.discoveries.Load())
-		}
-		time.Sleep(time.Nanosecond)
-		if _, err := f.endpoints(t.Context()); err != nil || idp.discoveries.Load() != 2 {
-			t.Fatalf("endpoints after backoff = %v after %d discoveries, want nil after 2", err, idp.discoveries.Load())
-		}
-	})
-}
-
-func TestFacadeEndpointsRejectsUnusableMetadata(t *testing.T) {
-	idp := newFakeIDP(t)
-	idp.doc = unusableDoc
-	var logs logCapture
-	cfg := facadeConfig(idp)
-	cfg.ErrorLog = slog.New(&logs)
-	f := testFacade(t, cfg)
-	for range 2 {
-		if up, err := f.endpoints(t.Context()); !reflect.ValueOf(up).IsZero() ||
-			!errors.Is(err, errUpstreamEndpoint) {
-			t.Fatalf("endpoints without token endpoint = %+v, %v, want the zero upstream, errUpstreamEndpoint", up, err)
-		}
-	}
-	if n := idp.discoveries.Load(); n != 1 {
-		t.Fatalf("discoveries = %d, want 1: the metadata stays cached", n)
-	}
-	if !logs.warned("authware: upstream endpoints unusable", errUpstreamEndpoint) {
-		t.Fatalf("logged %+v, want the unusable endpoints warned once", logs.logged())
-	}
-}
-
 // TestFacadeEndpointsRecordsEachMetadataOnce serves the first of two fetched
-// metadata again, as to a caller that held it across the refresh: each metadata
-// keeps the endpoints recorded with it, warned once.
+// metadata within its TTL and again after the second, as to a caller that held it
+// across the refresh: each metadata keeps the endpoints recorded with it, warned once.
 func TestFacadeEndpointsRecordsEachMetadataOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		idp := newFakeIDP(t)
@@ -233,94 +154,68 @@ func TestFacadeEndpointsRecordsEachMetadataOnce(t *testing.T) {
 		cfg.ErrorLog = slog.New(&logs)
 		f := testFacade(t, cfg)
 		_, first := f.endpoints(t.Context())
+		_, again := f.endpoints(t.Context())
 		held := f.idp.metadata.snap.Load().value
 		time.Sleep(wantKeysTTL)
 		_, second := f.endpoints(t.Context())
 		f.idp.metadata.snap.Store(&snapshot[*serverMetadata]{fetched: time.Now(), value: held})
 		up, err := f.endpoints(t.Context())
-		got := logs.logged()
-		warning := func(rec logRecord, cause error) bool {
-			return rec.level == slog.LevelWarn && rec.msg == "authware: upstream endpoints unusable" &&
-				errors.Is(rec.err, cause)
-		}
-		if !reflect.ValueOf(up).IsZero() || !errors.Is(first, errUpstreamEndpoint) || !errors.Is(err, first) ||
-			idp.discoveries.Load() != 2 || len(got) != 2 || !warning(got[0], first) || !warning(got[1], second) {
-			t.Fatalf("endpoints of the first metadata again = %+v, %v after %v and %v, %d discoveries, logged %+v; "+
-				"want the zero upstream and the first errUpstreamEndpoint after 2, one warning each", up, err, first,
-				second, idp.discoveries.Load(), got)
+		if !reflect.ValueOf(up).IsZero() || !errors.Is(first, errUpstreamEndpoint) || !errors.Is(again, first) ||
+			!errors.Is(err, first) || idp.discoveries.Load() != 2 ||
+			!logs.warned("authware: upstream endpoints unusable", first, second) {
+			t.Fatalf("endpoints of the first metadata again = %+v, %v after %v, %v and %v, %d discoveries, logged "+
+				"%+v; want the zero upstream and the first errUpstreamEndpoint after 2, one warning each", up, err,
+				first, again, second, idp.discoveries.Load(), logs.logged())
 		}
 	})
 }
 
-// TestFacadeEndpointsFollowIssuer moves the token endpoint upstream: the
-// facade keeps the cached one within the TTL and relays to the new one after.
+// TestFacadeEndpointsFollowIssuer moves the token endpoint upstream: the facade keeps
+// the very endpoints it derived within the TTL, and while the fetch after it fails, and
+// relays to the new ones then.
 func TestFacadeEndpointsFollowIssuer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		idp := newFakeIDP(t)
 		f := testFacade(t, facadeConfig(idp))
 		start := time.Now()
-		if _, err := f.endpoints(t.Context()); err != nil {
+		first, err := f.endpoints(t.Context())
+		if err != nil {
 			t.Fatalf("endpoints = %v, want nil", err)
 		}
-		moved := testIDPToken + "2"
-		idp.doc = func() (int, string) {
-			return http.StatusOK, `{"issuer":"` + testIDPIssuer + `","authorization_endpoint":"` + testIDPAuthorize +
-				`","token_endpoint":"` + moved + `"}`
-		}
+		const moved = testIDPToken + "2"
 		for _, step := range []struct {
-			at   time.Duration
-			want string
+			at     time.Duration
+			status int
+			want   string
 		}{
-			{wantKeysTTL - time.Nanosecond, testIDPToken},
-			{wantKeysTTL, moved},
+			{wantKeysTTL - time.Nanosecond, http.StatusOK, testIDPToken},
+			{wantKeysTTL, http.StatusBadGateway, testIDPToken},
+			{wantKeysTTL + fetchPause, http.StatusOK, moved},
 		} {
 			time.Sleep(time.Until(start.Add(step.at)))
+			idp.doc = func() (int, string) {
+				return step.status, `{"issuer":"` + testIDPIssuer + `","authorization_endpoint":"` + testIDPAuthorize +
+					`","token_endpoint":"` + moved + `"}`
+			}
 			up, err := f.endpoints(t.Context())
-			if err != nil || up.tokenURL.String() != step.want {
-				t.Fatalf("endpoints(+%v) = %v, %v, want %s", step.at, up.tokenURL, err, step.want)
+			if err != nil || up.tokenURL.String() != step.want ||
+				(up.tokenURL == first.tokenURL) != (step.want == testIDPToken) {
+				t.Fatalf("endpoints(+%v) = %v, %v, want %s, the one derived first until a fetch succeeds", step.at,
+					up.tokenURL, err, step.want)
 			}
 		}
 	})
 }
 
-func TestFacadeEndpointsSharesDiscovery(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		idp := newFakeIDP(t)
-		doc, release := idp.doc, make(chan struct{})
-		idp.doc = func() (int, string) {
-			<-release
-			return doc()
-		}
-		f := testFacade(t, facadeConfig(idp))
-		var wg sync.WaitGroup
-		errs := make(chan error, callers)
-		for range callers {
-			wg.Go(func() {
-				_, err := f.endpoints(t.Context())
-				errs <- err
-			})
-		}
-		synctest.Wait()
-		if n := idp.discoveries.Load(); n != 1 {
-			t.Fatalf("discoveries in flight = %d, want 1", n)
-		}
-		close(release)
-		wg.Wait()
-		close(errs)
-		for err := range errs {
-			if err != nil {
-				t.Fatalf("shared endpoints error = %v, want nil", err)
-			}
-		}
-	})
-}
-
-// TestFacadeEndpointsWarnsOnce has many callers ask at once for unusable endpoints
-// while every warning is held: the endpoints are warned once.
+// TestFacadeEndpointsWarnsOnce has many callers ask at once for unusable endpoints,
+// while their fetch and then every warning are held: both come once.
 func TestFacadeEndpointsWarnsOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		idp := newFakeIDP(t)
-		idp.doc = unusableDoc
+		idp, answer := newFakeIDP(t), make(chan struct{})
+		idp.doc = func() (int, string) {
+			<-answer
+			return unusableDoc()
+		}
 		logs := &logCapture{hold: make(chan struct{})}
 		cfg := facadeConfig(idp)
 		cfg.ErrorLog = slog.New(logs)
@@ -334,11 +229,14 @@ func TestFacadeEndpointsWarnsOnce(t *testing.T) {
 				}
 			})
 		}
-		synctest.Wait()
-		close(logs.hold)
+		for _, held := range []chan struct{}{answer, logs.hold} {
+			synctest.Wait()
+			close(held)
+		}
 		wg.Wait()
-		if !logs.warned("authware: upstream endpoints unusable", errUpstreamEndpoint) {
-			t.Fatalf("logged %+v, want the unusable endpoints warned once", logs.logged())
+		if !logs.warned("authware: upstream endpoints unusable", errUpstreamEndpoint) || idp.discoveries.Load() != 1 {
+			t.Fatalf("logged %+v after %d discoveries, want the unusable endpoints warned once after 1", logs.logged(),
+				idp.discoveries.Load())
 		}
 	})
 }
@@ -369,8 +267,25 @@ func TestFacadeRecordWarnsOnce(t *testing.T) {
 	}
 }
 
-// TestFacadeEndpointsTimesOut stalls both discovery documents: the shared
-// fetch as a whole ends after FetchTimeout, not after one timeout per document.
+// TestFacadeRecordUsable returns the endpoints to the caller that records them and to
+// one that finds them recorded.
+func TestFacadeRecordUsable(t *testing.T) {
+	f := testFacade(t, facadeConfig(newFakeIDP(t)))
+	md, err := f.idp.metadata.get(t.Context(), time.Now())
+	if err != nil {
+		t.Fatalf("metadata error = %v, want nil", err)
+	}
+	for range 2 {
+		if up, err := f.record(t.Context(), md); err != nil || up.authorizeURL != testIDPAuthorize ||
+			up.tokenURL.String() != testIDPToken {
+			t.Fatalf("record = %+v, %v, want %s and %s", up, err, testIDPAuthorize, testIDPToken)
+		}
+	}
+}
+
+// TestFacadeEndpointsTimesOut stalls both discovery documents: the shared fetch as a
+// whole ends after FetchTimeout, not after one timeout per document, and a pause
+// follows it.
 func TestFacadeEndpointsTimesOut(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := facadeConfig(newFakeIDP(t))
@@ -382,6 +297,9 @@ func TestFacadeEndpointsTimesOut(t *testing.T) {
 			elapsed != wantFetchTimeout {
 			t.Fatalf("endpoints = %+v, %v after %v, want the zero upstream, context.DeadlineExceeded after %v", up, err,
 				elapsed, wantFetchTimeout)
+		}
+		if up, err := f.endpoints(t.Context()); !reflect.ValueOf(up).IsZero() || !errors.Is(err, errRetryBackoff) {
+			t.Fatalf("endpoints in the pause = %+v, %v, want the zero upstream, errRetryBackoff", up, err)
 		}
 	})
 }
@@ -403,114 +321,108 @@ func BenchmarkFacadeEndpoints(b *testing.B) {
 	}
 }
 
-// metadataDocument renders the metadata the facade serves for issuerURL.
-func metadataDocument(issuerURL string) string {
+// metadataDocument renders the metadata the facade serves for issuerURL, with the JSON
+// strings of the scopes it supports.
+func metadataDocument(issuerURL, scopes string) string {
 	return fmt.Sprintf(`{"issuer":%[1]q,"authorization_endpoint":"%[1]s/authorize",`+
 		`"token_endpoint":"%[1]s/token","registration_endpoint":"%[1]s/register",`+
-		`"scopes_supported":["memory","offline_access"],"response_types_supported":["code"],`+
+		`"scopes_supported":[%[2]s],"response_types_supported":["code"],`+
 		`"grant_types_supported":["authorization_code","refresh_token"],`+
-		`"token_endpoint_auth_methods_supported":["none"],"code_challenge_methods_supported":["S256"]}`, issuerURL)
+		`"token_endpoint_auth_methods_supported":["none"],"code_challenge_methods_supported":["S256"]}`, issuerURL,
+		scopes)
 }
 
-// TestFacadeServeMetadata checks the document, its caching, and that its
-// issuer is the authorization server the resource metadata names.
+// TestFacadeServeMetadata checks the document, its caching, and that its issuer is the
+// authorization server the resource metadata names, beside the required scopes alone,
+// neither asking the upstream one.
 func TestFacadeServeMetadata(t *testing.T) {
-	const host = "http://mcp.example.com"
+	const host, both = "http://mcp.example.com", `"memory","offline_access"`
 	tests := []struct {
 		name      string
 		configure func(*OAuthConfig)
 		request   func(*http.Request)
 		issuerURL string
+		scopes    string
 		public    bool
 	}{
-		{"request", func(*OAuthConfig) {}, func(*http.Request) {}, host, false},
-		{"untrusted proto", func(*OAuthConfig) {},
-			func(r *http.Request) { r.Header.Set("X-Forwarded-Proto", "https") }, host, false},
+		{"untrusted proto", func(o *OAuthConfig) {
+			o.Facade, o.RequiredScopes = FacadeConfig{ClientID: testFacadeClient}, nil
+		}, func(r *http.Request) { r.Header.Set("X-Forwarded-Proto", "https") }, host, `"offline_access"`, false},
 		{"trusted proto", func(o *OAuthConfig) { o.TrustForwardedProto = true },
-			func(r *http.Request) { r.Header.Set("X-Forwarded-Proto", "HTTPS, http") }, testMCPOrigin, false},
-		{"tls", func(*OAuthConfig) {}, func(r *http.Request) { r.TLS = &tls.ConnectionState{} }, testMCPOrigin, false},
+			func(r *http.Request) { r.Header.Set("X-Forwarded-Proto", "HTTPS, http") }, testMCPOrigin, both, false},
 		{"public URL", func(o *OAuthConfig) { o.PublicURL = testPublicURL }, func(*http.Request) {}, testPublicURL,
-			true},
+			both, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := facadeConfig(newFakeIDP(t))
+			idp := newFakeIDP(t)
+			cfg := facadeConfig(idp)
 			tc.configure(&cfg.OAuth)
-			mux := facadeMux(t, cfg)
+			mux, want := facadeMux(t, cfg), metadataDocument(tc.issuerURL, tc.scopes)
 			r := newReq(t, http.MethodGet, host+testServerMetadata, http.NoBody)
 			tc.request(r)
 			w := serve(mux, r)
 			reference := httptest.NewRecorder()
 			originResolver{public: cfg.OAuth.PublicURL}.writeDocument(reference, nil)
 			hd := w.Header()
-			if w.Code != http.StatusOK || w.Body.String() != metadataDocument(tc.issuerURL) ||
+			if w.Code != http.StatusOK || w.Body.String() != want ||
 				tc.public != (hd.Get("Vary") == "") || !maps.EqualFunc(hd, reference.Header(), slices.Equal) {
-				t.Fatalf("metadata = %d %v %s, want 200 %s with the headers of writeDocument",
-					w.Code, hd, w.Body, metadataDocument(tc.issuerURL))
+				t.Fatalf("metadata = %d %v %s, want 200 %s with the headers of writeDocument", w.Code, hd, w.Body, want)
 			}
 			r = newReq(t, http.MethodGet, host+pathResourceMetadata+"/mcp", http.NoBody)
 			tc.request(r)
 			var prm struct {
 				Servers []string `json:"authorization_servers"`
+				Scopes  []string `json:"scopes_supported"`
 			}
 			if err := json.Unmarshal(serve(mux, r).Body.Bytes(), &prm); err != nil ||
-				!slices.Equal(prm.Servers, []string{tc.issuerURL}) {
-				t.Fatalf("resource metadata servers = %v (%v), want [%s]", prm.Servers, err, tc.issuerURL)
+				!slices.Equal(prm.Servers, []string{tc.issuerURL}) || idp.discoveries.Load() != 0 ||
+				!slices.Equal(prm.Scopes, cfg.OAuth.RequiredScopes) {
+				t.Fatalf("resource metadata = %+v (%v) after %d discoveries, want [%s] and %v after none", prm, err,
+					idp.discoveries.Load(), tc.issuerURL, cfg.OAuth.RequiredScopes)
 			}
 		})
 	}
 }
 
-func TestValidRedirectURI(t *testing.T) {
-	for raw, want := range map[string]bool{
-		"https://claude.ai/api/mcp/auth_callback": true,
-		testLoopbackURI:                true,
-		"http://127.0.0.1:8080/cb":     true,
-		"http://[::1]:8080/cb":         true,
-		"https://claude.ai/cb?x=1":     true,
-		"http://claude.ai/cb":          false,
-		"https://claude.ai/cb#":        false,
-		"https://user:pw@claude.ai/cb": false,
-		"/relative":                    false,
-		"cursor://callback":            false,
-		"":                             false,
-	} {
-		if got := validRedirectURI(raw); got != want {
-			t.Errorf("validRedirectURI(%q) = %v, want %v", raw, got, want)
-		}
-	}
-}
-
 func TestFacadeConfigValidate(t *testing.T) {
-	const upstreamProblem = "facade upstream resource"
+	const noID = "facade settings require a facade client ID"
 	tests := []struct {
 		name     string
 		facade   FacadeConfig
 		required []string
 		want     string
 	}{
-		{"prefix without id", FacadeConfig{ScopePrefix: "api://x"}, nil, "facade client ID"},
-		{"secret without id", FacadeConfig{ClientSecret: secret.New("s")}, nil, "facade client ID"},
-		{"resource without id", FacadeConfig{UpstreamResource: testUpstreamRes}, nil, "facade client ID"},
-		{"spaced prefix", FacadeConfig{ClientID: testClientID, ScopePrefix: "api://app https://graph.microsoft.com"},
-			nil, "facade scope prefix"},
+		{"prefix without id", FacadeConfig{ScopePrefix: "api://x"}, []string{"urn:y"}, noID},
+		{"secret without id", FacadeConfig{ClientSecret: secret.New("s")}, nil, noID},
+		{"resource without id", FacadeConfig{UpstreamResource: testUpstreamRes}, nil, noID},
+		{"spaced prefix", FacadeConfig{ClientID: testClientID, ScopePrefix: "api://App https://graph.microsoft.com"},
+			nil, `facade scope prefix "api://App https://graph.microsoft.com" is not a scope token`},
+		{"quoted prefix", FacadeConfig{ClientID: testClientID, ScopePrefix: `api://"app`}, nil,
+			`facade scope prefix "api://\"app" is not a scope token`},
+		{"prefix beyond ASCII", FacadeConfig{ClientID: testClientID, ScopePrefix: "api://\u00e9"}, nil,
+			"facade scope prefix \"api://\u00e9\" is not a scope token"},
+		{"prefix with a break", FacadeConfig{ClientID: testClientID, ScopePrefix: "api://app\n"}, nil,
+			`facade scope prefix "api://app\n" is not a scope token`},
+		{"spaced resource", FacadeConfig{ClientID: testClientID, UpstreamResource: "https://api.example/A "}, nil,
+			`facade upstream resource "https://api.example/A " is not an absolute URI without a fragment`},
+		{"resource after a space", FacadeConfig{ClientID: testClientID, UpstreamResource: " https://api.example"}, nil,
+			`facade upstream resource " https://api.example" is not an absolute URI without a fragment`},
+		{"resource escape", FacadeConfig{ClientID: testClientID, UpstreamResource: "https://api.example/%zz"}, nil,
+			`facade upstream resource "https://api.example/%zz" is not an absolute URI without a fragment`},
 		{"relative resource", FacadeConfig{ClientID: testClientID, UpstreamResource: "not-a-uri"}, nil,
-			upstreamProblem},
-		{"resource fragment", FacadeConfig{ClientID: testClientID, UpstreamResource: "https://api.example/#f"}, nil,
-			upstreamProblem},
-		{"resource space", FacadeConfig{ClientID: testClientID, UpstreamResource: "urn:a b"}, nil, upstreamProblem},
-		{"unparsable resource", FacadeConfig{ClientID: testClientID, UpstreamResource: "https://a b/"}, nil,
-			upstreamProblem},
-		{"foreign scope", FacadeConfig{ClientID: testClientID, ScopePrefix: "api://app"}, []string{testRead, "urn:y"},
-			`scope "urn:y" names a resource outside`},
+			`facade upstream resource "not-a-uri" is not an absolute URI without a fragment`},
+		{"foreign scope", FacadeConfig{ClientID: testClientID, ScopePrefix: "api://app"},
+			[]string{testRead, "API://app/x"},
+			`required scope "API://app/x" names a resource outside the facade scope prefix`},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			p := problems.New(ErrInvalidConfig)
 			tc.facade.validate(p, tc.required)
 			if got := recorded(p); len(got) != 1 || !errors.Is(got[0], ErrInvalidConfig) ||
-				!strings.Contains(got[0].Error(), tc.want) {
-				t.Fatalf("validate = %v, want one problem wrapping ErrInvalidConfig with %q", got, tc.want)
+				got[0].Error() != ErrInvalidConfig.Error()+": "+tc.want {
+				t.Fatalf("validate = %v, want one problem, ErrInvalidConfig: %s", got, tc.want)
 			}
 		})
 	}
@@ -538,9 +450,9 @@ func TestFacadeConfigValidateEveryProblem(t *testing.T) {
 
 func TestResourceURI(t *testing.T) {
 	for s, want := range map[string]bool{
-		testUpstreamRes: true, "urn:example:api": true, "api://app": true,
-		"not-a-uri": false, "/path": false, "https://api.example/#f": false, "https://api.example/#": false,
-		"urn:a b": false, "https://a b/": false, "https://api.example/%zz": false,
+		testUpstreamRes: true, "urn:example:api": true, "http://api.example/?x=1": true,
+		"not-a-uri": false, "https://api.example/#": false, "urn:a b": false,
+		"https://api.example/#f": false, "https://api.example/%zz": false,
 	} {
 		if got := resourceURI(s); got != want {
 			t.Errorf("resourceURI(%q) = %v, want %v", s, got, want)

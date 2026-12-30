@@ -9,6 +9,7 @@ import (
 	"hash"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -48,34 +49,36 @@ func TestMACSum(t *testing.T) {
 			t.Fatalf("Sum #%d = %q, want prefix followed by the HMAC-SHA256 test vector", i, got)
 		}
 	}
-	for _, newHash := range []func() hash.Hash{sha512.New384, sha512.New} {
-		m := New(newHash, []byte("k"))
-		for _, data := range []string{"", "a", "bb"} {
-			got, want := m.Sum(nil, []byte(data)), reference(newHash, []byte("k"), []byte(data))
-			if !bytes.Equal(got, want) {
-				t.Errorf("Sum(%q) = %x, want %x", data, got, want)
-			}
-		}
-	}
 }
 
-// TestMACSumConcurrent sums from many goroutines at once: every sum matches a
-// fresh MAC, so no pooled state is shared by two callers.
+// TestMACSumConcurrent sums with SHA-384 and SHA-512, under a key longer than their
+// blocks, from many goroutines at once: every sum matches a fresh MAC, so no pooled
+// state is shared by two callers. The first state is keyed after a second one.
 func TestMACSumConcurrent(t *testing.T) {
 	t.Parallel()
-	m := New(sha256.New, []byte(testKey))
+	key := bytes.Repeat([]byte(testKey), sha512.BlockSize)
 	var wg sync.WaitGroup
-	for i := range writers {
-		wg.Go(func() {
-			data := []byte(strings.Repeat("d", i))
-			want := reference(sha256.New, []byte(testKey), data)
-			for range 100 {
-				if got := m.Sum(nil, data); !bytes.Equal(got, want) {
-					t.Errorf("Sum = %x, want %x", got, want)
-					return
-				}
+	for _, newHash := range []func() hash.Hash{sha512.New384, sha512.New} {
+		var m *MAC
+		var second atomic.Bool
+		m = New(func() hash.Hash {
+			if second.CompareAndSwap(false, true) {
+				m.Sum(nil, nil)
 			}
-		})
+			return newHash()
+		}, key)
+		for i := range writers {
+			wg.Go(func() {
+				data := []byte(strings.Repeat("d", i))
+				want := reference(newHash, key, data)
+				for range 100 {
+					if got := m.Sum(nil, data); !bytes.Equal(got, want) {
+						t.Errorf("Sum = %x, want %x", got, want)
+						return
+					}
+				}
+			})
+		}
 	}
 	wg.Wait()
 }

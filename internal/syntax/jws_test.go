@@ -5,37 +5,21 @@ import (
 	"testing"
 )
 
-func TestSplitJWS(t *testing.T) {
-	t.Parallel()
-	for in, want := range map[string]JWS{
-		"h.c.s":  {Header: "h", Payload: "c", Signature: "s"},
-		"..":     {},
-		"h..":    {Header: "h"},
-		"a b.!.": {Header: "a b", Payload: "!"},
-	} {
-		if got, ok := SplitJWS(in); !ok || got != want {
-			t.Errorf("SplitJWS(%q) = %+v, %v, want %+v", in, got, ok, want)
-		}
-	}
-	for _, in := range []string{"", "h", "h.p", "h.p.s.x", "...."} {
-		if got, ok := SplitJWS(in); ok || got != (JWS{}) {
-			t.Errorf("SplitJWS(%q) = %+v, %v, want a refusal", in, got, ok)
-		}
-	}
-}
-
 func FuzzSplitJWS(f *testing.F) {
-	for _, s := range []string{"h.p.s", "..", "h.p", "h.p.s.x", ""} {
+	for _, s := range []string{"h.p.s", "..", "h", "h.p", "h.p.s.x", "", "a b.!.", "....", "h.", "h.p.."} {
 		f.Add(s)
 	}
+	for _, end := range []string{"/", "="} {
+		odd := " \x01\xffA" + strings.Repeat("b", 64) + end
+		f.Add(odd + "." + odd + "." + odd)
+	}
 	f.Fuzz(func(t *testing.T, s string) {
-		parts := strings.Split(s, ".")
-		got, ok := SplitJWS(s)
-		if ok != (len(parts) == 3) {
-			t.Fatalf("SplitJWS(%q) ok = %v, want %v for %d parts", s, ok, len(parts) == 3, len(parts))
+		want, valid := JWS{}, false
+		if parts := strings.Split(s, "."); len(parts) == 3 {
+			want, valid = JWS{Header: parts[0], Payload: parts[1], Signature: parts[2]}, true
 		}
-		if ok && got != (JWS{Header: parts[0], Payload: parts[1], Signature: parts[2]}) {
-			t.Fatalf("SplitJWS(%q) = %+v, want %q", s, got, parts)
+		if got, ok := SplitJWS(s); got != want || ok != valid {
+			t.Fatalf("SplitJWS(%q) = %+v, %t; want %+v, %t", s, got, ok, want, valid)
 		}
 	})
 }

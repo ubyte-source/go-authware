@@ -1,6 +1,7 @@
 package cred
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -20,15 +21,18 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 )
 
-// The common names of the key pairs the tests write.
+// The common names of the key pairs the tests write, and the names of their files.
 const (
-	certA = "a"
-	certB = "b"
+	certA    = "a"
+	certB    = "b"
+	certName = "\x01cert.pem "
+	keyName  = "\x01key.pem="
 )
 
 // writeKeyPair writes a fresh self-signed client certificate named cn and
@@ -54,7 +58,7 @@ func writeKeyPair(t *testing.T, dir, cn string) (certFile, keyFile string) {
 	if err != nil {
 		t.Fatalf("MarshalECPrivateKey = %v, want DER", err)
 	}
-	certFile, keyFile = filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	certFile, keyFile = filepath.Join(dir, certName), filepath.Join(dir, keyName)
 	writeFile(t, certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 	writeFile(t, keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}))
 	return certFile, keyFile
@@ -67,6 +71,15 @@ func writeFile(t *testing.T, path string, data []byte) {
 	}
 }
 
+func readFile(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := fs.ReadFile(os.DirFS(filepath.Dir(path)), filepath.Base(path))
+	if err != nil {
+		t.Fatalf("ReadFile(%s) = %v, want its bytes", path, err)
+	}
+	return data
+}
+
 func commonName(t *testing.T, cert *tls.Certificate) string {
 	t.Helper()
 	leaf, err := x509.ParseCertificate(cert.Certificate[0])
@@ -77,29 +90,24 @@ func commonName(t *testing.T, cert *tls.Certificate) string {
 }
 
 func TestLoadClientTLS(t *testing.T) {
-	dir := t.TempDir()
-	certFile, keyFile := writeKeyPair(t, dir, certA)
+	certFile, keyFile := writeKeyPair(t, t.TempDir(), certA)
+	writeFile(t, certFile, bytes.Repeat(readFile(t, certFile), 2)) // a chain of two
 	cfg, err := LoadClientTLS(&ClientTLSConfig{CertFile: certFile, KeyFile: keyFile})
 	if err != nil {
 		t.Fatalf("LoadClientTLS = %v, want a config", err)
 	}
-	if len(cfg.Certificates) != 1 || cfg.RootCAs != nil || cfg.MinVersion != tls.VersionTLS12 ||
-		cfg.GetClientCertificate != nil {
-		t.Fatalf("config = %+v, want the pair, the system roots and TLS 1.2 without reloads", cfg)
-	}
-	cfg, err = LoadClientTLS(&ClientTLSConfig{CertFile: certFile, KeyFile: keyFile, CAFile: certFile})
-	if err != nil || cfg.RootCAs == nil || !cfg.RootCAs.Equal(mustRoots(t, certFile)) {
-		t.Fatalf("with CA: %+v, %v, want the CA file as the only root", cfg, err)
+	if len(cfg.Certificates) != 1 || len(cfg.Certificates[0].Certificate) != 2 || cfg.RootCAs != nil ||
+		cfg.MinVersion != tls.VersionTLS12 || cfg.GetClientCertificate != nil {
+		t.Fatalf("config = %+v, want the pair with its chain, the system roots and TLS 1.2 without reloads", cfg)
 	}
 }
 
 func TestLoadClientTLSCleansCAFile(t *testing.T) {
 	dir := t.TempDir()
 	certFile, keyFile := writeKeyPair(t, dir, certA)
-	data, err := fs.ReadFile(os.DirFS(dir), filepath.Base(certFile))
 	want := x509.NewCertPool()
-	if err != nil || !want.AppendCertsFromPEM(data) {
-		t.Fatalf("ReadFile(%s) = %v, want PEM certificates", certFile, err)
+	if !want.AppendCertsFromPEM(readFile(t, certFile)) {
+		t.Fatalf("AppendCertsFromPEM(%s) = false, want PEM certificates", certFile)
 	}
 	cfg, err := LoadClientTLS(&ClientTLSConfig{CertFile: certFile, KeyFile: keyFile, CAFile: certFile + "/"})
 	if err != nil || cfg.RootCAs == nil || !cfg.RootCAs.Equal(want) {
@@ -107,20 +115,10 @@ func TestLoadClientTLSCleansCAFile(t *testing.T) {
 	}
 	missing := dir + "/./none"
 	_, err = LoadClientTLS(&ClientTLSConfig{CertFile: certFile, KeyFile: keyFile, CAFile: missing})
-	if name := "open " + filepath.Clean(missing) + ":"; !errors.Is(err, fs.ErrNotExist) ||
-		!strings.Contains(err.Error(), name) {
-		t.Fatalf("CAFile %s: %v; want fs.ErrNotExist after %q", missing, err, name)
+	refusal := invalidConfig("read CA file: open " + filepath.Clean(missing) + ": " + syscall.ENOENT.Error())
+	if err == nil || !errors.Is(err, fs.ErrNotExist) || err.Error() != refusal {
+		t.Fatalf("CAFile %s: %v; want fs.ErrNotExist in %s", missing, err, refusal)
 	}
-}
-
-// mustRoots returns the pool of the PEM certificates in file.
-func mustRoots(t *testing.T, file string) *x509.CertPool {
-	t.Helper()
-	pool, err := loadRoots(file)
-	if err != nil {
-		t.Fatalf("loadRoots = %v, want a pool", err)
-	}
-	return pool
 }
 
 func TestClientTLSConfigValidate(t *testing.T) {
@@ -133,32 +131,15 @@ func TestClientTLSConfigValidate(t *testing.T) {
 		t.Fatalf("valid Validate() = %v, want nil", err)
 	}
 	missing := filepath.Join(dir, "none")
-	err := (&ClientTLSConfig{CertFile: missing, KeyFile: keyFile, CAFile: missing, Interval: -time.Second}).Validate()
-	for _, want := range []error{ErrInvalidConfig, ErrInvalidKeyPair, fs.ErrNotExist} {
-		if !errors.Is(err, want) {
-			t.Errorf("Validate() = %v, want %v among the problems", err, want)
+	bad := &ClientTLSConfig{CertFile: missing, KeyFile: keyFile, CAFile: keyFile, Interval: -time.Nanosecond}
+	cfg, err := LoadClientTLS(bad)
+	for _, want := range []error{ErrInvalidKeyPair, fs.ErrNotExist, ErrEmptyCAFile} {
+		if cfg != nil || !errors.Is(err, want) {
+			t.Errorf("LoadClientTLS = %v, %v, want %v among the problems", cfg, err, want)
 		}
 	}
-	if n := strings.Count(err.Error(), "\n"); n != 2 {
-		t.Fatalf("Validate() = %q, want three joined problems", err)
-	}
-}
-
-// TestClientTLSConfigLoadFails returns nothing loaded with the problems, also
-// for a key pair that loads beside a refused setting.
-func TestClientTLSConfigLoadFails(t *testing.T) {
-	dir := t.TempDir()
-	certFile, keyFile := writeKeyPair(t, dir, certA)
-	for _, cfg := range []*ClientTLSConfig{
-		{CertFile: certFile, KeyFile: keyFile, CAFile: filepath.Join(dir, "none")},
-		{CertFile: certFile, KeyFile: keyFile, CAFile: certFile, Interval: -time.Second},
-	} {
-		cert, roots, err := cfg.load()
-		if !errors.Is(err, ErrInvalidConfig) || cert.Certificate != nil || cert.PrivateKey != nil || roots != nil {
-			t.Errorf("load(%+v) = %d certificates, roots %t, %v; want nothing loaded and ErrInvalidConfig", cfg,
-				len(cert.Certificate), roots != nil, err)
-		}
-	}
+	checkProblems(t, err, bad.Validate(), "reload interval is negative",
+		"invalid key pair: open "+missing+": "+syscall.ENOENT.Error(), "CA file holds no certificate")
 }
 
 func TestLoadClientTLSErrors(t *testing.T) {
@@ -173,14 +154,13 @@ func TestLoadClientTLSErrors(t *testing.T) {
 		{"nil config", nil, []error{ErrInvalidConfig}},
 		{"negative interval", &ClientTLSConfig{CertFile: certFile, KeyFile: keyFile, Interval: -time.Second},
 			[]error{ErrInvalidConfig}},
-		{"mismatched key", &ClientTLSConfig{CertFile: certFile, KeyFile: certFile},
+		{"another key", &ClientTLSConfig{CertFile: certFile, KeyFile: certFile},
 			[]error{ErrInvalidKeyPair, ErrInvalidConfig}},
-		{"missing pair", &ClientTLSConfig{CertFile: missing, KeyFile: keyFile},
-			[]error{ErrInvalidKeyPair, ErrInvalidConfig, fs.ErrNotExist}},
 		{"CA without certificates", &ClientTLSConfig{CertFile: certFile, KeyFile: keyFile, CAFile: keyFile},
 			[]error{ErrEmptyCAFile, ErrInvalidConfig}},
 		{"missing CA", &ClientTLSConfig{CertFile: certFile, KeyFile: keyFile, CAFile: missing},
 			[]error{ErrInvalidConfig, fs.ErrNotExist}},
+		{"roots alone", &ClientTLSConfig{CAFile: certFile}, []error{ErrInvalidKeyPair}},
 	} {
 		cfg, err := LoadClientTLS(tc.tlsConfig)
 		for _, want := range tc.want {
@@ -191,89 +171,86 @@ func TestLoadClientTLSErrors(t *testing.T) {
 	}
 }
 
+// TestLoadClientTLSReload serves the pair it loaded for one interval, and the pair of
+// the files, new or the same, from the first handshake after each, to several at once,
+// whatever becomes of the settings it was given.
 func TestLoadClientTLSReload(t *testing.T) {
-	dir := t.TempDir()
-	certFile, keyFile := writeKeyPair(t, dir, certA)
-	cfg, err := LoadClientTLS(&ClientTLSConfig{CertFile: certFile, KeyFile: keyFile, Interval: time.Hour})
-	if err != nil {
-		t.Fatalf("LoadClientTLS = %v, want a config", err)
-	}
-	writeKeyPair(t, dir, certB)
-	cert, err := cfg.GetClientCertificate(&tls.CertificateRequestInfo{})
-	if err != nil || commonName(t, cert) != certA || cfg.Certificates != nil {
-		t.Fatalf("within the interval served %v, %v with %d static pairs, want a alone", cert, err,
-			len(cfg.Certificates))
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const interval = time.Hour + time.Nanosecond
+		dir := t.TempDir()
+		certFile, keyFile := writeKeyPair(t, dir, certA)
+		var logs strings.Builder
+		settings := &ClientTLSConfig{ErrorLog: slog.New(slog.NewTextHandler(&logs, nil)), CertFile: certFile,
+			KeyFile: keyFile, CAFile: certFile, Interval: interval}
+		cfg, err := LoadClientTLS(settings)
+		if err != nil || cfg.Certificates != nil || cfg.RootCAs == nil || cfg.MinVersion != tls.VersionTLS12 {
+			t.Fatalf("LoadClientTLS = %+v, %v, want the roots and TLS 1.2 without a static pair", cfg, err)
+		}
+		*settings = ClientTLSConfig{}
+		for i, tc := range []struct {
+			written, want string
+			wait          time.Duration
+		}{
+			{certB, certA, interval - time.Nanosecond}, {certB, certB, time.Nanosecond},
+			{"c", certB, interval - time.Nanosecond}, {"c", "c", time.Nanosecond}, {"", "c", interval},
+		} {
+			if tc.written != "" {
+				writeKeyPair(t, dir, tc.written)
+			}
+			time.Sleep(tc.wait)
+			atOnce(func() {
+				cert, err := cfg.GetClientCertificate(&tls.CertificateRequestInfo{})
+				if err != nil || commonName(t, cert) != tc.want {
+					t.Errorf("handshake %d served %v, %v, want %s", i, cert, err, tc.want)
+				}
+			})
+			if logs.Len() != 0 {
+				t.Fatalf("handshake %d logged %q, want nothing", i, logs.String())
+			}
+		}
+	})
 }
 
+// TestLoadClientTLSReloadFailure serves the pair before a failed reload for another
+// interval, and logs each failure when it has a log.
 func TestLoadClientTLSReloadFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		const interval = time.Second + time.Nanosecond
 		dir := t.TempDir()
 		certFile, keyFile := writeKeyPair(t, dir, certA)
 		var logs strings.Builder
 		for _, errorLog := range []*slog.Logger{nil, slog.New(slog.NewTextHandler(&logs, nil))} {
 			cfg, err := LoadClientTLS(&ClientTLSConfig{
-				ErrorLog: errorLog, CertFile: certFile, KeyFile: keyFile, Interval: time.Minute,
+				ErrorLog: errorLog, CertFile: certFile, KeyFile: keyFile, Interval: interval,
 			})
 			if err != nil {
 				t.Fatalf("LoadClientTLS = %v, want a config", err)
 			}
 			writeFile(t, keyFile, []byte("garbage"))
-			time.Sleep(time.Minute)
-			if cert, err := cfg.GetClientCertificate(&tls.CertificateRequestInfo{}); err != nil || commonName(t,
-				cert) != certA {
-				t.Fatalf("after a failed reload served %v, %v, want a", cert, err)
-			}
-			writeKeyPair(t, dir, certB)
-			if cert, err := cfg.GetClientCertificate(&tls.CertificateRequestInfo{}); err != nil || commonName(t,
-				cert) != certA {
-				t.Fatalf("within the interval after a failed reload served %v, %v, want a", cert, err)
+			time.Sleep(3 * time.Minute)
+			for wait, want := range []string{certA, certA, certA, certB} {
+				cert, err := cfg.GetClientCertificate(&tls.CertificateRequestInfo{})
+				if err != nil || commonName(t, cert) != want {
+					t.Fatalf("handshake %d from a failed reload on served %v, %v, want %s", wait, cert, err, want)
+				}
+				if wait > 0 {
+					writeKeyPair(t, dir, certB)
+				}
+				time.Sleep([]time.Duration{interval, interval - time.Nanosecond, time.Nanosecond, 0}[wait])
 			}
 			certFile, keyFile = writeKeyPair(t, dir, certA)
 		}
-		if !strings.Contains(logs.String(), `level=WARN msg="cred: key pair reload failed"`) {
-			t.Fatalf("logged %q, want the failed reload warned", logs.String())
+		want := `level=WARN msg="cred: key pair reload failed" error="cred: invalid config: invalid key pair: `
+		if strings.Count(logs.String(), want) != 2 {
+			t.Fatalf("logged %q, want %s for each of two failures", logs.String(), want)
 		}
 	})
 }
 
+// TestNewCertReloader logs nothing without an ErrorLog, not even to the default logger.
 func TestNewCertReloader(t *testing.T) {
-	cert := &tls.Certificate{}
-	var logs strings.Builder
-	for name, tc := range map[string]struct {
-		log     *slog.Logger
-		enabled bool
-	}{"without ErrorLog": {nil, false}, "with ErrorLog": {slog.New(slog.NewTextHandler(&logs, nil)), true}} {
-		cfg := &ClientTLSConfig{ErrorLog: tc.log, CertFile: "c.pem", KeyFile: "k.pem", Interval: time.Hour}
-		before := time.Now()
-		r := newCertReloader(cfg, cert)
-		cur := r.pair.Load()
-		if r.log.Enabled(t.Context(), slog.LevelError) != tc.enabled || r.certFile != cfg.CertFile ||
-			r.keyFile != cfg.KeyFile || r.interval != time.Hour || cur.cert != cert ||
-			cur.due.Before(before.Add(time.Hour)) || cur.due.After(time.Now().Add(time.Hour)) {
-			t.Errorf("%s: newCertReloader = %+v serving %+v, want the files and interval of cfg, logging %t, and cert "+
-				"due an interval from now", name, r, cur, tc.enabled)
-		}
-	}
-}
-
-func TestCertReloaderClientCertificate(t *testing.T) {
-	dir := t.TempDir()
-	certFile, keyFile := writeKeyPair(t, dir, certA)
-	cert, err := loadKeyPair(certFile, keyFile)
-	if err != nil {
-		t.Fatalf("loadKeyPair = %v, want the pair", err)
-	}
-	r := &certReloader{log: slog.New(slog.DiscardHandler), certFile: certFile, keyFile: keyFile, interval: time.Hour}
-	r.pair.Store(&loadedCert{cert: &cert, due: time.Now().Add(-time.Hour)})
-	writeKeyPair(t, dir, certB)
-	info := &tls.CertificateRequestInfo{}
-	if got, err := r.clientCertificate(info); err != nil || commonName(t, got) != certB {
-		t.Fatalf("after the interval served %v, %v, want b", got, err)
-	}
-	writeKeyPair(t, dir, "c")
-	if got, err := r.clientCertificate(info); err != nil || commonName(t, got) != certB {
-		t.Fatalf("within the next interval served %v, %v, want b", got, err)
+	if r := newCertReloader(&ClientTLSConfig{}, nil); r.log.Enabled(t.Context(), slog.LevelError) {
+		t.Fatal("the reloader of a config without an ErrorLog logs, want every record discarded")
 	}
 }
 
@@ -352,20 +329,5 @@ func TestCertReloaderReloadLogsUnderTheContext(t *testing.T) {
 	}
 	if err := conn.Close(); err != nil || logged.Load() != 1 {
 		t.Fatalf("Close = %v after %d warnings under the dial's context, want nil after 1", err, logged.Load())
-	}
-}
-
-func TestCertReloaderReload(t *testing.T) {
-	certFile, keyFile := writeKeyPair(t, t.TempDir(), certB)
-	var logs strings.Builder
-	r := &certReloader{log: slog.New(slog.NewTextHandler(&logs, nil)), certFile: certFile, keyFile: keyFile}
-	if got := r.reload(t.Context()); got == nil || commonName(t, got) != certB || logs.Len() != 0 {
-		t.Fatalf("reload = %v with %q logged, want the pair b and no log", got, logs.String())
-	}
-	writeFile(t, keyFile, []byte("garbage"))
-	if got := r.reload(t.Context()); got != nil ||
-		!strings.Contains(logs.String(),
-			`level=WARN msg="cred: key pair reload failed" error="cred: invalid config: invalid key pair: `) {
-		t.Fatalf("failed reload = %v with %q logged, want nil and a warning", got, logs.String())
 	}
 }

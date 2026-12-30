@@ -27,35 +27,6 @@ func texts(pieces []piece) string {
 	return b.String()
 }
 
-// TestParsePieces finds every reference of a value, and leaves as text a brace that
-// belongs to none.
-func TestParsePieces(t *testing.T) {
-	wants := map[string]string{
-		"{cookies}":                   "<live cookie>",
-		"{cookie:sid}":                "<cookie sid>",
-		"{header:X-Session}":          "<header X-Session>",
-		"{json:data.id}":              "<member data.id>",
-		"Ticket {json:id}":            "Ticket <member id>",
-		"a={cookie:a}; b={cookie:b}.": "a=<cookie a>; b=<cookie b>.",
-		"{cookie:a}{cookie:b}":        "<cookie a><cookie b>",
-		"a}{cookies}":                 "a}<live cookie>",
-		"{cookies}}":                  "<live cookie>}",
-		"{{cookies}}":                 "{<live cookie>}",
-	}
-	for _, text := range []string{
-		"", "plain", "{", "}", "{}", "a}", "{cookies", "{cookies:}", "{cookies:sid}", "{cookie}", "{cookie:}",
-		"{cookie:s d}", "{header}", "{header:X Token}", "{json}", "{json:}", "{json:.a}", "{json:a..b}", "{json:a.}",
-		"{json:{}", "{json:{a}", "{json:a\xff}", "{Cookie:sid}", "{other:sid}",
-	} {
-		wants[text] = text
-	}
-	for value, want := range wants {
-		if got := texts(parsePieces(value)); got != want {
-			t.Errorf("parsePieces(%q) = %q, want %q", value, got, want)
-		}
-	}
-}
-
 func TestSessionHeaders(t *testing.T) {
 	p := problems.New(ErrInvalidConfig)
 	headers := sessionHeaders(p, secrets(map[string]string{
@@ -80,21 +51,21 @@ func TestSessionHeaders(t *testing.T) {
 		values map[string]string
 		want   string
 	}{
-		{"none", nil, "no session header refers to the login's answer"},
 		{"no reference", map[string]string{"X-Key": "k"}, "no session header refers to the login's answer"},
 		{"no name", map[string]string{"": cookie, "Cookie": cookie}, `session header ""` + notSettable},
-		{"spaced name", map[string]string{"X Key": cookie}, `session header "X Key"` + notSettable},
 		{"spaced name and brace", map[string]string{"X Key": "{key}", "Cookie": cookie},
 			`session header "X Key"` + notSettable + newline + prefix + `session header "X Key"` + wrongBrace},
 		{"host", map[string]string{"host": cookie}, `session header "Host"` + notSettable},
-		{"repeated name", map[string]string{"cookie": cookie, "Cookie": cookie},
+		{"repeated name", map[string]string{"cookie": cookie, "Cookie": cookie, "X-Key": cookie},
 			`session header "Cookie" is set twice`},
-		{"brace", map[string]string{"x-key": "{key}", "Cookie": cookie}, `session header "X-Key"` + wrongBrace},
 		{"brace beside a reference", map[string]string{"x-key": "{cookies}}"}, `session header "X-Key"` + wrongBrace},
+		{"brace alone", map[string]string{"x-key": "{k", "x-session": "k}", "Cookie": cookie},
+			`session header "X-Key"` + wrongBrace + newline + prefix + `session header "X-Session"` + wrongBrace},
 		{"brace and line break", map[string]string{"X-Key": "{key}\n{cookies}"},
 			`session header "X-Key"` + wrongBrace + newline + prefix + `session header "X-Key"` + notValue},
 		{"empty value", map[string]string{"x-key": "", "Cookie": cookie}, `session header "X-Key"` + notValue},
 		{"line break", map[string]string{"X-Key": "a\n{cookies}"}, `session header "X-Key"` + notValue},
+		{"leading space", map[string]string{"X-Key": " {cookies}"}, `session header "X-Key"` + notValue},
 	} {
 		p := problems.New(ErrInvalidConfig)
 		sessionHeaders(p, secrets(tc.values))
@@ -104,8 +75,9 @@ func TestSessionHeaders(t *testing.T) {
 	}
 }
 
-// TestHeadersToken sets every session header with the values of the answer, and none
-// when one of them is missing or cannot be a header.
+// TestHeadersToken sets every session header with the values of the answer, the first
+// one of a header named in any case, and none when one of them is missing, empty or
+// cannot be a header.
 func TestHeadersToken(t *testing.T) {
 	headers := func(values map[string]string) []sessionHeader {
 		p := problems.New(ErrInvalidConfig)
@@ -116,9 +88,9 @@ func TestHeadersToken(t *testing.T) {
 		return h
 	}
 	a := answerOf(`{"token":"t1","cut":"a\nb"}`, "sid=s1", "csrf=c1")
-	a.Header.Set("X-Session", "x1")
+	a.Header["X-Session"], a.Header["X-Empty"] = []string{"x1", "x2"}, []string{""}
 	tok, err := headersToken(headers(map[string]string{
-		"Cookie": "{cookies}", "X-Csrf": "{cookie:csrf}", "X-Session": "{header:X-Session}",
+		"Cookie": "{cookies}", "X-Csrf": "{cookie:csrf}", "X-Session": "{header:x-session}",
 		"Authorization": "Token {json:token}", "Referer": "https://api.example/",
 	}), a)
 	if err != nil {
@@ -135,11 +107,12 @@ func TestHeadersToken(t *testing.T) {
 		}
 	}
 	for value, want := range map[string]string{
-		"{cookie:absent}": "the login's answer has no cookie absent",
-		"{json:cut}":      `invalid token response: session header "X-Key" is empty or not a valid header value`,
+		"{cookie:absent}":  "the login's answer has no cookie absent",
+		"{header:X-Empty}": "the login's answer has no header X-Empty",
+		"{json:cut}":       `session header "X-Key" is empty or not a valid header value`,
 	} {
 		tok, err := headersToken(headers(map[string]string{"Cookie": "{cookies}", "X-Key": value}), a)
-		if tok != nil || !errors.Is(err, ErrInvalidTokenResponse) || !strings.Contains(err.Error(), want) {
+		if tok != nil || !errors.Is(err, ErrInvalidTokenResponse) || err.Error() != "invalid token response: "+want {
 			t.Errorf("headersToken(X-Key: %s) = %v, %v, want ErrInvalidTokenResponse: %s", value, tok, err, want)
 		}
 	}
@@ -168,7 +141,12 @@ func TestHeadersTokenSize(t *testing.T) {
 func FuzzParsePieces(f *testing.F) {
 	for _, seed := range []string{
 		"", "plain", "{cookies}", "a={cookie:a}; b", "{header:X}{json:a.b}", "{json:a}}", "{", "{{cookies}}",
-		"<{json:<}", "\xff{cookies}", "{json:a\xff}",
+		"<{json:<}", "\xff{cookies}", "{json:a\xff}", "a}{cookies}", "{cookies", "{}", "a {cookie:a} {cookie:b} b",
+		"{cookies:}{cookies:sid}{Cookie:sid}{other:sid}", "{cookie}{cookie:}{cookie:s d}{header}{header:X Token}",
+		"{json}{json:}{json:.a}{json:a..b}{json:a.}{json:{a}", "{cookie:a.b}{cookie:a:b}{header:}{header:X_Y}",
+		"{Header:X}{Json:a}{json:a b}", oddText + "/{cookies}" + oddText + "/", oddText + "={cookies}" + oddText + "=",
+		"{" + oddText + "/", "{" + oddText + "=", "{cookiesx}{xcookies}{cookie}{cookiex:a}{xcookie:a}{cook:a}",
+		"{headerx:a}{xheader:a}{head:a}{jsonx:a}{xjson:a}{js:a}{json:a:b}",
 	} {
 		f.Add(seed)
 	}

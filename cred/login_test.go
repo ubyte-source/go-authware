@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -35,19 +37,18 @@ func TestLoginConfigValidate(t *testing.T) {
 		edit func(c *LoginConfig)
 		want string
 	}{
-		{"plain URL", func(c *LoginConfig) { c.URL = "http://api.example/login" },
-			`insecure token URL: scheme "http" to host "api.example"`},
 		{"no URL", func(c *LoginConfig) { c.URL = "" }, "insecure token URL: missing host"},
-		{"login header name", func(c *LoginConfig) { c.Headers = secrets(map[string]string{"X Key": "k"}) },
-			`login header "X Key" is not a header name a request can set`},
+		{"userinfo", func(c *LoginConfig) { c.URL = "https://u:p@api.example" },
+			"insecure token URL: userinfo not allowed"},
 		{"login header net/http sets", func(c *LoginConfig) {
 			c.Headers = secrets(map[string]string{"content-length": "1"})
 		}, `login header "Content-Length" is not a header name a request can set`},
-		{"login header value", func(c *LoginConfig) { c.Headers = secrets(map[string]string{"x-key": ""}) },
-			`login header "X-Key" is empty or not a valid header value`},
-		{"login header twice", func(c *LoginConfig) { c.Headers = secrets(map[string]string{"x-k": "a", "X-K": "\n"}) },
-			`login header "X-K" is set twice` + newline +
-				`cred: invalid config: login header "X-K" is empty or not a valid header value`},
+		{"login headers", func(c *LoginConfig) {
+			c.Headers = secrets(map[string]string{"X-K": "\n", "x-k": "", "z k": "v"})
+		}, `login header "X-K" is set twice` + newline +
+			`cred: invalid config: login header "z k" is not a header name a request can set` + newline +
+			`cred: invalid config: login header "X-K" is empty or not a valid header value` + newline +
+			`cred: invalid config: login header "X-K" is empty or not a valid header value`},
 		{"login host", func(c *LoginConfig) { c.Headers = secrets(map[string]string{"host": "https://api.example"}) },
 			`login header "Host" is empty or not a valid header value`},
 		{"body of no type", func(c *LoginConfig) {
@@ -58,8 +59,9 @@ func TestLoginConfigValidate(t *testing.T) {
 			"no session header refers to the login's answer"},
 		{"member path", func(c *LoginConfig) { c.TenantMember = "params." },
 			`tenant member "params." is not member names joined by dots`},
-		{"member path in braces", func(c *LoginConfig) { c.TenantMember = "{json:site}" },
-			`tenant member "{json:site}" is not member names joined by dots`},
+		{"braces", func(c *LoginConfig) { c.TenantMember, c.TenantEcho = "json:site}", "{site" },
+			`tenant member "json:site}" is not member names joined by dots` + newline +
+				`cred: invalid config: tenant echo "{site" is not member names joined by dots`},
 		{"echo alone", func(c *LoginConfig) { c.TenantMember, c.TenantEcho = "", "site" },
 			"tenant echo without a tenant member"},
 		{"echo path alone", func(c *LoginConfig) { c.TenantMember, c.TenantEcho = "", "." },
@@ -82,14 +84,14 @@ func TestLoginConfigValidate(t *testing.T) {
 // value of a header, and matches an insecure URL.
 func TestLoginConfigValidateJoined(t *testing.T) {
 	c := &LoginConfig{
-		URL: "http://api.example", Headers: secrets(map[string]string{"X-Key": "s3cr3t\n"}), Body: secret.New("s3cr3t"),
-		Username: "s3cr3t", Password: secret.New("s3cr3t\n"),
+		URL: "http://169.254.169.254", Headers: secrets(map[string]string{"X-Key": "s3cr3t\n"}),
+		Body: secret.New("s3cr3t"), Username: "s3cr3t", Password: secret.New("s3cr3t\n"),
 		SessionHeaders: secrets(map[string]string{"X-Key": "{s3cr3t}"}), TenantMember: "site", TenantEcho: ".",
 		Timeout: -time.Second, Lifetime: -time.Second,
 	}
 	const problems = 12
 	err := c.Validate()
-	if !errors.Is(err, ErrInsecureTokenURL) || strings.Count(err.Error(), newline) != problems-1 ||
+	if !errors.Is(err, ErrInsecureTokenURL) || !eachInvalid(err) || strings.Count(err.Error(), newline) != problems-1 ||
 		strings.Contains(err.Error(), "s3cr3t") {
 		t.Fatalf("Validate() = %v, want %d joined problems without a secret", err, problems)
 	}
@@ -104,12 +106,14 @@ func TestLoginConfigEndpoint(t *testing.T) {
 	}
 	base := &http.Client{Timeout: time.Minute, Jar: jar}
 	for timeout, want := range map[time.Duration]time.Duration{0: wantTimeout, customTimeout: customTimeout} {
-		cfg := loginConfig(nil)
-		cfg.HTTPClient, cfg.Timeout = base, timeout
-		client := mustLogin(t, cfg).client
-		if client.Timeout != want || !guarded(client) || client.Jar != nil || base.Jar != jar || guarded(base) {
-			t.Fatalf("endpoint(Timeout %v) logs in through %+v, a copy of %+v; want one without a jar that refuses"+
-				" redirects, within %v", timeout, client, base, want)
+		for _, given := range []*http.Client{nil, base} {
+			cfg := loginConfig(nil)
+			cfg.HTTPClient, cfg.Timeout = given, timeout
+			client := mustLogin(t, cfg).client
+			if client.Timeout != want || !guarded(client) || client.Jar != nil || base.Jar != jar || guarded(base) {
+				t.Fatalf("endpoint(Timeout %v) logs in through %+v, a copy of %+v; want one without a jar that"+
+					" refuses redirects, within %v", timeout, client, given, want)
+			}
 		}
 	}
 }
@@ -120,25 +124,64 @@ func TestNewLogin(t *testing.T) {
 			t.Errorf("NewLogin(%s) = %v, %v, want ErrInvalidConfig", name, s, err)
 		}
 	}
-	srv := &loginServer{}
-	s := loginSigner(t, loginConfig(srv))
-	for _, tc := range []struct{ tenant, want string }{
-		{"", "sid=-1"}, {"alpha", "sid=alpha-2"}, {"beta", "sid=beta-3"}, {"alpha", "sid=alpha-2"}, {"", "sid=-1"},
-	} {
-		if got, err := sessionOf(t, s, tc.tenant); err != nil || got != tc.want {
-			t.Fatalf("session of %q = %q, %v, want %q", tc.tenant, got, err, tc.want)
-		}
-	}
-	if got := srv.seen(); got != "- alpha beta" {
-		t.Fatalf("logins = %s, want one for each tenant", got)
+	if a := mustSessions(t, loginConfig(nil)).account; a.log.Enabled(t.Context(), slog.LevelError) {
+		t.Errorf("log of a login without ErrorLog = %v, want one that discards", a.log.Handler())
 	}
 }
 
-// TestNewLoginErrorLog logs, at warn level with its tenant, each login that failed, the
-// one that checks the credentials after another included, and neither one that opens
-// nor the requests that wait after the failure.
+// TestNewLoginTenants keeps one session for each tenant, however near their names, and
+// tells whether a refused tenant is refused alone by a login to the last that opened.
+func TestNewLoginTenants(t *testing.T) {
+	srv := &loginServer{}
+	s := loginSigner(t, loginConfig(srv))
+	tenants := append(near(testTenant), testTenant, testTenant+"\x01", "")
+	for range 2 {
+		for i, name := range tenants {
+			want := "sid=" + url.QueryEscape(name) + "-" + strconv.Itoa(i+1)
+			if got, err := sessionOf(t, s, name); err != nil || got != want {
+				t.Fatalf("session of %q = %q, %v, want %q", name, got, err, want)
+			}
+		}
+	}
+	if got := len(srv.asked); got != len(tenants) {
+		t.Fatalf("logins = %d, want one for each of %d tenants", got, len(tenants))
+	}
+	srv.status = failingOnly(http.StatusUnauthorized, "typo", "wrong")
+	for refused, last := range map[string]string{"typo": " " + testTenant + "\x01/", "wrong": testTenant + "\x01="} {
+		if _, err := sessionOf(t, s, last); err != nil {
+			t.Fatalf("session of %q = %v, want nil", last, err)
+		}
+		_, err := sessionOf(t, s, refused)
+		if checked := srv.asked[len(srv.asked)-1]; !errors.Is(err, ErrInvalidTenant) || checked != last {
+			t.Errorf("session of %s = %v after a login to %q, want it refused alone after one to %q", refused, err,
+				checked, last)
+		}
+	}
+}
+
+// openingOnce opens the first session and answers every login after it with status.
+func openingOnce(status int) func(tenant string) int {
+	opened := false
+	return func(string) int {
+		if opened {
+			return status
+		}
+		opened = true
+		return http.StatusOK
+	}
+}
+
+// TestNewLoginErrorLog logs, at warn level with its tenant and its own failure, each
+// login that failed, the one that checks the credentials after another included, and
+// neither one that opens nor the requests and the tenants that wait after a failure.
 func TestNewLoginErrorLog(t *testing.T) {
 	const failed = `level=WARN msg="cred: login failed" `
+	refusing := func(tenant string) int {
+		if tenant == "" {
+			return http.StatusUnauthorized
+		}
+		return http.StatusForbidden
+	}
 	for name, tc := range map[string]struct {
 		status  func(tenant string) int
 		refused int
@@ -146,10 +189,14 @@ func TestNewLoginErrorLog(t *testing.T) {
 	}{
 		"open": {answering(http.StatusOK), 0, nil},
 		"outage": {answering(http.StatusBadGateway), http.StatusBadGateway,
-			[]string{failed + `tenant=alpha error="oauth2: status 502"`}},
-		"refused": {answering(http.StatusForbidden), http.StatusForbidden,
+			[]string{failed + `tenant=alpha error="oauth2: status 502"`,
+				failed + `tenant=beta error="oauth2: status 502"`, failed + `tenant=gamma error="oauth2: status 502"`}},
+		"refused": {refusing, http.StatusForbidden,
 			[]string{failed + `tenant=alpha error="oauth2: status 403"`,
-				failed + `tenant="" error="oauth2: status 403"`}},
+				failed + `tenant="" error="oauth2: status 401"`, failed + `tenant=beta error="oauth2: status 403"`}},
+		"refused after one": {openingOnce(http.StatusForbidden), 0,
+			[]string{failed + `tenant=beta error="oauth2: status 403"`,
+				failed + `tenant=alpha error="oauth2: status 403"`}},
 		"refused alone": {failingOnly(http.StatusUnauthorized, "alpha"), http.StatusUnauthorized, []string{failed +
 			`tenant=alpha error="cred: invalid tenant: the server refuses it alone: oauth2: status 401"`}},
 	} {
@@ -158,8 +205,8 @@ func TestNewLoginErrorLog(t *testing.T) {
 			cfg := loginConfig(&loginServer{status: tc.status})
 			cfg.ErrorLog = slog.New(slog.NewTextHandler(&logs, nil))
 			s := loginSigner(t, cfg)
-			for range 2 {
-				if _, err := sessionOf(t, s, "alpha"); statusOf(err) != tc.refused {
+			for _, tenant := range []string{"alpha", "alpha", "beta", "gamma"} {
+				if _, err := sessionOf(t, s, tenant); tenant == "alpha" && statusOf(err) != tc.refused {
 					t.Fatalf("%s: session of alpha = %v, want the status %d", name, err, tc.refused)
 				}
 			}

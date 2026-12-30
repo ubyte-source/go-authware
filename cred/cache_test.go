@@ -7,11 +7,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/http/httptest"
-	"slices"
+	"reflect"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -20,38 +18,23 @@ import (
 	"github.com/ubyte-source/go-authware/v2/secret"
 )
 
-// seq2 is the second token of a sequence.
-const seq2 = "t2"
-
-// The defaults of NewCachedSource, an instant, the concurrent callers of the
-// race tests and the source calls after a retry, another and a recovery.
+// The default skew of NewCachedSource and the source calls after a retry, another and
+// a recovery.
 const (
 	wantSkew     = 30 * time.Second
-	racers       = 64
 	retried      = 3
 	retriedAgain = 4
 	recovered    = 5
 )
 
-// newCache returns a CachedSource of a sequence whose tokens live ttl.
-func newCache(t *testing.T, ttl time.Duration, opts ...CacheOption) (*CachedSource, *sequence) {
-	t.Helper()
-	src := &sequence{ttl: ttl}
-	c, err := NewCachedSource(src, opts...)
-	if err != nil {
-		t.Fatalf(wantCache, err)
-	}
-	return c, src
-}
-
-// TestNewCachedSource reports every problem at once, as README states of the
-// New* constructors: the nil source and each negative option.
+// TestNewCachedSource reports every problem at once: the nil source and each negative
+// option, a nil one skipped.
 func TestNewCachedSource(t *testing.T) {
 	_, err := NewCachedSource(nil)
 	if !errors.Is(err, ErrInvalidConfig) || err.Error() != "cred: invalid config: nil token source" {
 		t.Fatalf("NewCachedSource(nil) err = %v, want ErrInvalidConfig naming the nil source", err)
 	}
-	_, err = NewCachedSource(&sequence{}, WithSkew(-time.Second), WithTimeout(-time.Second))
+	_, err = NewCachedSource(&sequence{}, WithSkew(-time.Second), nil, WithTimeout(-time.Second))
 	if !errors.Is(err, ErrInvalidConfig) || err.Error() != "cred: invalid config: skew is negative\n"+
 		"cred: invalid config: timeout is negative" {
 		t.Fatalf("err = %v, want two joined ErrInvalidConfig", err)
@@ -59,16 +42,7 @@ func TestNewCachedSource(t *testing.T) {
 	_, err = NewCachedSource(nil, WithSkew(-time.Second), WithTimeout(-time.Second))
 	if !errors.Is(err, ErrInvalidConfig) || err.Error() != "cred: invalid config: nil token source\n"+
 		"cred: invalid config: skew is negative\ncred: invalid config: timeout is negative" {
-		t.Fatalf("NewCachedSource(nil, negative skew and timeout) err = %v; README: \"report every problem at "+
-			"once\": want the nil source and both options joined", err)
-	}
-}
-
-// TestNewCachedSourceNilOption skips a nil option and applies the others.
-func TestNewCachedSourceNilOption(t *testing.T) {
-	c, err := NewCachedSource(&sequence{}, nil, WithSkew(time.Minute), nil)
-	if err != nil || c.settings.skew != time.Minute {
-		t.Fatalf("NewCachedSource(nil, WithSkew(1m), nil) = %+v, %v; want a 1m skew", c, err)
+		t.Fatalf("NewCachedSource(nil, negative skew and timeout) err = %v, want the nil source and both joined", err)
 	}
 }
 
@@ -81,46 +55,46 @@ func TestNewCachedSourceDefaults(t *testing.T) {
 		got.log.Enabled(t.Context(), slog.LevelError) {
 		t.Fatalf("defaults = %+v, want skew 30s, timeout 10s and a log that discards", got)
 	}
-	c, err = NewCachedSource(&sequence{}, WithTimeout(time.Second))
-	if err != nil || c.settings.timeout != time.Second {
-		t.Fatalf("WithTimeout(1s) = %+v, %v, want a 1s refresh bound", c, err)
-	}
 }
 
-// TestCachedSourceTokenBackoff fails the refresh of a token due for it: the
-// token is served until it expires, and no refresh starts for 30s after a
-// failed one.
+// TestCachedSourceTokenBackoff fails each refresh of a token, by a 401 or an error, due
+// the skew before it expires: the token is served until then, and no refresh starts for
+// 30s after a failed one.
 func TestCachedSourceTokenBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c, src := newCache(t, time.Hour, WithSkew(10*time.Minute))
+		time.Sleep(time.Nanosecond) // the clock of a bubble starts on a whole second
+		const skew = 10*time.Minute + time.Nanosecond
+		c, src := newCache(t, time.Hour, WithSkew(skew))
 		start := time.Now()
 		moveTo := func(d time.Duration) { time.Sleep(time.Until(start.Add(d))) }
 		mustToken(t, c)
-		src.fail(errSource)
-		const due = 50 * time.Minute
+		refused := &OAuth2Error{Status: http.StatusUnauthorized}
+		causes := []error{errSource, refused}
+		const due = time.Hour - skew
 		for i, st := range []struct {
 			at    time.Duration
 			calls int64
 		}{
-			{due, 2}, {due + time.Second, 2}, {due + pause - time.Nanosecond, 2}, {due + pause, retried},
-			{time.Hour - time.Nanosecond, retriedAgain},
+			{due - time.Nanosecond, 1}, {due, 2}, {due + time.Second, 2}, {due + pause - time.Nanosecond, 2},
+			{due + pause, retried}, {time.Hour - time.Nanosecond, retriedAgain},
 		} {
 			moveTo(st.at)
+			src.fail(causes[i%len(causes)])
 			if got := mustToken(t, c); got != seq1 || src.calls.Load() != st.calls {
 				t.Fatalf("step %d: Token = %s after %d calls, want %s after %d", i, got, src.calls.Load(), seq1,
 					st.calls)
 			}
 		}
 		moveTo(time.Hour)
-		if tok, err := c.Token(t.Context()); !errors.Is(err, errRefreshBackoff) || !errors.Is(err, errSource) ||
+		if tok, err := c.Token(t.Context()); !errors.Is(err, errRefreshBackoff) || !errors.Is(err, refused) ||
 			tok != nil || src.calls.Load() != retriedAgain {
-			t.Fatalf("Token(expired, backing off) = %v, %v after %d calls, want errRefreshBackoff wrapping errSource "+
-				"after 4", tok, err, src.calls.Load())
+			t.Fatalf("Token(expired, backing off) = %v, %v after %d calls, want errRefreshBackoff wrapping %v after 4",
+				tok, err, src.calls.Load(), refused)
 		}
 		src.fail(nil)
 		moveTo(time.Hour + pause)
-		if got := mustToken(t, c); got != "t5" || src.calls.Load() != recovered {
-			t.Fatalf("Token(after the backoff) = %s after %d calls, want t5 after 5", got, src.calls.Load())
+		if got := mustToken(t, c) + "," + mustToken(t, c); got != "t5,t5" || src.calls.Load() != recovered {
+			t.Fatalf("two Tokens after the backoff = %s after %d calls, want t5 twice after 5", got, src.calls.Load())
 		}
 	})
 }
@@ -129,35 +103,26 @@ func TestWithErrorLog(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var logs bytes.Buffer
 		c, src := newCache(t, time.Hour, WithErrorLog(slog.New(slog.NewTextHandler(&logs, nil))))
+		src.fail(errSource)
+		_, first := c.Token(t.Context())
+		src.fail(nil)
+		time.Sleep(pause)
 		mustToken(t, c)
 		src.fail(errSource)
 		time.Sleep(time.Hour)
-		for i, want := range []error{errSource, errRefreshBackoff, errRefreshBackoff} {
+		for i, want := range []error{errSource, errRefreshBackoff, errSource} {
 			if _, err := c.Token(t.Context()); !errors.Is(err, want) || !errors.Is(err, errSource) {
 				t.Fatalf("Token %d of an expired token with a failing source = %v, want %v and errSource", i, err,
 					want)
 			}
+			time.Sleep(pause / 2)
 		}
 		const want = `level=WARN msg="cred: token refresh failed" error="test: source failed"`
-		if got := logs.String(); strings.Count(got, want) != 1 || strings.Count(got, "\n") != 1 {
-			t.Fatalf("log = %q, want the one failed refresh warned once", got)
+		got := logs.String()
+		if !errors.Is(first, errSource) || strings.Count(got, want) != 3 || strings.Count(got, "\n") != 3 {
+			t.Fatalf("first Token = %v, log = %q, want each of the three failed refreshes warned once", first, got)
 		}
 	})
-}
-
-// TestWithErrorLogPassesTheContext logs a failed refresh under the context of
-// the call that started it.
-func TestWithErrorLogPassesTheContext(t *testing.T) {
-	var logged atomic.Int32
-	src := &sequence{}
-	c, err := NewCachedSource(src, WithErrorLog(slog.New(markHandler{records: &logged})))
-	if err != nil {
-		t.Fatalf(wantCache, err)
-	}
-	src.fail(errSource)
-	if _, err := c.Token(markedContext(t)); !errors.Is(err, errSource) || logged.Load() != 1 {
-		t.Fatalf("Token = %v with %d records under the caller's context, want errSource and 1", err, logged.Load())
-	}
 }
 
 func TestWithSkewZero(t *testing.T) {
@@ -175,15 +140,22 @@ func TestWithSkewZero(t *testing.T) {
 	})
 }
 
+// TestCachedSourceToken serves the cached token until its skew, also to a caller whose
+// context has ended, and another from then on.
 func TestCachedSourceToken(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Nanosecond) // the clock of a bubble starts on a whole second
 		c, src := newCache(t, time.Hour)
 		if got := mustToken(t, c); got != seq1 {
 			t.Fatalf("first Token = %s, want %s", got, seq1)
 		}
 		time.Sleep(time.Hour - 30*time.Second - time.Nanosecond)
-		if got := mustToken(t, c); got != seq1 {
-			t.Fatalf("Token before the skew = %s, want %s", got, seq1)
+		ended, cancel := context.WithCancel(t.Context())
+		cancel()
+		for _, ctx := range []context.Context{t.Context(), ended} {
+			if tok, err := c.Token(ctx); err != nil || tok.Value.Reveal() != seq1 {
+				t.Fatalf("Token before the skew = %v, %v, want %s", tok, err, seq1)
+			}
 		}
 		time.Sleep(time.Nanosecond)
 		if got := mustToken(t, c); got != seq2 || src.calls.Load() != 2 {
@@ -204,20 +176,9 @@ func TestCachedSourceTokenAllocs(t *testing.T) {
 	})
 }
 
-func TestCachedSourceTokenNoExpiry(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		c, src := newCache(t, 0)
-		mustToken(t, c)
-		time.Sleep(1000 * time.Hour)
-		if got := mustToken(t, c); got != seq1 || src.calls.Load() != 1 {
-			t.Fatalf("Token = %s after %d calls, want %s after 1: no expiry, no refresh", got, src.calls.Load(), seq1)
-		}
-	})
-}
-
 func TestCachedSourceTokenShortLifetime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c, src := newCache(t, 20*time.Second)
+		c, src := newCache(t, 20*time.Second, WithSkew(time.Minute))
 		mustToken(t, c)
 		time.Sleep(9 * time.Second)
 		if got := mustToken(t, c); got != seq1 {
@@ -230,72 +191,9 @@ func TestCachedSourceTokenShortLifetime(t *testing.T) {
 	})
 }
 
-func TestCachedSourceTokenServesUnexpired(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		c, src := newCache(t, time.Minute)
-		mustToken(t, c)
-		src.fail(errSource)
-		time.Sleep(45 * time.Second)
-		if got := mustToken(t, c); got != seq1 {
-			t.Fatalf("Token inside the skew window = %s, want %s", got, seq1)
-		}
-		time.Sleep(16 * time.Second)
-		if _, err := c.Token(t.Context()); !errors.Is(err, errRefreshBackoff) {
-			t.Fatalf("after expiry, backing off, err = %v, want errRefreshBackoff", err)
-		}
-		time.Sleep(pause)
-		if _, err := c.Token(t.Context()); !errors.Is(err, errSource) {
-			t.Fatalf("after expiry and the backoff err = %v, want errSource", err)
-		}
-	})
-}
-
-// TestCachedSourceTokenSlowFailedRefresh fails, 10s after it starts, the
-// refresh of a token with 5s left: the token expired meanwhile, so Token fails.
-func TestCachedSourceTokenSlowFailedRefresh(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var calls atomic.Int64
-		src := TokenSourceFunc(func(context.Context) (*Token, error) {
-			if calls.Add(1) == 1 {
-				return &Token{Value: secret.New(seq1), Expires: time.Now().Add(time.Minute)}, nil
-			}
-			time.Sleep(10 * time.Second)
-			return nil, errSource
-		})
-		c, err := NewCachedSource(src)
-		if err != nil {
-			t.Fatalf(wantCache, err)
-		}
-		mustToken(t, c)
-		time.Sleep(55 * time.Second)
-		if tok, err := c.Token(t.Context()); tok != nil || !errors.Is(err, errSource) {
-			t.Fatalf("Token after a refresh that failed past expiry = %v, %v; want no token and errSource", tok, err)
-		}
-	})
-}
-
-// TestCachedSourceTokenArrivedExpired refuses a token that expires 5s after
-// the refresh starts and arrives 10s after it.
-func TestCachedSourceTokenArrivedExpired(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		src := TokenSourceFunc(func(context.Context) (*Token, error) {
-			tok := &Token{Value: secret.New(seq1), Expires: time.Now().Add(5 * time.Second)}
-			time.Sleep(10 * time.Second)
-			return tok, nil
-		})
-		c, err := NewCachedSource(src)
-		if err != nil {
-			t.Fatalf(wantCache, err)
-		}
-		if tok, err := c.Token(t.Context()); tok != nil || !errors.Is(err, ErrInvalidTokenResponse) {
-			t.Fatalf("Token(expired on arrival) = %v, %v; want no token and ErrInvalidTokenResponse", tok, err)
-		}
-	})
-}
-
-// TestCachedSourceTokenSlowAnswer times from the arrival of a 20s answer: a
-// token living 60s from the request has 40s left, so it is due 20s before
-// expiry, and a failure that arrives at 20s pauses refreshes until 50s.
+// TestCachedSourceTokenSlowAnswer times from the arrival of a 20s answer: a token
+// living 60s from the request has 40s left, so it is due 20s before expiry, and a
+// failure that arrives once it expired serves none and starts its pause then.
 func TestCachedSourceTokenSlowAnswer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const delay = 20 * time.Second
@@ -317,19 +215,17 @@ func TestCachedSourceTokenSlowAnswer(t *testing.T) {
 		start := time.Now()
 		moveTo := func(d time.Duration) { time.Sleep(time.Until(start.Add(d))) }
 		mustToken(t, c)
-		moveTo(2*delay - time.Nanosecond)
-		if got := mustToken(t, c); got != seq1 || calls.Load() != 1 {
-			t.Fatalf("Token 20s before expiry = %s after %d calls, want %s after 1", got, calls.Load(), seq1)
+		for i, at := range []time.Duration{2*delay - time.Nanosecond, 2 * delay} {
+			moveTo(at)
+			if got, want := mustToken(t, c), "t"+strconv.Itoa(i+1); got != want || calls.Load() != int64(i+1) {
+				t.Fatalf("Token at %v = %s after %d calls, want %s after %d", at, got, calls.Load(), want, i+1)
+			}
 		}
-		moveTo(2 * delay)
-		if got := mustToken(t, c); got != seq2 || calls.Load() != 2 {
-			t.Fatalf("Token at 40s = %s after %d calls, want %s after 2", got, calls.Load(), seq2)
-		}
-		c.Invalidate(c.cur.Load().tok)
 		failing.Store(true)
+		moveTo(2*delay + time.Minute - time.Nanosecond)
 		failedAt := time.Now().Add(delay)
-		if _, err := c.Token(t.Context()); !errors.Is(err, errSource) {
-			t.Fatalf("Token(failing) = %v, want errSource", err)
+		if tok, err := c.Token(t.Context()); tok != nil || !errors.Is(err, errSource) {
+			t.Fatalf("Token after a refresh that failed past expiry = %v, %v; want no token and errSource", tok, err)
 		}
 		time.Sleep(time.Until(failedAt.Add(pause - time.Nanosecond)))
 		if _, err := c.Token(t.Context()); !errors.Is(err, errRefreshBackoff) || calls.Load() != retried {
@@ -339,204 +235,147 @@ func TestCachedSourceTokenSlowAnswer(t *testing.T) {
 	})
 }
 
-// TestCachedSourceTokenBackoffWrapsTheFailure fails, while a refresh backs off,
-// with the class of the failure that started the pause: the last one. The failure of
-// a source that signs with a login which waits starts the same pause.
+// checkBackingOff fails t unless c, which backs off, says so and why.
+func checkBackingOff(t *testing.T, c *CachedSource, cause error) {
+	t.Helper()
+	_, err := c.Token(t.Context())
+	if !errors.Is(err, errRefreshBackoff) || !errors.Is(err, cause) ||
+		err.Error() != "cred: token refresh backing off after a failure: "+cause.Error() {
+		t.Errorf("Token(backing off) = %v, want errRefreshBackoff wrapping %v", err, cause)
+	}
+}
+
+// TestCachedSourceTokenBackoffWrapsTheFailure fails each caller for 30s after a refresh
+// did with that failure, stored before the pause it starts and logged, whatever it is,
+// also when a drop paces the drops or the source signs with a login that waits.
 func TestCachedSourceTokenBackoffWrapsTheFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		src := &sequence{}
+		c, src := newCache(t, 0)
+		c.settings.resume = func(cause error, now time.Time) time.Time {
+			if stored := c.failure.Load(); stored == nil || !errors.Is(*stored, cause) {
+				t.Errorf("failure stored when the pause for %v starts = %v, want it", cause, stored)
+			}
+			return resumeAfter(cause, now)
+		}
+		var logged atomic.Int32
+		c.settings.log = slog.New(markHandler{records: &logged})
+		ctx := markedContext(t)
+		c.Invalidate(nextToken(t, c))
+		time.Sleep(time.Second)
+		causes := []error{&OAuth2Error{Status: http.StatusServiceUnavailable}, &heldError{err: errSource},
+			ErrInvalidTokenResponse, ErrNoToken, ErrRotationNotSaved, errRefreshedExpired, context.DeadlineExceeded}
+		for i, cause := range causes {
+			src.fail(cause)
+			_, err := c.Token(ctx)
+			if n := int(logged.Load()); !errors.Is(err, cause) || err.Error() != cause.Error() || n != i+1 {
+				t.Fatalf("Token(failing) = %v with %d failures logged, want %v alone with %d", err, n, cause, i+1)
+			}
+			for _, wait := range []time.Duration{0, pause - time.Nanosecond} {
+				time.Sleep(wait)
+				checkBackingOff(t, c, cause)
+			}
+			time.Sleep(time.Nanosecond)
+		}
+		src.fail(nil)
+		if got := mustToken(t, c) + "," + mustToken(t, c); got != "t9,t9" {
+			t.Fatalf("two Tokens after 7 failures = %s, want t9 twice: no source call while backing off", got)
+		}
+	})
+}
+
+// heldSource yields t1, t2, ... that live a minute, each once release lets it.
+type heldSource struct {
+	release chan struct{}
+	calls   int
+}
+
+func (s *heldSource) Token(ctx context.Context) (*Token, error) {
+	s.calls++
+	value := "t" + strconv.Itoa(s.calls)
+	select {
+	case <-s.release:
+		return &Token{Value: secret.New(value), Expires: time.Now().Add(time.Minute)}, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("test: %w", ctx.Err())
+	}
+}
+
+// fetched is what a Token of a cache returned.
+type fetched struct {
+	tok *Token
+	err error
+}
+
+// joinToken asks c for a token under ctx, and returns once that call waits.
+func joinToken(ctx context.Context, c *CachedSource) <-chan fetched {
+	got := make(chan fetched, 1)
+	go func() {
+		tok, err := c.Token(ctx)
+		got <- fetched{tok, err}
+	}()
+	synctest.Wait()
+	return got
+}
+
+// TestCachedSourceTokenLeaderCancel lets the caller that started a refresh give up: it
+// gets an error, or the token still cached, and the refresh goes on for the others.
+func TestCachedSourceTokenLeaderCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := &heldSource{release: make(chan struct{})}
 		c, err := NewCachedSource(src)
 		if err != nil {
 			t.Fatalf(wantCache, err)
 		}
-		causes := []error{&OAuth2Error{Status: http.StatusServiceUnavailable}, ErrInvalidTokenResponse,
-			&heldError{err: errSource}}
-		for _, cause := range causes {
-			src.fail(cause)
-			if _, err := c.Token(t.Context()); !errors.Is(err, cause) || errors.Is(err, errRefreshBackoff) {
-				t.Fatalf("Token(failing) = %v, want %v alone", err, cause)
+		// refresh has its first caller give up, and returns what that one and the next got.
+		refresh := func(value string) (leader fetched, follower *Token) {
+			ctx, cancel := context.WithCancel(t.Context())
+			first, second := joinToken(ctx, c), joinToken(t.Context(), c)
+			cancel()
+			leader = <-first
+			src.release <- struct{}{}
+			next := <-second
+			if next.err != nil || next.tok.Value.Reveal() != value {
+				t.Fatalf("follower = %v, %v, want %s", next.tok, next.err, value)
 			}
-			_, err := c.Token(t.Context())
-			if !errors.Is(err, errRefreshBackoff) || !errors.Is(err, cause) ||
-				err.Error() != errRefreshBackoff.Error()+": "+cause.Error() {
-				t.Fatalf("Token(backing off) = %v, want errRefreshBackoff wrapping %v", err, cause)
-			}
-			time.Sleep(pause)
+			return leader, next.tok
 		}
-		if n := src.calls.Load(); n != int64(len(causes)) {
-			t.Fatalf("source calls = %d, want %d: none while backing off", n, len(causes))
-		}
-	})
-}
-
-func TestCachedSourceTokenNilToken(t *testing.T) {
-	c, err := NewCachedSource(nilSource{})
-	if err != nil {
-		t.Fatalf(wantCache, err)
-	}
-	if _, err := c.Token(t.Context()); !errors.Is(err, ErrNoToken) {
-		t.Fatalf("Token = %v, want ErrNoToken", err)
-	}
-}
-
-func TestCachedSourceTokenFailedWithToken(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		for _, fail := range []error{errSource, fmt.Errorf("%w: %w", ErrRotationNotSaved, errStore)} {
-			var calls atomic.Int32
-			c, err := NewCachedSource(tokenWithError(&calls, fail))
-			if err != nil {
-				t.Fatalf(wantCache, err)
-			}
-			for range 2 {
-				if tok, terr := c.Token(t.Context()); tok != nil || !errors.Is(terr, fail) {
-					t.Fatalf("source failing with a token = %v, %v, want no token and %v", tok, terr, fail)
-				}
-				time.Sleep(pause)
-			}
-			if calls.Load() != 2 {
-				t.Fatalf("token of a failed call cached: %d calls, want 2", calls.Load())
-			}
-		}
-	})
-}
-
-// TestCachedSourceTokenUnsavedRotation fails two refreshes while the store
-// fails: the second saves the rotation again and exchanges nothing.
-func TestCachedSourceTokenUnsavedRotation(t *testing.T) {
-	idp, api := rotatingServer(t), acceptOnly(t, "Bearer at-2")
-	synctest.Test(t, func(t *testing.T) {
-		st := &fakeStore{initial: firstRT, saved: make(chan string, 8), saveErr: errStore}
-		closing := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
-		c, err := NewCachedSource(newRefresh(t, closing, idp.srv.URL, st))
-		if err != nil {
-			t.Fatalf(wantCache, err)
-		}
-		client := &http.Client{Transport: NewTransport(closing.Transport, AsSigner(c))}
-		for range 2 {
-			err := getStatus(t, client, api.URL, http.StatusNoContent)
-			if !errors.Is(err, ErrCredential) || !errors.Is(err, ErrRotationNotSaved) || !errors.Is(err, errStore) {
-				t.Fatalf("unsaved rotation err = %v, want ErrCredential wrapping ErrRotationNotSaved", err)
-			}
-			time.Sleep(pause)
-		}
-		st.saveErr = nil
-		for range retried {
-			if err := getStatus(t, client, api.URL, http.StatusNoContent); err != nil {
-				t.Fatalf("GET = %v, want 204", err)
-			}
-		}
-		want := []string{rotatedRT, rotatedRT, rotatedRT, "rt-2"}
-		if saved := drained(st.saved); len(idp.requests()) != 2 || !slices.Equal(saved, want) {
-			t.Fatalf("%d exchanges saving %v, want 2 saving rt-1 until it is saved, then rt-2", len(idp.requests()),
-				saved)
-		}
-	})
-}
-
-// acceptOnly answers 204 to requests authorized by auth and 401 otherwise.
-func acceptOnly(t *testing.T, auth string) *httptest.Server {
-	t.Helper()
-	return serve(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get(authorization) != auth {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	})
-}
-
-func TestCachedSourceTokenLeaderCancel(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		release := make(chan struct{})
-		var calls atomic.Int32
-		c, err := NewCachedSource(TokenSourceFunc(func(ctx context.Context) (*Token, error) {
-			calls.Add(1)
-			select {
-			case <-release:
-				return &Token{Value: secret.New("fresh")}, nil
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}))
-		if err != nil {
-			t.Fatalf(wantCache, err)
-		}
-		leaderCtx, cancel := context.WithCancel(t.Context())
-		leaderErr := make(chan error, 1)
-		go func() {
-			_, err := c.Token(leaderCtx)
-			leaderErr <- err
-		}()
-		synctest.Wait()
-		follower := make(chan *Token, 1)
-		go func() {
-			tok, err := c.Token(t.Context())
-			if err != nil {
-				t.Errorf("follower Token = %v, want the refreshed token", err)
-			}
-			follower <- tok
-		}()
-		synctest.Wait()
-		cancel()
-		leader := <-leaderErr
-		close(release)
 		const want = "cred: token refresh: shared call abandoned: context canceled"
-		if !errors.Is(leader, context.Canceled) || leader.Error() != want {
-			t.Errorf("leader err = %v, want %q", leader, want)
+		leader, cached := refresh(seq1)
+		if !errors.Is(leader.err, context.Canceled) || leader.err.Error() != want || leader.tok != nil {
+			t.Errorf("leader = %v, %v, want %q", leader.tok, leader.err, want)
 		}
-		if tok := <-follower; tok == nil || tok.Value.Reveal() != "fresh" || calls.Load() != 1 {
-			t.Errorf("follower got %v after %d calls, want fresh after 1", tok, calls.Load())
-		}
-	})
-}
-
-func TestCachedSourceTokenStampede(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		var calls atomic.Int32
-		c, err := NewCachedSource(TokenSourceFunc(func(context.Context) (*Token, error) {
-			calls.Add(1)
-			time.Sleep(time.Second)
-			return &Token{Value: secret.New("shared")}, nil
-		}))
-		if err != nil {
-			t.Fatalf(wantCache, err)
-		}
-		var wg sync.WaitGroup
-		for range 16 {
-			wg.Go(func() {
-				if tok, err := c.Token(t.Context()); err != nil || tok.Value.Reveal() != "shared" {
-					t.Errorf("Token = %v, %v, want shared", tok, err)
-				}
-			})
-		}
-		wg.Wait()
-		if calls.Load() != 1 {
-			t.Fatalf("upstream calls = %d, want 1", calls.Load())
+		time.Sleep(time.Minute - time.Nanosecond)
+		if leader, _ = refresh(seq2); leader.err != nil || leader.tok != cached || src.calls != 2 {
+			t.Errorf("leader with a token still cached = %v, %v after %d calls, want that token after 2", leader.tok,
+				leader.err, src.calls)
 		}
 	})
 }
 
 func TestCachedSourceTokenTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c, err := NewCachedSource(TokenSourceFunc(func(ctx context.Context) (*Token, error) {
-			<-ctx.Done()
-			return nil, ctx.Err()
-		}), WithTimeout(5*time.Second))
-		if err != nil {
-			t.Fatalf(wantCache, err)
-		}
-		start := time.Now()
-		if _, err := c.Token(t.Context()); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Token = %v, want context.DeadlineExceeded", err)
-		}
-		if waited := time.Since(start); waited != 5*time.Second {
-			t.Fatalf("Token waited %v, want 5s", waited)
+		for _, bound := range []time.Duration{time.Nanosecond, time.Hour + time.Nanosecond} {
+			var logged atomic.Int32
+			c, err := NewCachedSource(TokenSourceFunc(func(ctx context.Context) (*Token, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}), WithTimeout(bound), WithErrorLog(slog.New(markHandler{records: &logged})))
+			if err != nil {
+				t.Fatalf(wantCache, err)
+			}
+			start := time.Now()
+			_, err = c.Token(markedContext(t))
+			if waited := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || waited != bound ||
+				logged.Load() != 1 {
+				t.Errorf("Token = %v after %v with %d records, want context.DeadlineExceeded after %v with one", err,
+					waited, logged.Load(), bound)
+			}
 		}
 	})
 }
 
 func TestCachedSourceInvalidate(t *testing.T) {
-	c, src := newCache(t, 0)
+	c, _ := newCache(t, 0)
 	first := nextToken(t, c)
 	c.Invalidate(nil)
 	c.Invalidate(&Token{Value: secret.New(seq1)})
@@ -547,30 +386,30 @@ func TestCachedSourceInvalidate(t *testing.T) {
 	if got := mustToken(t, c); got != seq2 {
 		t.Fatalf("Token after Invalidate = %s, want %s", got, seq2)
 	}
-	c.Invalidate(first)
-	if got := mustToken(t, c); got != seq2 || src.calls.Load() != 2 {
-		t.Fatalf("Token after a stale Invalidate = %s after %d calls, want %s after 2", got, src.calls.Load(), seq2)
-	}
 }
 
-// TestCachedSourceInvalidatePaced drops the cached token at most once per
-// pause: a second Invalidate within 30s keeps the token, one after it drops it.
+// TestCachedSourceInvalidatePaced drops the cached token at most once per pause: an
+// Invalidate within 30s of the last drop keeps the token, also one refreshed since, and
+// one after them drops it.
 func TestCachedSourceInvalidatePaced(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c, src := newCache(t, 0)
+		const lifetime, refreshed = pause + pause/3, pause - pause/6
+		c, src := newCache(t, lifetime)
 		c.Invalidate(nextToken(t, c))
-		second := nextToken(t, c)
-		time.Sleep(pause - time.Nanosecond)
-		c.Invalidate(second)
-		if got := mustToken(t, c); got != seq2 || src.calls.Load() != 2 {
-			t.Fatalf("Token after an Invalidate within the pause = %s after %d calls, want %s after 2",
-				got, src.calls.Load(), seq2)
+		mustToken(t, c)
+		time.Sleep(refreshed)
+		third := nextToken(t, c)
+		time.Sleep(pause - refreshed - time.Nanosecond)
+		c.Invalidate(third)
+		if got := mustToken(t, c); got != seq3 || src.calls.Load() != retried {
+			t.Fatalf("Token after an Invalidate within the pause = %s after %d calls, want %s after 3",
+				got, src.calls.Load(), seq3)
 		}
 		time.Sleep(time.Nanosecond)
-		c.Invalidate(second)
-		if got := mustToken(t, c); got != seq3 || src.calls.Load() != retried {
-			t.Fatalf("Token after an Invalidate past the pause = %s after %d calls, want %s after 3",
-				got, src.calls.Load(), seq3)
+		c.Invalidate(third)
+		if got := mustToken(t, c); got != "t4" || src.calls.Load() != retriedAgain {
+			t.Fatalf("Token after an Invalidate past the pause = %s after %d calls, want t4 after 4", got,
+				src.calls.Load())
 		}
 	})
 }
@@ -580,41 +419,51 @@ func TestCachedSourceInvalidatePaced(t *testing.T) {
 func TestCachedSourceInvalidateConcurrent(t *testing.T) {
 	c, src := newCache(t, 0)
 	first := nextToken(t, c)
-	var ready, done sync.WaitGroup
-	start := make(chan struct{})
-	for range racers {
-		ready.Add(1)
-		done.Go(func() {
-			ready.Done()
-			<-start
-			c.Invalidate(first)
-			if tok, err := c.Token(t.Context()); err != nil || tok.Value.Reveal() != seq2 {
-				t.Errorf("Token after the invalidation = %v, %v, want %s", tok, err, seq2)
-			}
-		})
-	}
-	ready.Wait()
-	close(start)
-	done.Wait()
+	atOnce(func() {
+		c.Invalidate(first)
+		if tok, err := c.Token(t.Context()); err != nil || tok.Value.Reveal() != seq2 {
+			t.Errorf("Token after the invalidation = %v, %v, want %s", tok, err, seq2)
+		}
+	})
 	if n := src.calls.Load(); n != 2 {
 		t.Fatalf("source calls = %d, want 2: the first token and one refresh", n)
 	}
 }
 
-// TestCachedSourceDrop forces the interleavings of Invalidate: of two calls on
-// one entry the second finds the first's drop and pause, one that saw the entry
-// before a refresh keeps the new one, and a drop is never dropped again.
+// TestCachedSourceTokenFailuresConcurrent has callers refused in short pauses while
+// other refreshes fail, for the race detector: each finds the failure of a refresh.
+func TestCachedSourceTokenFailuresConcurrent(t *testing.T) {
+	c, err := NewCachedSource(tokenWithError(errSource))
+	if err != nil {
+		t.Fatalf("NewCachedSource = %v, want nil", err)
+	}
+	c.settings.resume = func(_ error, now time.Time) time.Time { return now.Add(20 * time.Microsecond) }
+	atOnce(func() {
+		for range 512 {
+			if tok, err := c.Token(t.Context()); tok != nil || !errors.Is(err, errSource) {
+				t.Errorf("Token = %v, %v, want no token and errSource", tok, err)
+			}
+		}
+	})
+}
+
+// TestCachedSourceDrop forces the interleavings of Invalidate: of two calls on an
+// entry, which stays as it is, the second finds the drop and pause of the first, one
+// that saw it before a refresh keeps the new one, and a drop is never dropped again.
 func TestCachedSourceDrop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Nanosecond) // the clock of a bubble starts on a whole second
 		c, src := newCache(t, 0)
 		first := nextToken(t, c)
 		seen, now := c.cur.Load(), time.Now()
+		was := *seen
 		c.drop(seen, first)
 		dropped := c.cur.Load()
 		c.drop(seen, first)
-		if got := c.cur.Load(); got != dropped || got.tok != nil || !got.nextDrop.Equal(now.Add(pause)) {
-			t.Fatalf("second drop of the entry both saw = %+v, want the first drop %+v, its pause ending in 30s",
-				got, dropped)
+		if got := c.cur.Load(); got != dropped || got.tok != nil || !got.nextDrop.Equal(now.Add(pause)) ||
+			*seen != was {
+			t.Fatalf("second drop of the entry %+v both saw = %+v, want the first drop %+v, its pause ending in 30s, "+
+				"and the entry as it was, %+v", seen, got, dropped, was)
 		}
 		time.Sleep(pause)
 		c.drop(dropped, nil)
@@ -632,38 +481,20 @@ func TestCachedSourceDrop(t *testing.T) {
 	})
 }
 
-// TestCachedSourceReplace forces a drop between the entry a refresh saw and
-// its store: the store caches nothing, and once it sees the drop it caches
-// its token with the pause of that drop.
-func TestCachedSourceReplace(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		c, _ := newCache(t, 0)
-		first := nextToken(t, c)
-		seen := c.cur.Load()
-		c.Invalidate(first)
-		dropped := c.cur.Load()
-		e := &entry{tok: &Token{Value: secret.New(seq2)}}
-		if c.replace(seen, e) || c.cur.Load() != dropped {
-			t.Fatalf("replace over the entry seen before a drop cached %+v, want the drop %+v kept", c.cur.Load(),
-				dropped)
-		}
-		if !c.replace(dropped, e) || c.cur.Load() != e || !e.nextDrop.Equal(time.Now().Add(pause)) {
-			t.Fatalf("replace over the drop cached %+v, want %+v with the pause of the drop", c.cur.Load(), e)
-		}
-	})
-}
-
-// TestCachedSourceFetchKeepsAConcurrentDrop drops the token due for refresh
-// while its refresh runs: the new token is cached with the pause of that drop,
-// so an Invalidate of it within 30s keeps it.
+// TestCachedSourceFetchKeepsAConcurrentDrop drops the token due for refresh while its
+// refresh runs: the new token is cached with the pause of that drop, so an Invalidate
+// within 30s keeps it, and a refresh that fails leaves no token to serve.
 func TestCachedSourceFetchKeepsAConcurrentDrop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var c *CachedSource
 		var calls atomic.Int64
 		src := TokenSourceFunc(func(context.Context) (*Token, error) {
 			n := calls.Add(1)
-			if n == 2 {
+			if n > 1 {
 				c.Invalidate(c.cur.Load().tok)
+			}
+			if n > 2 {
+				return nil, errSource
 			}
 			value := secret.New("t" + strconv.FormatInt(n, decimalBase))
 			return &Token{Value: value, Expires: time.Now().Add(time.Hour)}, nil
@@ -684,22 +515,9 @@ func TestCachedSourceFetchKeepsAConcurrentDrop(t *testing.T) {
 			t.Fatalf("Token after an Invalidate within the pause = %s after %d calls, want %s after 2", got,
 				calls.Load(), seq2)
 		}
-	})
-}
-
-// TestEntryFresh judges each entry by the clock: fresh until its refresh
-// instant, or for ever without one; an entry without a token is never fresh.
-func TestEntryFresh(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		now := time.Now()
-		tok := &Token{Value: secret.New(seq1)}
-		for e, want := range map[*entry]bool{
-			{tok: tok}: true, {tok: tok, refreshAt: now.Add(time.Nanosecond)}: true, {tok: tok, refreshAt: now}: false,
-			{tok: tok, refreshAt: now.Add(-time.Second)}: false, {}: false, {refreshAt: now.Add(time.Second)}: false,
-		} {
-			if got := e.fresh(); got != want {
-				t.Errorf("fresh(refresh at %v) = %t, want %t", e.refreshAt, got, want)
-			}
+		time.Sleep(time.Hour - pause)
+		if tok, err := c.Token(t.Context()); tok != nil || !errors.Is(err, errSource) {
+			t.Fatalf("Token after a drop during a refresh that fails = %v, %v, want errSource", tok, err)
 		}
 	})
 }
@@ -713,21 +531,23 @@ func TestCachedSourceFetch(t *testing.T) {
 	}
 }
 
-// TestCachedSourceFetchShares caches a copy of the token of the source with
-// its header value rendered, and leaves the token of the source as it was.
+// TestCachedSourceFetchShares caches a copy of the token of the source with its
+// header value rendered, never due without an expiry, and leaves the token of the
+// source as it was.
 func TestCachedSourceFetchShares(t *testing.T) {
-	own := &Token{Value: secret.New("abc"), Type: dpop}
+	own := &Token{Value: secret.New(testPayload), Type: dpop}
 	c, err := NewCachedSource(TokenSourceFunc(func(context.Context) (*Token, error) { return own, nil }))
 	if err != nil {
 		t.Fatalf(wantCache, err)
 	}
 	tok, err := c.fetch(t.Context())
 	if err != nil {
-		t.Fatalf("fetch = %v, want a cached copy rendering DPoP abc", err)
+		t.Fatalf("fetch = %v, want a cached copy", err)
 	}
-	if tok == own || tok.rendered.Reveal() != dpopABC || !own.rendered.IsZero() || c.cur.Load().tok != tok {
-		t.Fatalf("fetch = %p rendering %q, source token %p rendering %t; want a cached copy rendering DPoP abc",
-			tok, tok.rendered.Reveal(), own, !own.rendered.IsZero())
+	if e := c.cur.Load(); tok == own || tok.rendered.Reveal() != dpopHeader || e.tok != tok || !e.refreshAt.IsZero() ||
+		!reflect.DeepEqual(own, &Token{Value: secret.New(testPayload), Type: dpop}) {
+		t.Fatalf("fetch = %p rendering %q due %v, source token %p %+v; want a cached copy rendering %q, never due, "+
+			"and the source token as it was", tok, tok.rendered.Reveal(), e.refreshAt, own, own, dpopHeader)
 	}
 }
 
@@ -770,33 +590,33 @@ func TestCachedSourceFetchExpired(t *testing.T) {
 	})
 }
 
-// TestUnexpiredToken passes a token that expires after its answer arrives, or
-// never, and returns the instant of arrival; the answer takes 10s.
+// TestUnexpiredToken passes a token that expires after its answer arrives, not one
+// that expires as it does or before, nor none, and returns the instant of arrival; the
+// answer takes 10s.
 func TestUnexpiredToken(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const delay = 10 * time.Second
-		for _, tc := range []struct {
-			lifetime time.Duration
-			ok       bool
-		}{{delay + time.Nanosecond, true}, {0, true}, {delay, false}, {time.Second, false}, {-time.Hour, false}} {
+		for lifetime, want := range map[time.Duration]error{
+			delay + time.Nanosecond: nil, delay: errRefreshedExpired, time.Second: errRefreshedExpired,
+			-time.Hour: errRefreshedExpired,
+		} {
 			start := time.Now()
 			src := TokenSourceFunc(func(context.Context) (*Token, error) {
-				tok := &Token{Value: secret.New(seq1)}
-				if tc.lifetime != 0 {
-					tok.Expires = start.Add(tc.lifetime)
-				}
 				time.Sleep(delay)
-				return tok, nil
+				return &Token{Value: secret.New(seq1), Expires: start.Add(lifetime)}, nil
 			})
 			tok, arrived, err := unexpiredToken(t.Context(), src)
-			ok := err == nil && tok != nil
-			if ok != tc.ok || !ok && !errors.Is(err, errRefreshedExpired) || !arrived.Equal(start.Add(delay)) {
-				t.Errorf("unexpiredToken(living %v, answered in %v) = %v, %v, arrived %v; want accepted %t, else "+
-					"errRefreshedExpired, arrived %v", tc.lifetime, delay, tok, err, arrived.Sub(start), tc.ok, delay)
+			if !errors.Is(err, want) || (tok == nil) != (want != nil) || !arrived.Equal(start.Add(delay)) {
+				t.Errorf("unexpiredToken(living %v, answered in %v) = %v, %v, arrived %v; want %v, arrived %v",
+					lifetime, delay, tok, err, arrived.Sub(start), want, delay)
 			}
 		}
+		const text = "cred: token refresh: invalid token response: token already expired"
+		if errRefreshedExpired.Error() != text {
+			t.Errorf("errRefreshedExpired = %v, want %s", errRefreshedExpired, text)
+		}
 		if tok, _, err := unexpiredToken(t.Context(), nilSource{}); tok != nil || !errors.Is(err, ErrNoToken) {
-			t.Fatalf("unexpiredToken(nil token) = %v, %v, want ErrNoToken", tok, err)
+			t.Errorf("unexpiredToken(no token) = %v, %v, want nil, ErrNoToken", tok, err)
 		}
 	})
 }

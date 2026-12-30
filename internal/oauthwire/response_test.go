@@ -7,65 +7,97 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"unicode/utf8"
 
 	"github.com/ubyte-source/go-jsonfast"
 )
 
+// writeErrorAllocs is what WriteError and its recorder allocate, the buffer back in the
+// pool.
+const writeErrorAllocs = 11
+
+// headerContentType names the type of an answer.
+const headerContentType = "Content-Type"
+
 func TestWriteError(t *testing.T) {
-	t.Parallel()
 	rec := httptest.NewRecorder()
-	WriteError(rec, http.StatusBadRequest, "invalid_request", `bad "redirect_uri"`)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400", rec.Code)
+	WriteError(rec, http.StatusUnauthorized, "invalid_request", `bad "redirect_uri"`)
+	const body = `{"error":"invalid_request","error_description":"bad \"redirect_uri\""}`
+	want := http.Header{headerContentType: {"application/json"}, "Cache-Control": {"no-store"}, "Pragma": {"no-cache"}}
+	if h := sentHeader(t, rec); rec.Code != http.StatusUnauthorized || rec.Body.String() != body ||
+		!reflect.DeepEqual(h, want) {
+		t.Fatalf("WriteError = %d %v %s, want 401 %v %s", rec.Code, h, rec.Body, want, body)
 	}
-	for k, v := range map[string]string{
-		headerContentType: "application/json",
-		"Cache-Control":   "no-store",
-		"Pragma":          "no-cache",
-	} {
-		if got := rec.Header().Get(k); got != v {
-			t.Fatalf("%s = %q, want %q", k, got, v)
-		}
-	}
-	var got map[string]string
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || len(got) != 2 ||
-		got["error"] != "invalid_request" || got["error_description"] != `bad "redirect_uri"` {
-		t.Fatalf("body = %s (%v), want the code and the quoted description", rec.Body, err)
-	}
+	assertAllocs(t, writeErrorAllocs, func() {
+		WriteError(httptest.NewRecorder(), http.StatusBadRequest, "invalid_request", "")
+	})
 }
 
-func TestWriteErrorOmitsEmptyDescription(t *testing.T) {
+// sentHeader returns the header that rec held when its status was written.
+func sentHeader(t *testing.T, rec *httptest.ResponseRecorder) http.Header {
+	t.Helper()
+	sent := rec.Result()
+	if err := sent.Body.Close(); err != nil {
+		t.Errorf("Close = %v, want nil", err)
+	}
+	return sent.Header
+}
+
+// heldWriter runs meanwhile before it keeps the body it is given.
+type heldWriter struct {
+	http.ResponseWriter
+
+	meanwhile func()
+	body      string
+}
+
+func (w *heldWriter) Write(p []byte) (int, error) {
+	w.meanwhile()
+	w.body += string(p)
+	return len(p), nil
+}
+
+// TestWriteErrorOverlapping writes an answer while another is sent: each keeps its
+// code. It repeats as the race detector drops one pooled value in four.
+func TestWriteErrorOverlapping(t *testing.T) {
 	t.Parallel()
-	rec := httptest.NewRecorder()
-	WriteError(rec, http.StatusUnauthorized, "invalid_client", "")
-	if got := rec.Body.String(); got != `{"error":"invalid_client"}` {
-		t.Fatalf("body = %s, want %s", got, `{"error":"invalid_client"}`)
+	for range 8 {
+		inner := httptest.NewRecorder()
+		outer := &heldWriter{ResponseWriter: httptest.NewRecorder()}
+		outer.meanwhile = func() { WriteError(inner, http.StatusBadRequest, "inner", "") }
+		WriteError(outer, http.StatusBadRequest, "outer", "")
+		if got := outer.body + inner.Body.String(); got != `{"error":"outer"}{"error":"inner"}` {
+			t.Fatalf("overlapping answers = %s, want the codes outer and inner", got)
+		}
 	}
 }
 
 func TestWriteJSON(t *testing.T) {
 	t.Parallel()
 	rec := httptest.NewRecorder()
-	WriteJSON(rec, http.StatusCreated, []byte(`{"a":1}`))
-	hd := rec.Header()
-	if rec.Code != http.StatusCreated || rec.Body.String() != `{"a":1}` ||
-		hd.Get(headerContentType) != "application/json" ||
-		hd.Get("Cache-Control") != "no-store" || hd.Get("Pragma") != "" {
-		t.Fatalf("WriteJSON = %d %v %s, want 201 JSON no-store without Pragma", rec.Code, hd, rec.Body)
+	const body = ` {"a":` + oddJSON + `"} `
+	WriteJSON(rec, http.StatusCreated, []byte(body))
+	want := http.Header{headerContentType: {"application/json"}, "Cache-Control": {"no-store"}}
+	if h := sentHeader(t, rec); rec.Code != http.StatusCreated || rec.Body.String() != body ||
+		!reflect.DeepEqual(h, want) {
+		t.Fatalf("WriteJSON = %d %v %s, want 201 JSON no-store without Pragma", rec.Code, h, rec.Body)
 	}
 }
 
 func TestWriteBody(t *testing.T) {
 	t.Parallel()
-	rec := httptest.NewRecorder()
-	rec.Header().Set(headerContentType, "text/plain")
-	WriteBody(rec, http.StatusAccepted, []byte("done"))
-	if rec.Code != http.StatusAccepted || rec.Body.String() != "done" ||
-		rec.Header().Get(headerContentType) != "text/plain" {
-		t.Fatalf("WriteBody = %d %v %q, want 202 done with the headers set before", rec.Code, rec.Header(), rec.Body)
+	for _, body := range []string{oddText, ""} {
+		rec := httptest.NewRecorder()
+		rec.Header().Set(headerContentType, "text/plain")
+		WriteBody(rec, http.StatusAccepted, []byte(body))
+		if h := sentHeader(t, rec); rec.Code != http.StatusAccepted || rec.Body.String() != body ||
+			h.Get(headerContentType) != "text/plain" {
+			t.Fatalf("WriteBody = %d %v %q, want 202 %q with the headers set before", rec.Code, h, rec.Body, body)
+		}
 	}
 }
 
@@ -112,6 +144,7 @@ func FuzzWriteError(f *testing.F) {
 	for _, seed := range [][2]string{
 		{"invalid_request", `bad "redirect_uri"`}, {"invalid_client", ""}, {"", ""}, {"a\xffb", "\xed\xa0\x80"},
 		{"\x00\x1f\x7f", "\u2028\u2029<>&"}, {`\ud800`, "\\"}, {"error", "error_description"},
+		{"", strings.Repeat("d", 1<<10)}, {oddText + "/", oddText + "="}, {oddText + "=", oddText + "/"},
 	} {
 		f.Add(seed[0], seed[1])
 	}

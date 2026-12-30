@@ -7,15 +7,15 @@ import (
 	"testing"
 )
 
-// A realm, the values of a byte and the DEL control byte.
+// The challenge that names testRealm and the DEL control byte.
 const (
-	testRealm  = "r"
-	byteValues = 256
-	del        = 0x7F
+	bearerRealm = `Bearer realm="` + testRealm + `"`
+	del         = 0x7F
 )
 
 func TestChallengeHeader(t *testing.T) {
-	invalid := failure(ErrInvalidCredentials, "invalid bearer token", nil)
+	const detail = "Invalid bearer token, past the 64 bytes that a cut might keep of a text="
+	invalid := failure(ErrInvalidCredentials, detail, errUpstream)
 	missing := failure(ErrMissingCredentials, "no credentials", nil)
 	tests := []struct {
 		name   string
@@ -25,17 +25,17 @@ func TestChallengeHeader(t *testing.T) {
 		want   string
 	}{
 		{"bearer invalid", schemeBearer, invalid, "",
-			`Bearer realm="r", error="invalid_token", error_description="invalid bearer token"`},
+			bearerRealm + `, error="invalid_token", error_description="` + detail + `"`},
 		{"bearer expired", schemeBearer, failure(ErrTokenExpired, "", nil), "",
-			`Bearer realm="r", error="invalid_token", error_description="token expired"`},
+			bearerRealm + `, error="invalid_token", error_description="token expired"`},
 		{"bearer missing", schemeBearer, missing, "https://x/.well-known/oauth-protected-resource",
-			`Bearer realm="r", resource_metadata="https://x/.well-known/oauth-protected-resource"`},
-		{"bearer scope", schemeBearer, insufficientScope([]string{"a", "b"}), "https://m",
-			`Bearer realm="r", error="insufficient_scope", error_description="missing required scope", ` +
-				`scope="a b", resource_metadata="https://m"`},
+			bearerRealm + `, resource_metadata="https://x/.well-known/oauth-protected-resource"`},
+		{"bearer scope", schemeBearer, insufficientScope([]string{testRead, testWrite}), "https://m",
+			bearerRealm + `, error="insufficient_scope", error_description="missing required scope", scope="` +
+				testReadW + `", resource_metadata="https://m"`},
 		{"bearer forbidden", schemeBearer, forbidden(), "https://m", ""},
 		{"bearer unavailable", schemeBearer, failure(ErrKeysUnavailable, "down", nil), "https://m", ""},
-		{"apikey invalid", schemeAPIKey, invalid, "", `ApiKey realm="r"`},
+		{"apikey invalid", schemeAPIKey, invalid, "", `ApiKey realm="` + testRealm + `"`},
 		{"apikey scope", schemeAPIKey, insufficientScope([]string{"a"}), "", ""},
 		{"no scheme", "", invalid, "", ""},
 	}
@@ -48,85 +48,63 @@ func TestChallengeHeader(t *testing.T) {
 	}
 }
 
+// TestWriteChallenge answers a refusal with its status and a body that names the
+// status alone: a 401 with the challenge of the scheme, or as a 403 in a mode
+// without one, and a 503 with a retry after 30 s.
 func TestWriteChallenge(t *testing.T) {
-	tests := []struct {
-		e     *authError
-		body  string
-		retry string
+	invalid := failure(ErrInvalidCredentials, "secret detail", nil)
+	down := failure(ErrKeysUnavailable, "idp down", nil)
+	for _, tc := range []struct {
+		scheme     string
+		e          *authError
+		status     int
+		body       string
+		retry      string
+		challenges int
 	}{
-		{failure(ErrInvalidCredentials, "secret detail", nil), "unauthorized\n", ""},
-		{insufficientScope([]string{"a"}), "forbidden\n", ""},
-		{failure(ErrKeysUnavailable, "idp down", nil), "service unavailable\n", "30"},
-	}
-	for _, tc := range tests {
-		w := httptest.NewRecorder()
-		writeChallenge(w, schemeBearer, testRealm, tc.e, "")
-		if w.Code != tc.e.status || w.Body.String() != tc.body || w.Header().Get("Retry-After") != tc.retry {
-			t.Errorf("writeChallenge(%v) = %d %q retry %q, want %d %q retry %q", tc.e, w.Code, w.Body.String(),
-				w.Header().Get("Retry-After"), tc.e.status, tc.body, tc.retry)
-		}
-	}
-	w := httptest.NewRecorder()
-	writeChallenge(w, schemeBearer, testRealm, failure(ErrInvalidCredentials, "bad", nil), "")
-	if w.Header().Get("WWW-Authenticate") == "" || w.Code != http.StatusUnauthorized {
-		t.Fatalf("writeChallenge(Bearer) = %d %v, want 401 with the challenge", w.Code, w.Header())
-	}
-}
-
-// TestWriteChallengeWithoutScheme answers the refusals of a mode without an
-// authentication scheme 403, never a 401 without a challenge.
-func TestWriteChallengeWithoutScheme(t *testing.T) {
-	for _, e := range []*authError{
-		failure(ErrInvalidCredentials, "bad", nil), failure(ErrMissingCredentials, "none", nil), forbidden(),
+		{schemeBearer, invalid, http.StatusUnauthorized, "unauthorized\n", "", 1},
+		{schemeBearer, insufficientScope([]string{"a"}), http.StatusForbidden, "forbidden\n", "", 1},
+		{schemeBearer, down, http.StatusServiceUnavailable, "service unavailable\n", "30", 0},
+		{"", invalid, http.StatusForbidden, "forbidden\n", "", 0},
+		{"", forbidden(), http.StatusForbidden, "forbidden\n", "", 0},
+		{"", down, http.StatusServiceUnavailable, "service unavailable\n", "30", 0},
 	} {
 		w := httptest.NewRecorder()
-		writeChallenge(w, "", testRealm, e, "")
-		if w.Header().Values("WWW-Authenticate") != nil || w.Code != http.StatusForbidden ||
-			w.Body.String() != "forbidden\n" {
-			t.Errorf("writeChallenge(no scheme, %v) = %d %v %q, want 403 forbidden without a challenge", e, w.Code,
-				w.Header(), w.Body.String())
+		writeChallenge(w, tc.scheme, testRealm, tc.e, "")
+		if w.Code != tc.status || w.Body.String() != tc.body || w.Header().Get("Retry-After") != tc.retry ||
+			len(w.Header().Values(headerChallenge)) != tc.challenges {
+			t.Errorf("writeChallenge(scheme %q, %v) = %d %v %q, want %d %q with retry %q and %d challenges", tc.scheme,
+				tc.e, w.Code, w.Header(), w.Body.String(), tc.status, tc.body, tc.retry, tc.challenges)
 		}
-	}
-	w := httptest.NewRecorder()
-	writeChallenge(w, "", testRealm, failure(ErrKeysUnavailable, "down", nil), "")
-	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") != "30" {
-		t.Fatalf("writeChallenge(no scheme, keys unavailable) = %d %v, want 503 with Retry-After 30", w.Code,
-			w.Header())
 	}
 }
 
+// TestChallenge separates the auth-params and keeps each value in its quotes.
 func TestChallenge(t *testing.T) {
-	got := challenge("S", [2]string{"realm", "a\"b\\c\r\nd\x7f"}, [2]string{"x", "y"})
-	if want := `S realm="a\"b\\c  d ", x="y"`; got != want {
-		t.Fatalf("challenge = %s, want %s", got, want)
-	}
 	if got := challenge("S"); got != "S" {
-		t.Fatalf("challenge(no params) = %q, want S", got)
+		t.Errorf("challenge without parameters = %q, want the scheme alone", got)
 	}
-}
-
-// TestChallengeHeaderAllocs renders the longest Bearer challenge, naming two
-// scopes, into one allocation: the auth-params stay on the stack, the scope text
-// is joined when the refusal is built, and the text is sized first.
-func TestChallengeHeaderAllocs(t *testing.T) {
-	e := insufficientScope([]string{"a", "b"})
-	assertAllocs(t, 1, func() { challengeHeader(schemeBearer, testRealm, e, "https://m") })
-}
-
-func TestWriteQuoted(t *testing.T) {
 	for i := range byteValues {
-		c := byte(i)
-		want := string([]byte{c})
-		switch {
+		value := string([]byte{byte(i)})
+		quoted := value
+		switch c := byte(i); {
 		case c < ' ' || c == del:
-			want = " "
+			quoted = " "
 		case c == '"' || c == '\\':
-			want = `\` + want
+			quoted = `\` + value
 		}
-		var b strings.Builder
-		writeQuoted(&b, "a"+string([]byte{c})+"z")
-		if got := b.String(); got != "a"+want+"z" {
-			t.Errorf("writeQuoted(byte %#x) = %q, want %q", c, got, "a"+want+"z")
+		want := `S realm="` + quoted + "\u00e9" + quoted + `", x="y"`
+		if got := challenge("S", [2]string{"realm", value + "\u00e9" + value}, [2]string{"x", "y"}); got != want {
+			t.Errorf("challenge with the byte %#x = %q, want %q", i, got, want)
 		}
 	}
+}
+
+// TestChallengeHeaderAllocs renders in one allocation a challenge a byte longer than a
+// size class of the allocator, which room for a few bytes less would not hold.
+func TestChallengeHeaderAllocs(t *testing.T) {
+	const sizeClass = 240
+	e := insufficientScope([]string{"a", "b"})
+	realm := strings.Repeat("r", sizeClass+1-len(challengeHeader(schemeBearer, "", e, "https://m")))
+	assertAllocs(t, 1, func() { challengeHeader(schemeBearer, realm, e, "https://m") })
 }

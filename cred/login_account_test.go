@@ -38,7 +38,7 @@ func TestIsRefusal(t *testing.T) {
 		"redirect":    {fmt.Errorf("wrapped: %w", &OAuth2Error{Status: http.StatusFound}), true, false},
 		"no session":  {fmt.Errorf("wrapped: %w", ErrInvalidTokenResponse), true, false},
 		"limit":       {fmt.Errorf("wrapped: %w", &OAuth2Error{Status: http.StatusTooManyRequests}), false, true},
-		"bad gateway": {&OAuth2Error{Status: http.StatusBadGateway}, false, false},
+		"unavailable": {&OAuth2Error{Status: http.StatusServiceUnavailable}, false, false},
 		"no answer":   {errOutage, false, false},
 	} {
 		if refusal, limit := isRefusal(tc.err), isLimit(tc.err); refusal != tc.refusal || limit != tc.limit {
@@ -120,11 +120,11 @@ func TestAccountTry(t *testing.T) {
 			tenant, outcome, want string
 		}{
 			{http.StatusOK, "a", "open", `["" "a"]`},
-			{http.StatusOK, "b", "open", `["" "a" "b"]`},
-			{http.StatusOK, "a", "open", `["" "b" "a"]`},
-			{http.StatusOK, "", "open", `["b" "a" ""]`},
-			{http.StatusUnauthorized, "b", "401", `["a" ""]`},
-			{http.StatusTooManyRequests, "c", "429", `["a" ""]`},
+			{http.StatusOK, " a", "open", `["" "a" " a"]`},
+			{http.StatusOK, "a", "open", `["" " a" "a"]`},
+			{http.StatusOK, "", "open", `[" a" "a" ""]`},
+			{http.StatusUnauthorized, " a", "401", `["a" ""]`},
+			{http.StatusTooManyRequests, "A", "429", `["a" ""]`},
 			{http.StatusBadGateway, "a", "502", `[""]`},
 			{0, "", "unanswered", `[]`},
 		} {
@@ -166,6 +166,7 @@ func TestAccountTryBound(t *testing.T) {
 func TestAccountHold(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const most = 2 * time.Minute
+		time.Sleep(time.Nanosecond) // the clock of a bubble starts on a whole second
 		a, start := accountOf(t, nil), time.Now()
 		for i, st := range []struct {
 			cause error
@@ -188,29 +189,4 @@ func TestAccountHold(t *testing.T) {
 			}
 		}
 	})
-}
-
-// TestAccountCrowded admits four strays at once and one more every 30s.
-func TestAccountCrowded(t *testing.T) {
-	a, now := accountOf(t, nil), time.Now()
-	fill := func(now time.Time, strays int) {
-		t.Helper()
-		for i := range strays {
-			if a.crowded(now) {
-				t.Fatalf("crowded after %d strays = true, want false before %d", i, strays)
-			}
-			a.stray(now)
-		}
-		if !a.crowded(now) {
-			t.Fatalf("crowded after %d strays = false, want true", strays)
-		}
-	}
-	const most = 4
-	fill(now, most)
-	if !a.crowded(now.Add(pause - time.Nanosecond)) {
-		t.Fatal("crowded within 30s of four strays = false, want true")
-	}
-	fill(now.Add(pause), 1)
-	fill(now.Add(3*pause), 2)
-	fill(now.Add(time.Hour), most)
 }

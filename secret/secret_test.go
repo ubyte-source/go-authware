@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"testing/fstest"
@@ -21,18 +22,19 @@ import (
 
 const (
 	keyDB      = "db"
-	valDB      = "p4ss"
+	valDB      = " line 1\nline 2\n"
 	valAlpha   = "alpha"
 	valDefault = "default"
 )
 
-// A tenant of the resolver test, the shift of the 1 MiB file limit, the key of
-// a password and the mode of the files the tests write.
+// A tenant of the resolver test, the shift of the 1 MiB file limit, the key of a
+// password, the mode of the files the tests write and of one that all may read.
 const (
-	tenantA     = "a"
+	tenantA     = "a-1"
 	mibShift    = 20
 	keyPassword = "db_password"
 	privateMode = 0o600
+	sharedMode  = 0o644
 )
 
 func writeFile(t *testing.T, body string) string {
@@ -55,17 +57,22 @@ func mustSecret(t *testing.T, p Provider, key string) string {
 
 func TestStatic(t *testing.T) {
 	t.Parallel()
-	src := map[string]string{keyDB: valDB}
-	p := Static(src)
+	src := map[string]string{keyDB: valDB, oddText + `"/`: oddText + "=", oddText + "=": oddText + "/"}
+	p, stored := Static(src), maps.Clone(src)
 	src[keyDB] = "mutated"
-	if got := mustSecret(t, p, keyDB); got != valDB {
-		t.Fatalf("Secret(db) = %q, want %q: Static copies its map", got, valDB)
+	for key, want := range stored {
+		if got := mustSecret(t, p, key); got != want {
+			t.Errorf("Secret(%q) = %q, want %q: Static copies its map", key, got, want)
+		}
 	}
-	if _, err := p.Secret(t.Context(), "api"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("Secret(api) = %v, want ErrNotFound", err)
+	for _, key := range near(keyDB) {
+		if v, err := p.Secret(t.Context(), key); !errors.Is(err, ErrNotFound) {
+			t.Errorf("Secret(%q) = %q, %v, want ErrNotFound", key, v.Reveal(), err)
+		}
 	}
-	if _, err := Static(nil).Secret(t.Context(), keyDB); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("Static(nil).Secret = %v, want ErrNotFound", err)
+	const want = `secret: not found: "db"`
+	if _, err := Static(nil).Secret(t.Context(), keyDB); !errors.Is(err, ErrNotFound) || err.Error() != want {
+		t.Fatalf("Static(nil).Secret = %v, want ErrNotFound reading %s", err, want)
 	}
 	if v, err := Static(map[string]string{keyDB: ""}).Secret(t.Context(), keyDB); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("empty value = %v, %v; want ErrNotFound", v, err)
@@ -73,43 +80,26 @@ func TestStatic(t *testing.T) {
 }
 
 func TestEnv(t *testing.T) {
-	t.Setenv("MYAPP_DB_PASSWORD", valDB)
-	t.Setenv("RAW_KEY", "raw")
-	if got := mustSecret(t, Env("myapp_"), keyPassword); got != valDB {
-		t.Fatalf("Env(myapp_).Secret(db_password) = %q, want %q", got, valDB)
+	p := Env("myapp_")
+	for _, want := range []string{valDB, oddText + "/", oddText + "="} {
+		t.Setenv("MYAPP_DB_PASSWORD", want)
+		if got := mustSecret(t, p, keyPassword); got != want {
+			t.Fatalf("Env(myapp_).Secret(db_password) = %q, want %q, the variable at the call", got, want)
+		}
 	}
-	if got := mustSecret(t, Env(""), "raw_key"); got != "raw" {
-		t.Fatalf("Env().Secret(raw_key) = %q, want raw", got)
+	for prefix, key := range map[string]string{"": "raw.key-1", oddText + "/": oddText + "/"} {
+		t.Setenv(strings.ToUpper(prefix+key), "raw")
+		if got := mustSecret(t, Env(prefix), key); got != "raw" {
+			t.Fatalf("Env(%q).Secret(%q) = %q, want raw", prefix, key, got)
+		}
 	}
 	if _, err := Env("ABSENT_PREFIX_").Secret(t.Context(), "nope"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Secret(nope) = %v, want ErrNotFound", err)
 	}
 	t.Setenv("MYAPP_EMPTY", "")
 	const want = `secret: not found: env "MYAPP_EMPTY"`
-	if v, err := Env("myapp_").Secret(t.Context(), "empty"); !errors.Is(err, ErrNotFound) || err.Error() != want {
+	if v, err := p.Secret(t.Context(), "empty"); !errors.Is(err, ErrNotFound) || err.Error() != want {
 		t.Fatalf("empty variable = %v, %v; want ErrNotFound reading %s", v, err, want)
-	}
-}
-
-func TestFile(t *testing.T) {
-	t.Parallel()
-	body := " \n{\"db\": \"p4ss\", \"a\\\"b\": \"q\\nx\", \"api\\u005fkey\": \"k\\u00e9y\"," +
-		" \" sp \": \" s \", \"empty\": \"\"}\n"
-	p, err := File(writeFile(t, body))
-	if err != nil {
-		t.Fatalf("File = %v, want a provider", err)
-	}
-	for _, tc := range []struct{ key, want string }{
-		{keyDB, valDB}, {`a"b`, "q\nx"}, {"api_key", "kéy"}, {" sp ", " s "},
-	} {
-		if got := mustSecret(t, p, tc.key); got != tc.want {
-			t.Fatalf("Secret(%q) = %q, want %q", tc.key, got, tc.want)
-		}
-	}
-	for _, key := range []string{"missing", "empty"} {
-		if _, err := p.Secret(t.Context(), key); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("Secret(%q) err = %v, want ErrNotFound", key, err)
-		}
 	}
 }
 
@@ -135,35 +125,20 @@ func TestDecodeSecretsCopies(t *testing.T) {
 	}
 }
 
-func TestFileEmptyObject(t *testing.T) {
-	t.Parallel()
-	p, err := File(writeFile(t, "{}"))
-	if err != nil {
-		t.Fatalf("File = %v, want a provider", err)
-	}
-	if _, err := p.Secret(t.Context(), keyDB); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("Secret(db) of an empty file = %v, want ErrNotFound", err)
-	}
-}
-
-func TestFileUnreadable(t *testing.T) {
-	t.Parallel()
-	absent := filepath.Join(t.TempDir(), "absent.json")
-	p, err := File(absent)
-	if want := "secret: invalid file: open " + absent + ": no such file or directory"; p != nil ||
-		!errors.Is(err, fs.ErrNotExist) || !errors.Is(err, ErrInvalidFile) || err.Error() != want {
-		t.Fatalf("File(absent) = %v, %v; want %s", p, err, want)
-	}
-}
-
+// TestFileCleansPath opens filepath.Clean(path), here a link to a file, as Kubernetes
+// mounts a secret.
 func TestFileCleansPath(t *testing.T) {
 	t.Parallel()
-	file := writeFile(t, `{"db":"p4ss"}`)
-	p, err := File(file + "/")
-	if held, ok := p.(staticProvider); err != nil || !ok || len(held) != 1 || held[keyDB].Reveal() != valDB {
-		t.Fatalf("File(%q) = %v, %v; want the secrets of the file at filepath.Clean(path)", file+"/", p, err)
+	file := writeFile(t, `{"db":" line 1\nline 2\n"}`)
+	link := file + "\x01="
+	if err := os.Symlink(file, link); err != nil {
+		t.Fatalf("Symlink = %v, want nil", err)
 	}
-	absent := filepath.Dir(file) + "/./absent.json"
+	p, err := File(link + "/")
+	if held, ok := p.(staticProvider); err != nil || !ok || len(held) != 1 || held[keyDB].Reveal() != valDB {
+		t.Fatalf("File(%q) = %v, %v; want the secrets of the file at filepath.Clean(path)", link+"/", p, err)
+	}
+	absent := filepath.Dir(file) + "/./absent.json "
 	p, err = File(absent)
 	if want := "secret: invalid file: open " + filepath.Clean(absent) + ": no such file or directory"; p != nil ||
 		!errors.Is(err, fs.ErrNotExist) || !errors.Is(err, ErrInvalidFile) || err.Error() != want {
@@ -199,16 +174,17 @@ func TestFileRefusesSpecialFiles(t *testing.T) {
 	}
 }
 
-// notJSONObject is the reason File gives for a document that jsonobj.Iterate refuses.
-const notJSONObject = `not one UTF-8 JSON object nested at most 32 deep in which no object repeats a name`
-
+// TestFileInvalid refuses a file that is no object of strings, with the reason, and not
+// one without secrets.
 func TestFileInvalid(t *testing.T) {
 	t.Parallel()
+	empty, err := File(writeFile(t, "{}"))
+	if held, ok := empty.(staticProvider); err != nil || !ok || len(held) != 0 {
+		t.Fatalf("File({}) = %v, %v, want a provider without secrets", empty, err)
+	}
 	for body, reason := range map[string]string{
 		`{"db":42}`:           `db is not a string`,
-		`{"db":"a","db":"b"}`: notJSONObject,
-		`{"db":"a"`:           notJSONObject,
-		`["db"]`:              notJSONObject,
+		`{"db":"a","db":"b"}`: `not one UTF-8 JSON object nested at most 32 deep in which no object repeats a name`,
 	} {
 		path := writeFile(t, body)
 		_, err := File(path)
@@ -240,62 +216,25 @@ func (closeFailure) Close() error { return errClose }
 
 func (statFailure) Stat() (fs.FileInfo, error) { return nil, errStat }
 
-// opened opens data as a secrets file.
+// opened opens data as a secrets file that all may read.
 func opened(t *testing.T, data string) fs.File {
 	t.Helper()
 	const name = "secrets.json"
-	f, err := fstest.MapFS{name: {Data: []byte(data)}}.Open(name)
+	f, err := fstest.MapFS{name: {Data: []byte(data), Mode: sharedMode}}.Open(name)
 	if err != nil {
 		t.Fatalf("Open = %v, want a file", err)
 	}
 	return f
 }
 
-func TestDecodeFile(t *testing.T) {
-	t.Parallel()
-	for _, body := range []string{
-		``,
-		`   `,
-		`null`,
-		`42`,
-		`"db"`,
-		`["a","b"]`,
-		`{"db":"p4ss","api":"k`,
-		`{"db":"p4ss","api":`,
-		`{"db":"p4ss",`,
-		`{"db":"p4ss"`,
-		`{"db":"p4ss"} {"evil":"x"}`,
-		`{"db":"p4ss"}{"evil":"x"}`,
-		`{"db":"p4ss"}}}`,
-		`{"db":"p4ss"} trailing`,
-		`{"db":"p4ss",}`,
-		`{"db":"p4ss" "api":"k"}`,
-		`{"db":42}`,
-		`{"db":null}`,
-		`{"db":{"nested":"x"}}`,
-		`{"db":["x"]}`,
-		`{"db":"a","db":"b"}`,
-		"{\"db\":\"a\",\"d\\u0062\":\"b\"}",
-		"{\"d\tb\":\"x\"}",
-		"{\"db\":\"a\tb\"}",
-		`{"db":"\x"}`,
-	} {
-		if _, err := decodeFile(opened(t, body), errInvalid); !errors.Is(err, errInvalid) {
-			t.Fatalf("decodeFile(%q) err = %v, want errInvalid", body, err)
-		}
-		if _, err := File(writeFile(t, body)); !errors.Is(err, ErrInvalidFile) {
-			t.Fatalf("File(%q) err = %v, want ErrInvalidFile", body, err)
-		}
-	}
-}
-
 func TestDecodeFileLimit(t *testing.T) {
 	t.Parallel()
 	const head, tail = `{"db":"`, `"}`
-	for size, want := range map[int]error{1 << mibShift: nil, 1<<mibShift + 1: errInvalid} {
+	for size, large := range map[int]bool{1 << mibShift: false, 1<<mibShift + 1: true} {
 		p, err := decodeFile(opened(t, head+strings.Repeat("x", size-len(head)-len(tail))+tail), errInvalid)
-		if !errors.Is(err, want) || (want == nil) != (p != nil) {
-			t.Errorf("file of %d bytes: decodeFile = %v, %v; want %v", size, p, err, want)
+		if large != (p == nil) || large != errors.Is(err, errInvalid) ||
+			large != (err != nil && err.Error() == errInvalid.Error()+": file too large") {
+			t.Errorf("file of %d bytes: decodeFile = %v, %v; want it refused as too large: %t", size, p, err, large)
 		}
 	}
 }
@@ -355,7 +294,7 @@ func referenceFile(data string) (map[string]string, bool) {
 		return nil, false
 	}
 	var members map[string]*string
-	if json.Unmarshal([]byte(data), &members) != nil {
+	if json.Unmarshal([]byte(data), &members) != nil || members == nil {
 		return nil, false
 	}
 	want := make(map[string]string, len(members))
@@ -371,10 +310,18 @@ func referenceFile(data string) (map[string]string, bool) {
 }
 
 func FuzzDecodeFile(f *testing.F) {
+	// The start of a JSON string that a trim, a dropped control byte, a change of case and
+	// a cut at 64 bytes all alter.
+	const odd = `" \u0001Odd bytes, and more of them than the 64 that a cut might keep of a text`
 	for _, s := range []string{
+		`{` + odd + `/":` + odd + `=",` + odd + `=":` + odd + `/"}`,
 		`{"db":"p4ss","api":"k\u00e9y"}`, `{"db":""}`, `{"db":42}`, `{"db":"a","db":"b"}`, `{"\ud800":"x"}`,
 		`{"db":"\ud800"}`, `{"db":"\udc00\ud800"}`, `{"db":"\ud83d\ude00"}`, `{"db":"\\ud800"}`,
-		`{"db":{"n":"x"}}`, `{}`, `[]`, `{"db":"x"} {}`, `{"db":null}`,
+		"{\n \"db\": \"p4ss\",\n \"api\\u005fkey\": \"k\",\n \"c\": \"3\",\n \"d\": \"4\",\n \"e\": \"5\"\n}\n",
+		`{"db":{"n":"x"}}`, `{}`, `[]`, `{"db":"x"} {}`, `{"db":null}`, " \n{\" s\\\"p \":\" s \"}\n",
+		``, ` `, `null`, `42`, `"db"`, `["db"]`, `{"db":`, `{"db":"x`, `{"db":"x"`, `{"db":"x",`, `{"db":"x",}`,
+		`{"db":"x" "a":"y"}`, `{"db":"x"}{}`, `{"db":"x"}}`, `{"db":"x"} t`, `{"db":["x"]}`, `{"db":"\x"}`,
+		"{\"db\":\"\t\"}", "{\"\t\":\"x\"}", `{"db":"a","d\u0062":"b"}`, `{"db":true}`, "\ufeff{\"db\":\"x\"}",
 	} {
 		f.Add(s)
 	}
@@ -398,27 +345,41 @@ func checkDecodeFile(t *testing.T, data string) {
 	}
 }
 
+// TestMapResolver resolves the tenants of a copy of its map, all at once.
 func TestMapResolver(t *testing.T) {
 	t.Parallel()
 	src := map[string]Provider{
 		tenantA: Static(map[string]string{keyDB: valAlpha}),
-		"b":     Static(map[string]string{keyDB: "beta"}),
+		oddText: Static(map[string]string{keyDB: "beta"}),
+		"":      Static(map[string]string{keyDB: "none"}),
 		"nil":   nil,
+	}
+	env := Env("SECRET_TEST_")
+	if r := MapResolver(src, env); r.For("zzz") != env || mustSecret(t, r.For(tenantA), keyDB) != valAlpha ||
+		MapResolver(nil, env).For("zzz") != env {
+		t.Errorf("For(zzz) = %v, want the fallback %v, and that alone for a tenant without a provider", r.For("zzz"),
+			env)
 	}
 	withFallback := MapResolver(src, Static(map[string]string{keyDB: valDefault}))
 	strict := MapResolver(src, nil)
 	delete(src, tenantA)
-	for tenant, want := range map[string]string{tenantA: valAlpha, "b": "beta", "zzz": valDefault, "nil": valDefault} {
-		if got := mustSecret(t, withFallback.For(tenant), keyDB); got != want {
-			t.Fatalf("For(%q) = %q, want %q", tenant, got, want)
-		}
+	var wg sync.WaitGroup
+	for tenant, want := range map[string]string{
+		tenantA: valAlpha, oddText: "beta", "": "none", "zzz": valDefault, "nil": valDefault,
+	} {
+		wg.Go(func() {
+			if v, err := withFallback.For(tenant).Secret(t.Context(), keyDB); err != nil || v.Reveal() != want {
+				t.Errorf("For(%q) = %q, %v, want %q", tenant, v.Reveal(), err, want)
+			}
+		})
 	}
+	wg.Wait()
 	if got := mustSecret(t, strict.For(tenantA), keyDB); got != valAlpha {
 		t.Fatalf("strict For(a) = %q, want %q", got, valAlpha)
 	}
-	for _, tenant := range []string{"zzz", "nil"} {
-		if _, err := strict.For(tenant).Secret(t.Context(), keyDB); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("strict For(%q) err = %v, want ErrNotFound", tenant, err)
+	for _, tenant := range append(near(tenantA), "nil") {
+		if v, err := strict.For(tenant).Secret(t.Context(), keyDB); !errors.Is(err, ErrNotFound) {
+			t.Errorf("strict For(%q) = %q, %v, want ErrNotFound", tenant, v.Reveal(), err)
 		}
 	}
 }

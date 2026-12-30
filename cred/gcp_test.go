@@ -12,13 +12,8 @@ import (
 	"github.com/ubyte-source/go-authware/v2/internal/syntax"
 )
 
-// The problems NewGCPMetadata joins for a bad config, an expiry an ID token
-// carries, and the failure of a refused config.
-const (
-	gcpProblems   = 4
-	smallExp      = 42
-	wantGCPSource = "NewGCPMetadata = %v, want a source"
-)
+// wantGCPSource is the failure of a refused config.
+const wantGCPSource = "NewGCPMetadata = %v, want a source"
 
 func fakeJWT(payload string) string {
 	enc := base64.RawURLEncoding
@@ -29,47 +24,53 @@ func TestNewGCPMetadata(t *testing.T) {
 	if _, err := NewGCPMetadata(nil); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("NewGCPMetadata(nil) = %v, want ErrInvalidConfig", err)
 	}
-	_, err := NewGCPMetadata(&GCPMetadataConfig{BaseURL: "http://meta.example"})
-	if !errors.Is(err, ErrInsecureTokenURL) || !errors.Is(err, ErrInvalidConfig) ||
-		strings.Contains(err.Error(), "\n") {
-		t.Fatalf("err = %v, want ErrInsecureTokenURL alone", err)
-	}
-	_, err = NewGCPMetadata(&GCPMetadataConfig{BaseURL: "http://meta.example", Scopes: []string{""}})
-	if !errors.Is(err, ErrInsecureTokenURL) || !errors.Is(err, ErrInvalidConfig) {
-		t.Fatalf("err = %v, want insecure URL and bad scope", err)
-	}
-	for name, cfg := range map[string]*GCPMetadataConfig{
-		"empty scope":         {Scopes: []string{""}},
-		"comma in scope":      {Scopes: []string{"a,b"}},
-		"space in scope":      {Scopes: []string{"x y"}},
-		"repeated scope":      {Scopes: []string{"a", "a"}},
-		"scopes and audience": {Scopes: []string{"a"}, Audience: "https://svc"},
-		"negative timeout":    {Timeout: -time.Second},
-	} {
-		if _, err := NewGCPMetadata(cfg); !errors.Is(err, ErrInvalidConfig) || strings.Contains(err.Error(), "\n") {
-			t.Errorf("%s: err = %v, want one ErrInvalidConfig", name, err)
-		}
-	}
 }
 
+// TestNewGCPMetadataToken asks with the client of the config, below the path of
+// BaseURL, for an access token without an Audience and for an ID token with one, and
+// keeps the query of BaseURL, the parameters the source sets overriding those it holds.
 func TestNewGCPMetadataToken(t *testing.T) {
-	rec := newRecording(t, answer(http.StatusOK, `{"access_token":"at","expires_in":"3599","token_type":"Bearer"}`))
-	src, err := NewGCPMetadata(&GCPMetadataConfig{BaseURL: rec.srv.URL + "/?x=1", Scopes: []string{"a", "b"}})
-	if err != nil {
-		t.Fatalf(wantGCPSource, err)
-	}
-	before := time.Now()
-	tok := nextToken(t, src)
-	if tok.Value.Reveal() != wantAccess || tok.Expires.Before(before.Add(3599*time.Second)) {
-		t.Fatalf("token = %q expiring %v, want %s expiring in 3599s", tok.Value.Reveal(), tok.Expires, wantAccess)
-	}
-	got := rec.requests()[0]
-	if got.path != gcpAccountPath+"token" || got.query.Encode() != "scopes=a%2Cb&x=1" ||
-		got.requestHeader.Get("Metadata-Flavor") != "Google" {
-		t.Fatalf("request = %+v, want the token path with scopes a,b and x=1", got)
+	const below = "/computeMetadata/v1/instance/service-accounts/default/"
+	const unscoped = below + "token?scopes=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform"
+	jwt := fakeJWT(`{"aud":"https://svc","exp":1700000000}`)
+	at := `{"access_token":"` + wantAccess + `","token_type":"Bearer","expires_in":"3599"}`
+	for _, tc := range []struct {
+		cfg                *GCPMetadataConfig
+		answer, value, url string
+	}{
+		{&GCPMetadataConfig{}, at, wantAccess, "http://metadata.google.internal" + unscoped},
+		{&GCPMetadataConfig{Scopes: []string{"a"}, Timeout: time.Minute}, at, wantAccess,
+			"http://metadata.google.internal" + below + "token?scopes=a"},
+		{&GCPMetadataConfig{BaseURL: "https://meta.example/Proxy%2Fa//?x=1&scopes=old&y=/", Timeout: time.Minute}, at,
+			wantAccess, "https://meta.example/Proxy%2Fa" + unscoped + "&x=1&y=%2F"},
+		{&GCPMetadataConfig{BaseURL: "https://meta.example", Scopes: []string{
+			"https://www.googleapis.com/auth/Drive.file", "https://mail.google.com/"}}, at, wantAccess,
+			"https://meta.example" + below + "token?scopes=https%3A%2F%2Fwww.googleapis.com%2Fauth%2FDrive.file%2C" +
+				"https%3A%2F%2Fmail.google.com%2F"},
+		{&GCPMetadataConfig{Audience: oddText + "/"}, jwt + "\n", jwt, "http://metadata.google.internal" + below +
+			"identity?audience=" + url.QueryEscape(oddText+"/") + "&format=full"},
+		{&GCPMetadataConfig{BaseURL: "https://meta.example/Id%2Fp%20?audience=b&format=c&scopes=kept",
+			Audience: oddText + "=", Timeout: time.Minute}, jwt, jwt, "https://meta.example/Id%2Fp%20" + below +
+			"identity?audience=" + url.QueryEscape(oddText+"=") + "&format=full&scopes=kept"},
+	} {
+		client, last := clientOf(tc.answer)
+		tc.cfg.HTTPClient = client
+		src, err := NewGCPMetadata(tc.cfg)
+		if err != nil {
+			t.Fatalf(wantGCPSource, err)
+		}
+		before := time.Now()
+		tok := nextToken(t, src)
+		if tok.Value.Reveal() != tc.value || tc.value == jwt && !tok.Expires.Equal(time.Unix(expiresOn, 0)) ||
+			tc.value != jwt && tok.Expires.Before(before.Add(3599*time.Second)) {
+			t.Errorf("token = %q expiring %v, want %q expiring as it says", tok.Value.Reveal(), tok.Expires, tc.value)
+		}
+		checkGet(t, last(), tc.url, "Metadata-Flavor", "Google")
 	}
 }
 
+// TestGCPMetadataConfigValidate names each problem of a config, the query of a refused
+// BaseURL not among them.
 func TestGCPMetadataConfigValidate(t *testing.T) {
 	if err := (*GCPMetadataConfig)(nil).Validate(); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("nil Validate() = %v, want ErrInvalidConfig", err)
@@ -77,103 +78,81 @@ func TestGCPMetadataConfigValidate(t *testing.T) {
 	if err := (&GCPMetadataConfig{Scopes: []string{"a"}}).Validate(); err != nil {
 		t.Fatalf("valid Validate() = %v, want nil", err)
 	}
-	cfg := &GCPMetadataConfig{BaseURL: "http://meta.example", Audience: "x", Scopes: []string{"a,b"}, Timeout: -1}
-	if err := cfg.Validate(); !errors.Is(err, ErrInsecureTokenURL) || !errors.Is(err, ErrInvalidConfig) ||
-		strings.Count(err.Error(), newline) != gcpProblems-1 {
-		t.Fatalf("Validate() = %v, want four joined problems", err)
-	}
-}
-
-func TestNewGCPMetadataBaseURL(t *testing.T) {
-	for base, want := range map[string]string{
-		"":                              "http://metadata.google.internal",
-		"https://m.example":             "https://m.example",
-		"https://m.example/p/":          "https://m.example/p",
-		"https://m.example/P%2Fa//?x=1": "https://m.example/P%2Fa",
-	} {
-		src, err := NewGCPMetadata(&GCPMetadataConfig{BaseURL: base})
-		if err != nil {
-			t.Fatalf(wantGCPSource, err)
-		}
-		m, ok := src.(*metadataSource)
-		if !ok || !strings.HasPrefix(m.target.String(), want+gcpAccountPath+"token?") {
-			t.Errorf("NewGCPMetadata(%q) asks %v, want the account path below %s", base, m, want)
-		}
-	}
-}
-
-// TestNewGCPMetadataBaseURLQuery keeps the query of BaseURL with the parameters
-// the source sets overriding it, and refuses a query url.ParseQuery refuses.
-func TestNewGCPMetadataBaseURLQuery(t *testing.T) {
-	src, err := NewGCPMetadata(&GCPMetadataConfig{BaseURL: "http://metadata.google.internal/?x=1&scopes=old"})
-	const want = "scopes=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform&x=1"
-	if m, ok := src.(*metadataSource); err != nil || !ok || m.target.RawQuery != want {
-		t.Fatalf("NewGCPMetadata = %+v, %v, want the query %s", src, err, want)
-	}
-	cfg := &GCPMetadataConfig{BaseURL: "http://metadata.google.internal/?a=1;b=2"}
-	const refused = "cred: invalid config: metadata URL query: invalid semicolon separator in query"
-	if _, err := NewGCPMetadata(cfg); !errors.Is(err, ErrInvalidConfig) || err.Error() != refused {
-		t.Fatalf("NewGCPMetadata(a=1;b=2) = %v, want %q", err, refused)
-	}
-	if err := cfg.Validate(); !errors.Is(err, ErrInvalidConfig) || err.Error() != refused {
-		t.Fatalf("Validate(a=1;b=2) = %v, want %q", err, refused)
-	}
-}
-
-func TestNewGCPMetadataTokenIDToken(t *testing.T) {
-	jwt := fakeJWT(`{"aud":"https://svc","exp":1700000000}`)
-	rec := newRecording(t, answer(http.StatusOK, jwt+"\n"))
-	src, err := NewGCPMetadata(&GCPMetadataConfig{BaseURL: rec.srv.URL, Audience: "https://svc"})
-	if err != nil {
-		t.Fatalf(wantGCPSource, err)
-	}
-	tok := nextToken(t, src)
-	if tok.Value.Reveal() != jwt || !tok.Expires.Equal(time.Unix(expiresOn, 0)) {
-		t.Fatalf("token = %q expiring %v, want the ID token expiring at 1700000000", tok.Value.Reveal(), tok.Expires)
-	}
-	got := rec.requests()[0]
-	want := url.Values{"audience": {"https://svc"}, "format": {"full"}}
-	if got.path != gcpAccountPath+"identity" || got.query.Encode() != want.Encode() {
-		t.Fatalf("request = %+v, want the identity path with %s", got, want.Encode())
-	}
-}
-
-func TestNewGCPMetadataTokenErrors(t *testing.T) {
-	for _, tt := range []struct {
-		body     string
-		audience string
+	const (
+		insecure = `insecure token URL: scheme "http" to host "meta.example"`
+		audience = "GCP scopes are not allowed with an audience"
+		negative = "timeout is negative"
+	)
+	for _, tc := range []struct {
+		cfg      *GCPMetadataConfig
+		problems []string
 	}{
-		{`{"expires_in":10}`, ""},
-		{fakeJWT(`{"aud":"x"}`), "x"},
+		{&GCPMetadataConfig{BaseURL: "http://meta.example/?a=%zz", Audience: "x", Scopes: []string{" A,b"},
+			Timeout: -1}, []string{insecure, audience, `scope " A,b" is not a scope token`,
+			`GCP scope " A,b" holds a comma`, negative}},
+		{&GCPMetadataConfig{BaseURL: "http://meta.example"}, []string{insecure}},
+		{&GCPMetadataConfig{BaseURL: " https://meta.example"}, []string{"insecure token URL: unparseable"}},
+		{&GCPMetadataConfig{BaseURL: "http://metadata.google.internal/?a=1;b=2"},
+			[]string{"metadata URL query: invalid semicolon separator in query"}},
+		{&GCPMetadataConfig{Audience: "x", Scopes: []string{"a"}, Timeout: 1}, []string{audience}},
+		{&GCPMetadataConfig{Scopes: []string{"", "x y", "a", "a"}, Timeout: 1}, []string{
+			`scope "" is not a scope token`, `scope "x y" is not a scope token`, `scope "a" is repeated`}},
+		{&GCPMetadataConfig{Scopes: []string{"a", ",", "b,"}, Timeout: 1}, []string{`GCP scope "," holds a comma`,
+			`GCP scope "b," holds a comma`}},
+		{&GCPMetadataConfig{Timeout: -1}, []string{negative}},
 	} {
-		rec := newRecording(t, answer(http.StatusOK, tt.body))
-		src, err := NewGCPMetadata(&GCPMetadataConfig{BaseURL: rec.srv.URL, Audience: tt.audience})
-		if err != nil {
-			t.Fatalf(wantGCPSource, err)
-		}
-		_, err = src.Token(t.Context())
-		if !errors.Is(err, ErrInvalidTokenResponse) || !strings.HasPrefix(err.Error(), "cred: gcp metadata: ") {
-			t.Errorf("%s: err = %v, want ErrInvalidTokenResponse named after the service", tt.body, err)
-		}
-	}
-	rec := newRecording(t, answer(http.StatusNotFound, "not found"))
-	src, err := NewGCPMetadata(&GCPMetadataConfig{BaseURL: rec.srv.URL})
-	if err != nil {
-		t.Fatalf(wantGCPSource, err)
-	}
-	var oe *OAuth2Error
-	if _, err := src.Token(t.Context()); !errors.As(err, &oe) || oe.Status != http.StatusNotFound {
-		t.Fatalf("Token = %v, want an *OAuth2Error of status 404", err)
+		_, err := NewGCPMetadata(tc.cfg)
+		checkProblems(t, err, tc.cfg.Validate(), tc.problems...)
 	}
 }
 
-// TestParseIDTokenNotAJWT names a body that is no compact JWT, with a refusal
-// built once.
-func TestParseIDTokenNotAJWT(t *testing.T) {
-	tok, err := parseIDToken("a.b")
-	if want := "invalid token response: ID token is not a JWT"; tok != nil || !errors.Is(err,
-		ErrInvalidTokenResponse) || !errors.Is(err, errIDTokenNotJWT) || err.Error() != want {
-		t.Fatalf("parseIDToken(a.b) = %v, %v, want errIDTokenNotJWT reading %q", tok, err, want)
+// TestNewGCPMetadataTokenErrors names the service in the refusal of an answer that is
+// not the token asked for, and keeps the status of one that is an error.
+func TestNewGCPMetadataTokenErrors(t *testing.T) {
+	down := newRecording(t, answer(http.StatusServiceUnavailable, "down"))
+	for _, tc := range []struct{ audience, body, want string }{
+		{"", `{"expires_in":10}`, "cred: gcp metadata: invalid token response: missing access_token"},
+		{"x", fakeJWT(`{"aud":"x"}`), "cred: gcp metadata: invalid token response: ID token has no exp"},
+	} {
+		client, _ := clientOf(tc.body)
+		src, err := NewGCPMetadata(&GCPMetadataConfig{HTTPClient: client, Audience: tc.audience})
+		if err != nil {
+			t.Fatalf(wantGCPSource, err)
+		}
+		if _, err = src.Token(t.Context()); !errors.Is(err, ErrInvalidTokenResponse) || err.Error() != tc.want {
+			t.Errorf("Token = %v, want %q", err, tc.want)
+		}
+		if src, err = NewGCPMetadata(&GCPMetadataConfig{BaseURL: down.srv.URL, Audience: tc.audience}); err != nil {
+			t.Fatalf(wantGCPSource, err)
+		}
+		var oe *OAuth2Error
+		if _, err = src.Token(t.Context()); !errors.As(err, &oe) || oe.Status != http.StatusServiceUnavailable {
+			t.Errorf("Token of an answer 503 = %v, want *OAuth2Error of its status", err)
+		}
+	}
+}
+
+// TestParseIDTokenNamesTheFault says why it refuses a body, a body that is no compact
+// JWT with a refusal built once.
+func TestParseIDTokenNamesTheFault(t *testing.T) {
+	for _, tc := range []struct {
+		body, text string
+		want       error
+	}{
+		{"a.b", "ID token is not a JWT", errIDTokenNotJWT},
+		{"a.%%%.c", "ID token payload is not base64url", errIDTokenPayload},
+		{fakeJWT(`{"sub":"x"}`), "ID token has no exp", errIDTokenNoExp},
+		{fakeJWT(`{"exp":0}`), "exp is not a positive integer", errExpNotPositive},
+	} {
+		tok, err := parseIDToken(tc.body)
+		if tok != nil || !errors.Is(err, tc.want) || err.Error() != "invalid token response: "+tc.text {
+			t.Errorf("parseIDToken(%s) = %v, %v, want the refusal %q", tc.body, tok, err, tc.text)
+		}
+	}
+	for _, name := range near("exp") {
+		if tok, err := parseIDToken(fakeJWT(`{"` + name + `":42}`)); tok != nil || !errors.Is(err, errIDTokenNoExp) {
+			t.Errorf("parseIDToken(%s of 42) = %v, %v, want errIDTokenNoExp", name, tok, err)
+		}
 	}
 	assertAllocs(t, 0, func() {
 		if _, err := parseIDToken("a.b"); !errors.Is(err, errIDTokenNotJWT) {
@@ -182,37 +161,17 @@ func TestParseIDTokenNotAJWT(t *testing.T) {
 	})
 }
 
-func TestParseIDToken(t *testing.T) {
-	jwt := fakeJWT(`{"exp":42}`)
-	if tok, err := parseIDToken(" " + jwt + "\n"); err != nil || tok.Value.Reveal() != jwt ||
-		!tok.Expires.Equal(time.Unix(smallExp, 0)) {
-		t.Fatalf("parseIDToken = %v, %v, want the trimmed JWT expiring at 42", tok, err)
-	}
-	tok, err := parseIDToken(fakeJWT(`{"exp":99999999999}`))
-	if err != nil || tok.Expires.After(time.Now().Add(maxLifetime)) {
-		t.Fatalf("parseIDToken(far exp) = %v, %v, want an expiry within MaxLifetime", tok, err)
-	}
-	for _, jwt := range []string{
-		"", "a.b", "a.b.c.d", jwt + ".extra", jwt + "\x01",
-		fakeJWT(`{"sub":"x"}`), fakeJWT(`{"exp":null}`), fakeJWT(`{"exp":0}`), fakeJWT(`{"exp":1,"exp":2}`),
-		fakeJWT(`[1]`),
-	} {
-		if _, err := parseIDToken(jwt); !errors.Is(err, ErrInvalidTokenResponse) {
-			t.Errorf("parseIDToken(%q) = %v, want ErrInvalidTokenResponse", jwt, err)
-		}
-	}
-	if _, err := parseIDToken(fakeJWT(`{"sub":"x"}`)); !errors.Is(err, errIDTokenNoExp) {
-		t.Errorf("parseIDToken(no exp) = %v, want errIDTokenNoExp", err)
-	}
-}
-
 func FuzzParseIDToken(f *testing.F) {
 	for _, seed := range []string{
 		fakeJWT(`{"exp":42}`), " " + fakeJWT(`{"exp":"42"}`) + "\n", fakeJWT(`{"exp":null}`),
 		fakeJWT(`{"exp":1,"exp":2}`),
 		fakeJWT(`{"exp":99999999999}`) + "\x01", "a.b.c", "", fakeJWT(`{"exp":99999999999999999999}`),
+		fakeJWT(`{"iss":"1","exp":0}`), fakeJWT(`{"exp":42}`) + ".c", "a.eyJleHAiOjQyfR.c", fakeJWT(`[1]`),
 	} {
 		f.Add(seed)
+	}
+	for _, claims := range variations(f, `{"exp":42}`) {
+		f.Add(fakeJWT(claims))
 	}
 	f.Fuzz(func(t *testing.T, body string) {
 		before := time.Now()
@@ -261,35 +220,6 @@ func referenceIDToken(body string) (tok *referenceAnswer, exp string) {
 	return &referenceAnswer{access: jwt}, exp
 }
 
-func TestParseIDTokenPayload(t *testing.T) {
-	valid := strings.Split(fakeJWT(`{"exp":42}`), ".")[1]
-	trailingBitSet := valid[:len(valid)-1] + string(valid[len(valid)-1]+1)
-	for _, payload := range []string{"%%%", trailingBitSet} {
-		_, err := parseIDToken("a." + payload + ".c")
-		if !errors.Is(err, ErrInvalidTokenResponse) || !errors.Is(err, errIDTokenPayload) ||
-			!strings.HasSuffix(err.Error(), "payload is not base64url") {
-			t.Errorf("payload %q: err = %v, want errIDTokenPayload", payload, err)
-		}
-	}
-}
-
-func TestParseAccessToken(t *testing.T) {
-	tok, err := parseAccessToken(`{"access_token":"at","token_type":"MAC"}`)
-	if err != nil || tok.Value.Reveal() != wantAccess || tok.Type != "MAC" || !tok.Expires.IsZero() {
-		t.Fatalf("parseAccessToken = %+v, %v, want MAC at without expiry", tok, err)
-	}
-	for _, body := range []string{`{"token_type":"Bearer"}`, `{"access_token":"a\r\nb"}`} {
-		if tok, err := parseAccessToken(body); tok != nil || !errors.Is(err, ErrInvalidTokenResponse) {
-			t.Errorf("%s: %v, %v, want ErrInvalidTokenResponse", body, tok, err)
-		}
-	}
-	_, zeroErr := parseAccessToken(`{"access_token":"at","expires_in":0}`)
-	if want := "invalid token response: expires_in is not a positive number"; !errors.Is(zeroErr,
-		ErrInvalidTokenResponse) || zeroErr.Error() != want {
-		t.Fatalf("parseAccessToken(zero expires_in) = %v, want %q", zeroErr, want)
-	}
-}
-
 // checkAnswer fails unless parseAccessToken, called at before on body,
 // answered tok and err as the reference reads body: its token, expiring its
 // lifetime after the parse, or a refusal wrapping ErrInvalidTokenResponse.
@@ -312,6 +242,9 @@ func FuzzParseAccessToken(f *testing.F) {
 		`{"access_token":"at","expires_on":"1700000000"}`, `{"access_token":"at","access_token":"bt"}`, `[]`,
 	} {
 		f.Add(seed)
+	}
+	for _, body := range variations(f, okToken) {
+		f.Add(body)
 	}
 	f.Fuzz(func(t *testing.T, body string) {
 		before := time.Now()

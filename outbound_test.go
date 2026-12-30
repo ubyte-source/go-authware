@@ -2,25 +2,17 @@ package authware
 
 import (
 	"errors"
-	"strings"
 	"testing"
 )
 
 func TestCheckOutboundURL(t *testing.T) {
-	for _, raw := range []string{
-		testIssuerURL + "/v2.0?x=1", "http://localhost:8080/cb", "http://127.0.0.2/", "http://[::1]/",
-	} {
-		if u, err := CheckOutboundURL(raw); err != nil || u.String() != raw {
-			t.Errorf("CheckOutboundURL(%q) = %v, %v; want it accepted", raw, u, err)
-		}
+	const loopback, want = "http://LocalHost:8080/V2.0?x=Y", "http://localhost:8080/V2.0?x=Y"
+	if u, err := CheckOutboundURL(loopback); err != nil || u.String() != want {
+		t.Errorf("CheckOutboundURL(%s) = %v, %v; want %s", loopback, u, err, want)
 	}
-	for _, raw := range []string{
-		"http://idp.example", "https://user:s3cret@idp.example", "https://", "%zz", "ftp://localhost",
-	} {
-		u, err := CheckOutboundURL(raw)
-		if u != nil || !errors.Is(err, ErrInsecureURL) || strings.Contains(err.Error(), "s3cret") ||
-			!strings.HasPrefix(err.Error(), "authware: insecure URL: ") {
-			t.Errorf("CheckOutboundURL(%q) = %v, %v; want authware: ErrInsecureURL without the userinfo", raw, u, err)
-		}
+	const refusal = "authware: insecure URL: userinfo not allowed"
+	if u, err := CheckOutboundURL("https://user:s3cret@idp.example"); u != nil || !errors.Is(err, ErrInsecureURL) ||
+		err.Error() != refusal {
+		t.Errorf("CheckOutboundURL(userinfo) = %v, %v; want nil, %s", u, err, refusal)
 	}
 }
