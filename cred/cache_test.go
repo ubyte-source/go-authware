@@ -470,8 +470,14 @@ func TestCachedSourceInvalidateConcurrent(t *testing.T) {
 // TestCachedSourceTokenDropped hands the refreshed token to every caller that waits for
 // it, though the first one served drops it at once.
 func TestCachedSourceTokenDropped(t *testing.T) {
-	for range 64 {
-		c, _ := newCache(t, 0)
+	synctest.Test(t, func(t *testing.T) {
+		c, err := NewCachedSource(TokenSourceFunc(func(context.Context) (*Token, error) {
+			time.Sleep(time.Second)
+			return &Token{Value: secret.New(seq1)}, nil
+		}))
+		if err != nil {
+			t.Fatalf(wantCache, err)
+		}
 		atOnce(func() {
 			tok, err := c.Token(t.Context())
 			if tok == nil || err != nil {
@@ -479,7 +485,7 @@ func TestCachedSourceTokenDropped(t *testing.T) {
 			}
 			c.Invalidate(tok)
 		})
-	}
+	})
 }
 
 // TestCachedSourceTokenFailuresConcurrent has callers refused in short pauses while
