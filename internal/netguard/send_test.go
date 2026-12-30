@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 // roundTrip adapts a function to http.RoundTripper.
@@ -48,6 +49,18 @@ func TestExchange(t *testing.T) {
 	if got, err := Exchange(answering(http.StatusAccepted, rc), outbound(t, nil), read); err != nil || got != atLimit ||
 		rc.closes != 1 {
 		t.Fatalf("Exchange = %q, %v after %d closes, want 12345 and 1 close", got, err, rc.closes)
+	}
+}
+
+// TestExchangeSwitchedProtocols reads nothing of the connection that a 101 hands over
+// and closes it.
+func TestExchangeSwitchedProtocols(t *testing.T) {
+	t.Parallel()
+	conn := &trackedBody{Reader: iotest.ErrReader(errRead)}
+	got, err := Exchange(answering(http.StatusSwitchingProtocols, conn), outbound(t, nil),
+		func(resp *http.Response) ([]byte, error) { return io.ReadAll(resp.Body) })
+	if len(got) != 0 || err != nil || conn.closes != 1 {
+		t.Fatalf("Exchange(101) = %q, %v after %d closes, want an empty body and 1 close", got, err, conn.closes)
 	}
 }
 
