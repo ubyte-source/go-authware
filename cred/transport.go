@@ -118,6 +118,7 @@ func sendSigned(base http.RoundTripper, r *http.Request, body io.ReadCloser, s S
 	ctx := r.Context()
 	clone := r.Clone(ctx)
 	clone.Body = body
+	clone.Trailer = r.Trailer // the caller may fill it while the body is read
 	if err := s.Sign(ctx, clone); err != nil {
 		return nil, unsent(credentialError(err), clone.Body)
 	}
