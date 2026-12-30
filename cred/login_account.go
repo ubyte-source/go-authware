@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"net/http"
 	"slices"
 	"time"
 
@@ -32,7 +31,7 @@ type account struct {
 	backoff retry.Backoff
 
 	// Only the holder of turn uses the fields below. lag is how much longer than backoff a
-	// tenant whose own login the server denied waits, so that another can open first.
+	// tenant denied since it last opened waits, so that another can open first.
 	cause error
 	lag   time.Duration
 	// proven lists the tenants whose login vouches for the credentials: those that opened
@@ -61,6 +60,18 @@ func newAccount(e *loginEndpoint, log *slog.Logger, timeout time.Duration) *acco
 	}
 }
 
+// Report logs the logins that failed in err, the failure of a tenantLogin.
+func (a *account) Report(ctx context.Context, err error) {
+	var held *heldError
+	if !errors.As(err, &held) {
+		return
+	}
+	for _, f := range held.failed {
+		a.log.LogAttrs(ctx, slog.LevelWarn, errPrefix+"login failed", slog.String("tenant", f.tenant),
+			slog.Any("error", f.err))
+	}
+}
+
 // take waits for the turn of a login, at most for the timeout of one, and reports
 // whether it came; a full queue refuses the wait.
 func (a *account) take(ctx context.Context) bool {
@@ -82,25 +93,26 @@ func (a *account) take(ctx context.Context) bool {
 
 func (a *account) leave() { <-a.turn }
 
-// try opens a session of tenant and records what the outcome says of the credentials:
+// try opens a session of tenant and records what its ending says of the credentials:
 // one that opens proves them good, a limit makes every login wait, and refusals in a
 // row do for their refusalWait.
-func (a *account) try(ctx context.Context, tenant string) (*Token, error) {
-	tok, err := a.logins.login(ctx, tenant)
+func (a *account) try(ctx context.Context, tenant string) (*Token, ending, error) {
+	tok, end, err := a.logins.login(ctx, tenant)
 	a.proven = slices.DeleteFunc(a.proven, func(name string) bool { return name == tenant })
-	switch {
-	case err == nil:
+	switch end {
+	case loginOutage:
+	case loginOpened:
 		a.proven = append(a.proven[max(0, len(a.proven)+1-maxSessions):], tenant)
 		a.refusals, a.limit = 0, 0
 		a.backoff.Reset()
-	case isLimit(err):
+	case loginThrottled:
 		a.limit = min(max(limitWait, a.limit<<1, refusalWait(a.refusals)), longestWait)
 		a.hold(err, a.limit)
-	case isRefusal(err):
+	case loginRefused:
 		a.hold(err, refusalWait(a.refusals))
 		a.refusals++
 	}
-	return tok, err
+	return tok, end, err
 }
 
 // maxLag bounds the lag of an account.
@@ -130,7 +142,7 @@ func (a *account) vouch(ctx context.Context) (good bool, failed []failedLogin) {
 		return false, nil
 	}
 	tenant := a.proven[len(a.proven)-1]
-	if _, err := a.try(ctx, tenant); err != nil {
+	if _, end, err := a.try(ctx, tenant); end != loginOpened {
 		return false, []failedLogin{{tenant: tenant, err: err}}
 	}
 	return true, nil
@@ -170,20 +182,3 @@ func refusalWait(n int) time.Duration {
 // limitWait is the wait after a first login answered with 429, unless a refusal in its
 // place would bring a longer one; each further 429 doubles it, up to longestWait.
 const limitWait = time.Second
-
-// isLimit reports whether err is an answer with 429, which a server gives both to too
-// many requests and to an account it has locked.
-func isLimit(err error) bool {
-	var answer *OAuth2Error
-	return errors.As(err, &answer) && answer.Status == http.StatusTooManyRequests
-}
-
-// isRefusal reports whether err, the outcome of a login, is the server's no to the
-// tenant or the account rather than an outage or a limit.
-func isRefusal(err error) bool {
-	var answer *OAuth2Error
-	if errors.As(err, &answer) {
-		return !answer.Transient()
-	}
-	return errors.Is(err, ErrInvalidTokenResponse)
-}

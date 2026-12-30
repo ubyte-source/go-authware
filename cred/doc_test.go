@@ -921,7 +921,7 @@ func loginTo(t *testing.T, e *loginEndpoint, tenant string, status int, header h
 		return &http.Response{StatusCode: status, Header: header, Body: io.NopCloser(strings.NewReader(body)),
 			Request: r}, nil
 	})
-	tok, err = e.login(t.Context(), tenant)
+	tok, _, err = e.login(t.Context(), tenant)
 	return sent, tok, err
 }
 

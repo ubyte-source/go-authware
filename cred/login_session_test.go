@@ -75,6 +75,32 @@ func TestSessionsTokenKeepsContext(t *testing.T) {
 	}
 }
 
+// TestSessionsTokenLog lets the log of the logins that failed ask for the session of
+// the same tenant and of another, as one that sends its records with them does: neither
+// waits for the logins that it logs.
+func TestSessionsTokenLog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var src *sessions
+		var asked []string
+		srv := &loginServer{status: failingOnly(http.StatusTooManyRequests, "", "alpha")}
+		cfg := loginConfig(srv)
+		cfg.ErrorLog = slog.New(callHandler(func() {
+			for _, tenant := range []string{"alpha", "beta"} {
+				_, err := tenantToken(t, src, tenant)
+				asked = append(asked, outcome(err))
+			}
+		}))
+		src = mustSessions(t, cfg)
+		start := time.Now()
+		_, err := tenantToken(t, src, "alpha")
+		if got := strings.Join(asked, " "); outcome(err) != "429" || got != "429 429 429 429" ||
+			srv.seen() != "alpha -" || time.Since(start) != 0 {
+			t.Fatalf("token of alpha = %v after %q and %v, and %q for the log of both logins; want each held at once "+
+				"by the 429", err, srv.seen(), time.Since(start), got)
+		}
+	})
+}
+
 // TestSessionsTokenShared opens one session for the concurrent requests of a tenant,
 // and lets the requests of an open one pass while another tenant logs in.
 func TestSessionsTokenShared(t *testing.T) {

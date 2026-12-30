@@ -5,10 +5,14 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -101,7 +105,7 @@ func TestLoginEndpointLoginLifetime(t *testing.T) {
 		for _, lifetime := range []time.Duration{time.Nanosecond, 48 * time.Hour} {
 			cfg := loginConfig(slowly(&loginServer{}, time.Second))
 			cfg.Lifetime = lifetime
-			tok, err := mustLogin(t, cfg).login(t.Context(), "")
+			tok, _, err := mustLogin(t, cfg).login(t.Context(), "")
 			if err != nil || !tok.Expires.Equal(time.Now().Add(lifetime)) {
 				t.Fatalf("login = %+v, %v, want a session used for %v", tok, err, lifetime)
 			}
@@ -133,20 +137,86 @@ func TestLoginEndpointLoginRefused(t *testing.T) {
 	stopping := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return nil, fmt.Errorf("transport: %w", r.Context().Err())
 	})
-	tok, err = mustLogin(t, loginConfig(stopping)).login(ended, "")
+	tok, _, err = mustLogin(t, loginConfig(stopping)).login(ended, "")
 	if tok != nil || !errors.Is(err, context.Canceled) {
 		t.Errorf("login under an ended context = %v, %v, want context.Canceled", tok, err)
 	}
 }
 
+// brokenBody is a body whose read, past its text, and close fail with err.
+type brokenBody struct {
+	io.Reader
+
+	err error
+}
+
+func (b brokenBody) Close() error { return b.err }
+
+// TestEndingOf takes a 429 for a limit, a 5xx for an outage and any other status for a
+// refusal.
+func TestEndingOf(t *testing.T) {
+	const statuses, class = 1000, 100
+	for status := range statuses {
+		want := loginRefused
+		switch {
+		case status == http.StatusTooManyRequests:
+			want = loginThrottled
+		case status/class*class == http.StatusInternalServerError:
+			want = loginOutage
+		}
+		if got := endingOf(status); got != want {
+			t.Errorf("ending of a %d = %d, want %d", status, got, want)
+		}
+	}
+}
+
+// TestLoginEndpointLoginEnding tells how a login ended from what its own server
+// answers. The denial of another login, with which the client or the body of the answer
+// fails, takes nothing from a status and passes for no answer.
+func TestLoginEndpointLoginEnding(t *testing.T) {
+	session, over := http.Header{"Set-Cookie": {"sid=s1"}}, strings.Repeat("x", mib+1)
+	broken := &url.Error{Op: "Get", URL: loginURL, Err: fmt.Errorf("%w: %w", ErrInvalidTokenResponse,
+		newOAuth2Error(http.StatusUnauthorized, "", ""))}
+	check := func(what string, want ending, resp *http.Response, failure error) {
+		t.Helper()
+		e := mustLogin(t, loginConfig(roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return resp, failure
+		})))
+		if tok, got, err := e.login(t.Context(), ""); got != want || (tok == nil) != (got != loginOpened) {
+			t.Errorf("login %s = %v, ending %d, %v, want ending %d", what, tok, got, err, want)
+		}
+	}
+	check("without an answer", loginOutage, nil, broken)
+	for _, tc := range []struct {
+		status       int
+		header       http.Header
+		body         string
+		want, broken ending
+	}{
+		{http.StatusOK, session, "", loginOpened, loginOutage},
+		{http.StatusOK, http.Header{}, "", loginRefused, loginOutage},
+		{http.StatusOK, session, over, loginRefused, loginRefused},
+		{http.StatusUnauthorized, session, "", loginRefused, loginRefused},
+		{http.StatusTooManyRequests, session, "", loginThrottled, loginThrottled},
+	} {
+		what, text := "answered "+strconv.Itoa(tc.status), strings.NewReader(tc.body)
+		check(what, tc.want, &http.Response{StatusCode: tc.status, Header: tc.header, Body: io.NopCloser(text)}, nil)
+		text.Reset(tc.body)
+		check(what+" with a broken body", tc.broken, &http.Response{StatusCode: tc.status, Header: tc.header,
+			Body: brokenBody{io.MultiReader(text, iotest.ErrReader(broken)), broken}}, nil)
+	}
+}
+
 // TestLoginEndpointLoginSize reads an answer of 1 MiB and refuses one of a byte more.
 func TestLoginEndpointLoginSize(t *testing.T) {
-	for size, want := range map[int]error{mib: nil, mib + 1: ErrInvalidTokenResponse} {
-		_, tok, err := loginTo(t, mustLogin(t, loginConfig(nil)), "", http.StatusOK,
-			http.Header{"Set-Cookie": {"sid=s1"}}, strings.Repeat("x", size))
-		if !errors.Is(err, want) || (tok == nil) != (want != nil) {
-			t.Errorf("login answered with %d bytes = %v, %v, want %v", size, tok, err, want)
-		}
+	header, over := http.Header{"Set-Cookie": {"sid=s1"}}, strings.Repeat("x", mib+1)
+	if _, tok, err := loginTo(t, mustLogin(t, loginConfig(nil)), "", http.StatusOK, header, over[1:]); err != nil {
+		t.Errorf("login answered with 1 MiB = %v, %v, want a token", tok, err)
+	}
+	const want = "invalid token response: the login's answer is over 1 MiB"
+	_, tok, err := loginTo(t, mustLogin(t, loginConfig(nil)), "", http.StatusOK, header, over)
+	if tok != nil || !errors.Is(err, ErrInvalidTokenResponse) || err.Error() != want {
+		t.Errorf("login answered with 1 MiB and a byte = %v, %v, want %s", tok, err, want)
 	}
 }
 

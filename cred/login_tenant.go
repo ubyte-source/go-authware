@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
 	"time"
 	"unicode/utf8"
+
+	"github.com/ubyte-source/go-authware/v2/internal/retry"
 )
 
 // tenantLogin opens the sessions of one tenant; its calls never overlap.
@@ -21,14 +22,9 @@ type tenantLogin struct {
 	denied, opened bool
 }
 
-// Token opens a session of the tenant. It logs the logins that failed once their turn
-// is over, so that a slow log holds back no other tenant.
+// Token opens a session of the tenant.
 func (l *tenantLogin) Token(ctx context.Context) (*Token, error) {
-	tok, failed, err := l.open(ctx)
-	for _, f := range failed {
-		l.account.log.LogAttrs(ctx, slog.LevelWarn, errPrefix+"login failed", slog.String("tenant", f.tenant),
-			slog.Any("error", f.err))
-	}
+	tok, err := l.open(ctx)
 	if err != nil {
 		return nil, fmt.Errorf(errPrefix+"login: %w", err)
 	}
@@ -38,8 +34,10 @@ func (l *tenantLogin) Token(ctx context.Context) (*Token, error) {
 // heldError is the failure of a login whose tenant is not tried again before until, a
 // zero until allowing it at once.
 type heldError struct {
-	err   error
 	until time.Time
+	err   error
+	// failed holds the logins that did not open, that of the tenant first.
+	failed []failedLogin
 }
 
 // Error is the text of the failure.
@@ -48,25 +46,29 @@ func (e *heldError) Error() string { return e.err.Error() }
 // Unwrap returns the failure.
 func (e *heldError) Unwrap() error { return e.err }
 
-// open logs in to the tenant in a turn of the account; failed holds the logins that did
-// not open, that of the tenant first.
-func (l *tenantLogin) open(ctx context.Context) (tok *Token, failed []failedLogin, err error) {
+// open logs in to the tenant in a turn of the account; its error is a *heldError.
+func (l *tenantLogin) open(ctx context.Context) (*Token, error) {
 	if !l.account.take(ctx) {
-		return nil, nil, &heldError{err: ErrTooManyLogins}
+		return nil, &heldError{err: ErrTooManyLogins}
 	}
 	defer l.account.leave()
-	if err = l.held(time.Now()); err != nil {
-		return nil, nil, &heldError{err: err}
+	if err := l.held(time.Now()); err != nil {
+		return nil, &heldError{err: err}
 	}
-	if tok, err = l.account.try(ctx, l.tenant); err == nil {
+	tok, end, err := l.account.try(ctx, l.tenant)
+	switch end {
+	case loginOpened:
 		l.refusals, l.denied, l.opened = 0, false, true
-		return tok, nil, nil
+		return tok, nil
+	case loginRefused, loginThrottled:
+		return nil, l.judge(ctx, end, err)
+	case loginOutage:
 	}
-	if isRefusal(err) || isLimit(err) {
-		failed, err = l.judge(ctx, err)
-		return nil, failed, err
+	return nil, &heldError{
+		until:  time.Now().Add(retry.After),
+		err:    err,
+		failed: []failedLogin{{tenant: l.tenant, err: err}},
 	}
-	return nil, []failedLogin{{tenant: l.tenant, err: err}}, err
 }
 
 // errStrays refuses a login to a tenant that never opened after maxStrays others.
@@ -90,16 +92,16 @@ func (l *tenantLogin) held(now time.Time) error {
 // tenantLimitWait is the wait of a tenant after each 429 to it alone.
 const tenantLimitWait = 2 * time.Minute
 
-// judge returns the error of a login that the server refused or limited with cause: it
-// names the tenant's own wait but when a limit may be one of the account, whose pause
-// is enough. failed holds that login and the one that did not vouch for the account.
-func (l *tenantLogin) judge(ctx context.Context, cause error) (failed []failedLogin, err error) {
+// judge returns the error of a login that ended refused or limited with cause: it names
+// the tenant's own wait but when a limit may be one of the account, whose pause is
+// enough, and holds that login and the one that did not vouch for the account.
+func (l *tenantLogin) judge(ctx context.Context, end ending, cause error) error {
 	l.denied = true
 	good, failed := l.account.vouch(ctx)
 	now := time.Now()
 	held := &heldError{err: cause}
 	switch {
-	case isRefusal(cause):
+	case end == loginRefused:
 		l.refusals++
 		held.until = now.Add(refusalWait(l.refusals))
 		if good {
@@ -111,11 +113,12 @@ func (l *tenantLogin) judge(ctx context.Context, cause error) (failed []failedLo
 	if good && !l.opened {
 		l.account.stray(now)
 	}
-	return slices.Insert(failed, 0, failedLogin{tenant: l.tenant, err: held.err}), held
+	held.failed = slices.Insert(failed, 0, failedLogin{tenant: l.tenant, err: held.err})
+	return held
 }
 
-// heldUntil returns the instant from which a tenant whose login failed with err at now
-// is tried again: the one err names, or the end of the pause of any failure.
+// heldUntil returns the instant from which a tenant whose refresh failed with err at
+// now is tried again: the one err names, or the end of the pause of any failure.
 func heldUntil(err error, now time.Time) time.Time {
 	var held *heldError
 	if errors.As(err, &held) {
