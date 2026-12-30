@@ -80,7 +80,7 @@ func hold(r *http.Request, data []byte) {
 // stream hashes src to the end through the chunk, failing with tooLarge once
 // more than limit bytes arrive.
 func (st *digestState) stream(src io.Reader, limit int64, tooLarge error) error {
-	st.limited = boundReader(src, limit)
+	st.limited = *boundReader(src, limit)
 	n, err := io.CopyBuffer(st.h, &st.limited, st.chunk[:])
 	st.limited.R = nil
 	switch {
