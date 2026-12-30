@@ -10,17 +10,21 @@ import (
 	"strings"
 )
 
-// Exchange sends req, built from a URL Check accepted, through client, returns
+// Exchange sends req, built from a URL its caller checked, through client, returns
 // what read makes of the response and closes its body; a failed send fails it,
-// and so do a failed read and close, joined, with the zero T.
+// and so do a failed read and close, joined, with the zero T. A 101 reads empty.
 func Exchange[T any](client *http.Client, req *http.Request, read func(*http.Response) (T, error)) (T, error) {
 	var zero T
 	resp, err := client.Do(req) //nolint:gosec // G704: callers build req from a policy-checked URL
 	if err != nil {
 		return zero, fmt.Errorf("send request: %w", masked(err))
 	}
+	body := resp.Body
+	if resp.StatusCode == http.StatusSwitchingProtocols {
+		resp.Body = http.NoBody // no timeout ends a read of the connection a 101 hands over
+	}
 	v, readErr := read(resp)
-	if err := joinClose(readErr, resp.Body.Close()); err != nil {
+	if err := joinClose(readErr, body.Close()); err != nil {
 		return zero, err
 	}
 	return v, nil
