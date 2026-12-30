@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"log/slog"
 	"maps"
 	"math"
 	"slices"
@@ -100,15 +99,12 @@ func (s *sessions) first() string {
 // and the one that tells a refused tenant from refused credentials.
 const loginSteps = 3
 
-// newSource returns the source of the sessions of tenant, which logs its own failures.
+// newSource returns the source of the sessions of tenant.
 func (s *sessions) newSource(tenant string) *CachedSource {
-	return &CachedSource{
-		src: &tenantLogin{account: s.account, tenant: tenant, opened: tenant == ""},
-		settings: &cacheConfig{
-			log:     slog.New(slog.DiscardHandler),
-			resume:  heldUntil,
-			skew:    defaultCacheSkew,
-			timeout: loginSteps * min(s.account.timeout, math.MaxInt64/loginSteps),
-		},
+	cfg := &cacheConfig{
+		resume:  heldUntil,
+		skew:    defaultCacheSkew,
+		timeout: loginSteps * min(s.account.timeout, math.MaxInt64/loginSteps),
 	}
+	return cfg.source(&tenantLogin{account: s.account, tenant: tenant, opened: tenant == ""}, s.account)
 }

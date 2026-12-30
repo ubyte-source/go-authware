@@ -3,13 +3,11 @@ package cred
 import (
 	"context"
 	"errors"
-	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -277,24 +275,46 @@ func TestTenantLoginTokenLimitedRefused(t *testing.T) {
 	}, afterWait(waits[1], "f", "429", "429 f")))
 }
 
-// TestTenantLoginTokenCanceled ends the wait for a turn with the context, and logs no
-// login.
+// TestTenantLoginTokenCanceled ends the wait for a turn with the context, and has no
+// login to log.
 func TestTenantLoginTokenCanceled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		login := &tenantLogin{account: accountOf(t, nil), tenant: "alpha"}
-		var logged atomic.Int32
-		login.account.log = slog.New(markHandler{records: &logged})
 		login.account.turn <- struct{}{}
 		ctx, cancel := context.WithTimeout(markedContext(t), time.Second)
 		defer cancel()
 		start := time.Now()
 		tok, err := login.Token(ctx)
+		var held *heldError
 		if took := time.Since(start); tok != nil || !errors.Is(err, ErrTooManyLogins) || took != time.Second ||
-			logged.Load() != 0 {
-			t.Fatalf("token under a context of 1s = %v, %v after %v with %d records; want none, ErrTooManyLogins "+
-				"after 1s with none", tok, err, took, logged.Load())
+			!errors.As(err, &held) || len(held.failed) != 0 {
+			t.Fatalf("token under a context of 1s = %v, %v after %v; want none, ErrTooManyLogins after 1s with no "+
+				"login to log", tok, err, took)
 		}
 	})
+}
+
+// TestTenantLoginTokenElsewhere has a tenant whose client fails with the wait of
+// another login wait its own 30s.
+func TestTenantLoginTokenElsewhere(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		cause := &heldError{err: ErrTooManyLogins, until: now.Add(time.Hour)}
+		a := accountOf(t, roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, cause }))
+		_, err := (&tenantLogin{account: a, tenant: "a"}).Token(t.Context())
+		if wait := heldUntil(err, now).Sub(now); !errors.Is(err, cause) || wait != pause {
+			t.Fatalf("login through a client that fails with %v = %v, held %v, want 30s", cause, err, wait)
+		}
+	})
+}
+
+// TestHeldUntil waits 30s after a refresh that fails though no login did, such as that
+// of a session over before its answer arrives.
+func TestHeldUntil(t *testing.T) {
+	now := time.Now()
+	if wait := heldUntil(errRefreshedExpired, now).Sub(now); wait != pause {
+		t.Fatalf("wait after %v = %v, want 30s", errRefreshedExpired, wait)
+	}
 }
 
 // TestTenantLoginTokenErrors tells why a login failed, its cause matchable.
@@ -327,48 +347,6 @@ func TestTenantLoginTokenErrors(t *testing.T) {
 	srv.status = answering(http.StatusUnauthorized)
 	check(known, "401", http.StatusUnauthorized, "cred: login: "+refused)
 	check(known, "401", http.StatusUnauthorized, held)
-}
-
-// stuckHandler is a slog.Handler whose records wait for release.
-type stuckHandler struct {
-	slog.Handler
-
-	release chan struct{}
-}
-
-func (stuckHandler) Enabled(context.Context, slog.Level) bool { return true }
-
-func (h stuckHandler) Handle(context.Context, slog.Record) error {
-	<-h.release
-	return nil
-}
-
-// TestTenantLoginTokenLog logs a failed login after its turn, so that a log that does
-// not return holds back no other tenant.
-func TestTenantLoginTokenLog(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		srv, release := &loginServer{status: failingOnly(http.StatusUnauthorized, "typo")}, make(chan struct{})
-		a := accountOf(t, srv)
-		a.log = slog.New(stuckHandler{Handler: slog.DiscardHandler, release: release})
-		ended := make(chan error, 1)
-		go func() {
-			_, err := (&tenantLogin{account: a, tenant: "typo"}).Token(t.Context())
-			ended <- err
-		}()
-		synctest.Wait()
-		if n := len(ended); n != 0 {
-			t.Fatal("token of typo returned before its record was handled, want it waiting for the log")
-		}
-		start := time.Now()
-		_, err := (&tenantLogin{account: a, tenant: "alpha"}).Token(t.Context())
-		if took := time.Since(start); err != nil || took != 0 {
-			t.Fatalf("token of alpha during a log that does not return = %v after %v, want nil at once", err, took)
-		}
-		close(release)
-		if err := <-ended; !errors.Is(err, ErrInvalidTenant) {
-			t.Fatalf("token of typo = %v, want ErrInvalidTenant", err)
-		}
-	})
 }
 
 // dice returns a function that draws numbers below its argument, 256 at most, the same

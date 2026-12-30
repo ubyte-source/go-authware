@@ -3,6 +3,8 @@ package cred
 import (
 	"errors"
 	"fmt"
+	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,35 +17,13 @@ import (
 // TestRefusalWait waits 2 minutes after one refusal, and after more of them 16 minutes
 // doubled with every second one, 256 minutes at most.
 func TestRefusalWait(t *testing.T) {
-	const many = 1 << 40
-	want := map[int]time.Duration{-1: 0, 0: 0, many: longest}
+	want := map[int]time.Duration{-1: 0, 0: 0, math.MaxInt: longest}
 	for i, wait := range refusalWaits() {
 		want[i+1] = wait
 	}
 	for n, wait := range want {
 		if got := refusalWait(n); got != wait {
 			t.Errorf("refusalWait(%d) = %v, want %v", n, got, wait)
-		}
-	}
-}
-
-// TestIsRefusal tells a refused login from one that meets a limit or an outage.
-func TestIsRefusal(t *testing.T) {
-	for name, tc := range map[string]struct {
-		err            error
-		refusal, limit bool
-	}{
-		"none":        {nil, false, false},
-		"bad request": {&OAuth2Error{Status: http.StatusBadRequest}, true, false},
-		"redirect":    {fmt.Errorf("wrapped: %w", &OAuth2Error{Status: http.StatusFound}), true, false},
-		"no session":  {fmt.Errorf("wrapped: %w", ErrInvalidTokenResponse), true, false},
-		"limit":       {fmt.Errorf("wrapped: %w", &OAuth2Error{Status: http.StatusTooManyRequests}), false, true},
-		"unavailable": {&OAuth2Error{Status: http.StatusServiceUnavailable}, false, false},
-		"no answer":   {errOutage, false, false},
-	} {
-		if refusal, limit := isRefusal(tc.err), isLimit(tc.err); refusal != tc.refusal || limit != tc.limit {
-			t.Errorf("%s: isRefusal(%v) = %t and isLimit = %t, want %t and %t", name, tc.err, refusal, limit,
-				tc.refusal, tc.limit)
 		}
 	}
 }
@@ -129,7 +109,7 @@ func TestAccountTry(t *testing.T) {
 			{0, "", "unanswered", `[]`},
 		} {
 			srv.status = answering(st.status)
-			tok, err := a.try(t.Context(), st.tenant)
+			tok, _, err := a.try(t.Context(), st.tenant)
 			if got := outcome(err); got != st.outcome || (tok == nil) != (st.outcome != "open") {
 				t.Fatalf("step %d: try of %q = %v, %s with %v, want %s", i, st.tenant, tok, got, err, st.outcome)
 			}
@@ -147,7 +127,7 @@ func TestAccountTryBound(t *testing.T) {
 	const kept = 1024
 	a := accountOf(t, &loginServer{})
 	for i := range kept + 1 {
-		if _, err := a.try(t.Context(), strconv.Itoa(i)); err != nil {
+		if _, _, err := a.try(t.Context(), strconv.Itoa(i)); err != nil {
 			t.Fatalf("try of %d = %v, want nil", i, err)
 		}
 		want, first := min(i+2, kept), ""
@@ -158,6 +138,17 @@ func TestAccountTryBound(t *testing.T) {
 			t.Fatalf("proven after %d tenants = %d from %q, want %d from %q", i+1, len(a.proven), a.proven[0], want,
 				first)
 		}
+	}
+}
+
+// TestAccountReport logs nothing of a refresh that fails though no login did, such as
+// that of a session over before its answer arrives.
+func TestAccountReport(t *testing.T) {
+	var logs strings.Builder
+	a := newAccount(nil, slog.New(slog.NewTextHandler(&logs, nil)), 0)
+	a.Report(t.Context(), errRefreshedExpired)
+	if logs.Len() != 0 {
+		t.Fatalf("Report of %v logged %q, want nothing", errRefreshedExpired, logs.String())
 	}
 }
 
