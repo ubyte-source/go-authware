@@ -112,19 +112,27 @@ func (c *cache[T]) paused(now time.Time, gap *retry.Backoff) bool {
 
 // forcedFetch returns the refetch forced at now. It claims gap once the group
 // publishes it, so a caller that sees the pause finds the refetch in flight or
-// the value it stored.
+// the value it stored, and frees gap when it fails: another pause waits then.
 func (c *cache[T]) forcedFetch(now time.Time, gap *retry.Backoff) flight.Func[T] {
 	return func(ctx context.Context) (T, error) {
 		gap.Claim(now)
-		return c.refresh(ctx, now)
+		v, err := c.refresh(ctx, now)
+		if err != nil {
+			gap.Reset()
+		}
+		return v, err
 	}
 }
 
-// refresh fetches the value and records the outcome observed at now.
+// refresh fetches the value as of now and stores it, or pauses for retry.After from the
+// failure, unless another pause kept the fetch from starting.
 func (c *cache[T]) refresh(ctx context.Context, now time.Time) (T, error) {
+	start := time.Now()
 	v, err := c.fetch(ctx, now)
 	if err != nil {
-		c.backoff.Hold(now.Add(retry.After))
+		if !errors.Is(err, errRetryBackoff) {
+			c.backoff.Hold(now.Add(time.Since(start) + retry.After))
+		}
 		var zero T
 		return zero, err
 	}

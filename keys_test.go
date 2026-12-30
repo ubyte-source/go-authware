@@ -134,22 +134,24 @@ func TestKeySourceKey(t *testing.T) {
 // unavailable, and the answer carries the unknown kid and the failure; while
 // the failure backs off, an unknown kid finds the keys unavailable again.
 func TestKeySourceKeyRefetchFails(t *testing.T) {
-	srv := newJWKSServer(t, jwksDocument(t, publicJWK(t, testRSAKey(), map[string]any{memberKid: "a"})))
-	s := newTestKeySource(srv.client(), "", testJWKSURL)
-	runKeyStepsRS256(t, s, srv, []keyStep{{at: 0, kid: "a", served: 1}})
-	srv.set(http.StatusServiceUnavailable, nil)
-	key, err := s.key(t.Context(), "b", mustAlgorithm(t, algRS256), time.Unix(testUnix, 0))
-	if !errors.Is(err, ErrKeysUnavailable) || !errors.Is(err, errNoKey) ||
-		!errorMatches(err, statusError(http.StatusServiceUnavailable)) || key != nil || srv.hits.Load() != 2 {
-		t.Fatalf("key(b) = %v, %v after %d requests, want ErrKeysUnavailable of errNoKey and the 503 after 2", key,
-			err, srv.hits.Load())
-	}
-	runKeyStepsRS256(t, s, srv, []keyStep{
-		{at: time.Second, kid: "a", served: 2},
-		{at: fetchPause - time.Nanosecond, kid: "b", want: errRetryBackoff, served: 2},
+	synctest.Test(t, func(t *testing.T) {
+		srv := newJWKSServer(t, jwksDocument(t, publicJWK(t, testRSAKey(), map[string]any{memberKid: "a"})))
+		s := newTestKeySource(srv.client(), "", testJWKSURL)
+		runKeyStepsRS256(t, s, srv, []keyStep{{at: 0, kid: "a", served: 1}})
+		srv.set(http.StatusServiceUnavailable, nil)
+		key, err := s.key(t.Context(), "b", mustAlgorithm(t, algRS256), time.Unix(testUnix, 0))
+		if !errors.Is(err, ErrKeysUnavailable) || !errors.Is(err, errNoKey) ||
+			!errorMatches(err, statusError(http.StatusServiceUnavailable)) || key != nil || srv.hits.Load() != 2 {
+			t.Fatalf("key(b) = %v, %v after %d requests, want ErrKeysUnavailable of errNoKey and the 503 after 2", key,
+				err, srv.hits.Load())
+		}
+		runKeyStepsRS256(t, s, srv, []keyStep{
+			{at: time.Second, kid: "a", served: 2},
+			{at: fetchPause - time.Nanosecond, kid: "b", want: errRetryBackoff, served: 2},
+		})
+		srv.set(http.StatusOK, jwksDocument(t, publicJWK(t, testRSAKey2(), map[string]any{memberKid: "b"})))
+		runKeyStepsRS256(t, s, srv, []keyStep{{at: fetchPause, kid: "b", served: 3}})
 	})
-	srv.set(http.StatusOK, jwksDocument(t, publicJWK(t, testRSAKey2(), map[string]any{memberKid: "b"})))
-	runKeyStepsRS256(t, s, srv, []keyStep{{at: fetchPause, kid: "b", served: 3}})
 }
 
 // TestKeySourceKeyJoinsRefetch rotates the keys while tokens of the new kid
