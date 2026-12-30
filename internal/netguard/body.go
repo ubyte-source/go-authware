@@ -60,7 +60,7 @@ func ReadSized(r io.Reader, size, limit int64, tooLarge error) ([]byte, error) {
 		switch {
 		case int64(len(data)) > limit:
 			return nil, tooLarge
-		case err == io.EOF: //nolint:errorlint // a stream ends with io.EOF itself, a failure may wrap it
+		case err == io.EOF:
 			return data, nil
 		case err != nil:
 			return nil, ReadFailure(err)
@@ -70,6 +70,6 @@ func ReadSized(r io.Reader, size, limit int64, tooLarge error) ([]byte, error) {
 
 // boundReader reads r up to the first byte past limit, the byte that reveals an
 // oversized body.
-func boundReader(r io.Reader, limit int64) io.LimitedReader {
-	return io.LimitedReader{R: r, N: limit + 1}
+func boundReader(r io.Reader, limit int64) *io.LimitedReader {
+	return &io.LimitedReader{R: r, N: limit + 1}
 }

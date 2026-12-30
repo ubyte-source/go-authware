@@ -126,7 +126,11 @@ func TestDigesterDigestRejects(t *testing.T) {
 		r.GetBody = func() (io.ReadCloser, error) { return rc, err }
 		return r
 	}
-	over := func(err error) *trackedBody { return &trackedBody{Reader: strings.NewReader(pastLimit), err: err} }
+	// The byte past the limit comes with a read failure, which counts for less.
+	over := func(err error) *trackedBody {
+		r := io.MultiReader(strings.NewReader(pastLimit), iotest.ErrReader(errSigner))
+		return &trackedBody{Reader: iotest.DataErrReader(r), err: err}
+	}
 	one := func(err error) *trackedBody { return &trackedBody{Reader: strings.NewReader("1"), err: err} }
 	broken := io.NopCloser(io.MultiReader(strings.NewReader("1"), iotest.ErrReader(errSigner)))
 	for want, tc := range map[string]struct {

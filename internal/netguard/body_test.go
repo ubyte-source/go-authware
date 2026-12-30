@@ -108,15 +108,18 @@ func TestReadSizedStopsPastLimit(t *testing.T) {
 }
 
 // TestReadSizedFailing refuses a body whose read fails with its last bytes, as
-// oversized when the byte past the limit is among them. A failure that wraps io.EOF is
-// one, since only io.EOF itself ends a body.
+// oversized when the byte past the limit is among them, also when they end it. A
+// failure that wraps io.EOF is one, since only io.EOF itself ends a body.
 func TestReadSizedFailing(t *testing.T) {
 	t.Parallel()
 	cut := fmt.Errorf("test: cut: %w", io.EOF)
 	for _, tc := range []struct {
 		in            string
 		failure, want error
-	}{{atLimit, errRead, errRead}, {pastLimit, errRead, errTooLarge}, {atLimit, cut, cut}} {
+	}{
+		{atLimit, errRead, errRead}, {pastLimit, errRead, errTooLarge}, {pastLimit, io.EOF, errTooLarge},
+		{atLimit, cut, cut},
+	} {
 		src := iotest.DataErrReader(io.MultiReader(strings.NewReader(tc.in), iotest.ErrReader(tc.failure)))
 		if got, err := ReadSized(src, 0, testLimit, errTooLarge); got != nil || !errors.Is(err, tc.want) {
 			t.Errorf("ReadSized(%s and %v) = %q, %v, want no data and %v", tc.in, tc.failure, got, err, tc.want)
