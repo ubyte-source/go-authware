@@ -59,7 +59,7 @@ func (o originResolver) writeDocument(w http.ResponseWriter, body []byte) {
 		h.Set("Cache-Control", "public, max-age=300")
 	} else {
 		h.Set("Cache-Control", "private, max-age=300")
-		h.Set("Vary", "Host, X-Forwarded-Proto")
+		h.Add("Vary", "Host, X-Forwarded-Proto")
 	}
 	oauthwire.WriteBody(w, http.StatusOK, body)
 }

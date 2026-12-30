@@ -2,8 +2,10 @@ package authware
 
 import (
 	"crypto/tls"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"unicode"
@@ -67,17 +69,25 @@ func FuzzForwardedProto(f *testing.F) {
 	})
 }
 
+// TestOriginResolverWriteDocument caches a document privately, varying by host and
+// scheme besides what an outer handler names, and one of a fixed origin publicly, in
+// place of the type and the caching that the handler set.
 func TestOriginResolverWriteDocument(t *testing.T) {
-	w := httptest.NewRecorder()
-	originResolver{}.writeDocument(w, []byte(`{}`))
-	h := w.Header()
-	if w.Code != http.StatusOK || w.Body.String() != `{}` || h.Get("Content-Type") != testTypeJSON ||
-		h.Get("Cache-Control") != "private, max-age=300" || h.Get("Vary") != "Host, X-Forwarded-Proto" {
-		t.Fatalf("writeDocument = %d %v, want 200 JSON cached privately and varying by host and proto", w.Code, h)
-	}
-	w = httptest.NewRecorder()
-	originResolver{public: testHTTPS}.writeDocument(w, []byte(`{}`))
-	if got := w.Header().Get("Cache-Control"); got != "public, max-age=300" || w.Header().Get("Vary") != "" {
-		t.Fatalf("writeDocument(fixed origin) = %v, want a public cache without Vary", w.Header())
+	const vary, outer = "Vary", "Origin"
+	for public, want := range map[string]http.Header{
+		"": {headerContentType: {testTypeJSON}, headerCacheControl: {"private, max-age=300"},
+			vary: {outer, "Host, X-Forwarded-Proto"}},
+		testHTTPS: {headerContentType: {testTypeJSON}, headerCacheControl: {"public, max-age=300"}, vary: {outer}},
+	} {
+		w := httptest.NewRecorder()
+		h := w.Header()
+		for name := range want {
+			h.Set(name, outer)
+		}
+		originResolver{public: public}.writeDocument(w, []byte(`{}`))
+		if w.Code != http.StatusOK || w.Body.String() != `{}` || !maps.EqualFunc(want, h, slices.Equal) {
+			t.Errorf("writeDocument of the origin %q = %d %q with %v, want 200 {} with %v", public, w.Code, w.Body, h,
+				want)
+		}
 	}
 }
