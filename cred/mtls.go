@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ubyte-source/go-authware/v2/internal/flight"
 	"github.com/ubyte-source/go-authware/v2/internal/problems"
 )
 
@@ -78,27 +79,40 @@ type certReloader struct {
 	pair     atomic.Pointer[loadedCert]
 }
 
-// clientCertificate serves the current pair, reloaded first once it is due;
-// the next interval starts when the reload ends.
+// clientCertificate serves the published pair, reloaded first once it is due.
 func (r *certReloader) clientCertificate(info *tls.CertificateRequestInfo) (*tls.Certificate, error) {
-	return r.serve(info.Context(), r.pair.Load()), nil
+	loaded := r.pair.Load()
+	if time.Now().Before(loaded.due) {
+		return loaded.cert, nil
+	}
+	return r.reload(info.Context(), loaded), nil
 }
 
-// serve returns the pair of loaded, the one clientCertificate found, until it is due,
-// then the pair a reload reads or, after a failed one, the published pair. The next
-// interval starts before the failure is logged: a handshake of the log reloads nothing.
-func (r *certReloader) serve(ctx context.Context, loaded *loadedCert) *tls.Certificate {
-	if time.Now().Before(loaded.due) {
-		return loaded.cert
+// reload reads the pair again, publishes it and returns it. A failed one returns the
+// published pair, that of loaded unless another reload replaced it, and starts the next
+// interval before it logs the failure: a handshake of the log reloads nothing.
+func (r *certReloader) reload(ctx context.Context, loaded *loadedCert) *tls.Certificate {
+	cert, err := flight.Call(func() (tls.Certificate, error) {
+		pair, err := loadKeyPair(r.certFile, r.keyFile)
+		if err != nil {
+			r.pair.CompareAndSwap(loaded, &loadedCert{cert: loaded.cert, due: time.Now().Add(r.interval)})
+		}
+		return pair, err
+	}, func(err error) { r.report(ctx, err) })
+	if err != nil {
+		return r.pair.Load().cert
 	}
-	cert, err := loadKeyPair(r.certFile, r.keyFile)
-	if err == nil {
-		r.pair.Store(&loadedCert{cert: &cert, due: time.Now().Add(r.interval)})
-		return &cert
+	r.pair.Store(&loadedCert{cert: &cert, due: time.Now().Add(r.interval)})
+	return &cert
+}
+
+// report logs err, the failure of a reload, under the values of ctx, nil when no
+// handshake made it.
+func (r *certReloader) report(ctx context.Context, err error) {
+	if ctx != nil {
+		ctx = context.WithoutCancel(ctx)
 	}
-	r.pair.CompareAndSwap(loaded, &loadedCert{cert: loaded.cert, due: time.Now().Add(r.interval)})
 	r.log.LogAttrs(ctx, slog.LevelWarn, errPrefix+"key pair reload failed", slog.Any("error", err))
-	return r.pair.Load().cert
 }
 
 // LoadClientTLS returns a client TLS config presenting the key pair of cfg, loaded

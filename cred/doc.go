@@ -17,13 +17,13 @@
 // the key pair at an interval when asked. [NewLogin] signs with the session
 // that a login by one POST opens, one for each tenant that [WithTenant] names,
 // and spaces the logins out after a failure. No caller waits for the log of a
-// failed refresh or login, so its handler may use the source that failed. A
-// record may follow the answer to its caller: the log must still take it then,
-// the request whose context values it carries may be over, and a program that
-// ends right after a failure may lose it. Token and login endpoints must be
-// https, or http to a loopback host, and are reached through clients that
-// refuse redirects; cloud metadata services may also be plain http on
-// link-local addresses or the GCE metadata name. Secrets are held in
+// failed refresh, login or reload, so its handler may use the source that
+// failed. A record may follow the answer to its caller: the log must still take
+// it then, the request whose context values it carries may be over, and a
+// program that ends right after a failure may lose it. Token and login
+// endpoints must be https, or http to a loopback host, and are reached through
+// clients that refuse redirects; cloud metadata services may also be plain http
+// on link-local addresses or the GCE metadata name. Secrets are held in
 // [secret.Value], which never prints them. Every TokenSource, Signer and
 // transport the package returns is safe for concurrent use, and a Token that a
 // TokenSource returns may be shared, so its callers must not modify it. A

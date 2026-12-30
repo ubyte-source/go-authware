@@ -2,6 +2,7 @@ package cred
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -10,15 +11,13 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
-	"io"
 	"io/fs"
-	"log"
 	"log/slog"
 	"math/big"
-	"net/http"
-	"net/http/httptest"
+	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -35,8 +34,8 @@ const (
 	keyName  = "\x01key.pem="
 )
 
-// writeKeyPair writes a fresh self-signed client certificate named cn and
-// its key into dir and returns their paths.
+// writeKeyPair writes a fresh self-signed certificate for the host cn and its key into
+// dir and returns their paths.
 func writeKeyPair(t *testing.T, dir, cn string) (certFile, keyFile string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -48,7 +47,7 @@ func writeKeyPair(t *testing.T, dir, cn string) (certFile, keyFile string) {
 		Subject:      pkix.Name{CommonName: cn},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		DNSNames:     []string{cn},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
@@ -204,6 +203,7 @@ func TestLoadClientTLSReload(t *testing.T) {
 					t.Errorf("handshake %d served %v, %v, want %s", i, cert, err, tc.want)
 				}
 			})
+			synctest.Wait()
 			if logs.Len() != 0 {
 				t.Fatalf("handshake %d logged %q, want nothing", i, logs.String())
 			}
@@ -219,7 +219,8 @@ func TestLoadClientTLSReloadFailure(t *testing.T) {
 		dir := t.TempDir()
 		certFile, keyFile := writeKeyPair(t, dir, certA)
 		var logs strings.Builder
-		for _, errorLog := range []*slog.Logger{nil, slog.New(slog.NewTextHandler(&logs, nil))} {
+		sourced := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{AddSource: true}))
+		for _, errorLog := range []*slog.Logger{nil, sourced} {
 			cfg, err := LoadClientTLS(&ClientTLSConfig{
 				ErrorLog: errorLog, CertFile: certFile, KeyFile: keyFile, Interval: interval,
 			})
@@ -240,42 +241,45 @@ func TestLoadClientTLSReloadFailure(t *testing.T) {
 			}
 			certFile, keyFile = writeKeyPair(t, dir, certA)
 		}
-		want := `level=WARN msg="cred: key pair reload failed" error="cred: invalid config: invalid key pair: `
-		if strings.Count(logs.String(), want) != 2 {
+		want := regexp.MustCompile(`level=WARN source=\S+/mtls\.go:\d+ msg="cred: key pair reload failed" ` +
+			`error="cred: invalid config: invalid key pair: `)
+		synctest.Wait()
+		if len(want.FindAllString(logs.String(), -1)) != 2 {
 			t.Fatalf("logged %q, want %s for each of two failures", logs.String(), want)
 		}
 	})
 }
 
-// TestLoadClientTLSReloadFailureAsks lets the log of a failed reload make a handshake
-// with the same config, as one that sends its records with it does: it serves the pair
-// before the failure, and reloads nothing.
+// TestLoadClientTLSReloadFailureAsks has the log of a program make a handshake for each
+// record with the config that logs to it: a line of the program has the pair before the
+// failed reload at once, and so has the record of a failure, which reloads nothing.
 func TestLoadClientTLSReloadFailureAsks(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		certFile, keyFile := writeKeyPair(t, t.TempDir(), certA)
 		var cfg *tls.Config
 		handshakes := 0
-		handshake := func() {
+		logger := askingLog(4, func() {
 			handshakes++
-			if handshakes > 2 {
-				t.Fatal("a handshake of the log logs another failure, want one for each interval")
-			}
 			if cert, err := cfg.GetClientCertificate(&tls.CertificateRequestInfo{}); err != nil ||
 				commonName(t, cert) != certA {
 				t.Errorf("handshake %d served %v, %v, want %s", handshakes, cert, err, certA)
 			}
-		}
+		})
 		cfg, err := LoadClientTLS(&ClientTLSConfig{
-			ErrorLog: slog.New(callHandler(handshake)), CertFile: certFile, KeyFile: keyFile, Interval: time.Hour,
+			ErrorLog: logger, CertFile: certFile, KeyFile: keyFile, Interval: time.Hour,
 		})
 		if err != nil {
 			t.Fatalf("LoadClientTLS = %v, want a config", err)
 		}
 		writeFile(t, keyFile, []byte("garbage"))
 		time.Sleep(time.Hour)
-		handshake()
-		if handshakes != 2 {
-			t.Fatalf("handshakes = %d, want that after the failure and that of its log", handshakes)
+		logger.Info("a line of the program")
+		time.Sleep(time.Hour)
+		cert, err := cfg.GetClientCertificate(&tls.CertificateRequestInfo{})
+		synctest.Wait()
+		if err != nil || commonName(t, cert) != certA || handshakes != 3 {
+			t.Fatalf("last handshake served %v, %v after %d of the log, want %s after 3: the line and two failures",
+				cert, err, handshakes, certA)
 		}
 	})
 }
@@ -287,10 +291,10 @@ func TestNewCertReloader(t *testing.T) {
 	}
 }
 
-// TestCertReloaderServeInterleaved pauses a due handshake after its load while
+// TestCertReloaderReloadInterleaved pauses a due handshake after its load while
 // another reloads and publishes: a paused reload that reads b publishes it, and
 // one that fails serves the published pair and leaves it due as it is.
-func TestCertReloaderServeInterleaved(t *testing.T) {
+func TestCertReloaderReloadInterleaved(t *testing.T) {
 	renew := func(t *testing.T, dir, _ string) {
 		t.Helper()
 		writeKeyPair(t, dir, certB)
@@ -315,7 +319,7 @@ func TestCertReloaderServeInterleaved(t *testing.T) {
 				interval: time.Hour}
 			r.pair.Store(&loadedCert{cert: &cert, due: time.Now()})
 			resume := pauseAfter(r.pair.Load, func(cur *loadedCert) *tls.Certificate {
-				return r.serve(t.Context(), cur)
+				return r.reload(t.Context(), cur)
 			})
 			tc.other(t, dir, keyFile)
 			other, err := r.clientCertificate(&tls.CertificateRequestInfo{})
@@ -333,34 +337,49 @@ func TestCertReloaderServeInterleaved(t *testing.T) {
 	}
 }
 
-// TestCertReloaderReloadLogsUnderTheContext warns of a failed reload under the
-// context reload gets, which a handshake takes from its dial.
+// TestCertReloaderReloadOver fails the reload of a handshake that is over: the failure
+// is logged under the values of its context.
+func TestCertReloaderReloadOver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logged atomic.Int32
+		r := newCertReloader(&ClientTLSConfig{ErrorLog: slog.New(markHandler{records: &logged})}, nil)
+		ctx, cancel := context.WithCancel(markedContext(t))
+		cancel()
+		r.reload(ctx, r.pair.Load())
+		synctest.Wait()
+		if logged.Load() != 1 {
+			t.Fatalf("records in a marked context that has not ended = %d, want 1", logged.Load())
+		}
+	})
+}
+
+// TestCertReloaderReloadLogsUnderTheContext warns of a failed reload under the values
+// of the context that the handshake of a connection gets.
 func TestCertReloaderReloadLogsUnderTheContext(t *testing.T) {
-	dir := t.TempDir()
-	certFile, keyFile := writeKeyPair(t, dir, certA)
-	var logged atomic.Int32
-	cfg, err := LoadClientTLS(&ClientTLSConfig{ErrorLog: slog.New(markHandler{records: &logged}), CertFile: certFile,
-		KeyFile: keyFile, Interval: time.Nanosecond})
-	if err != nil {
-		t.Fatalf("LoadClientTLS = %v, want a config", err)
-	}
-	writeFile(t, keyFile, []byte("garbage"))
-	srv := httptest.NewUnstartedServer(http.NotFoundHandler())
-	srv.TLS = &tls.Config{ClientAuth: tls.RequireAnyClientCert, MinVersion: tls.VersionTLS12}
-	// The server may still read the handshake when the client hangs up.
-	srv.Config.ErrorLog = log.New(io.Discard, "", 0)
-	srv.StartTLS()
-	defer srv.Close()
-	transport, ok := srv.Client().Transport.(*http.Transport)
-	if !ok {
-		t.Fatalf("test server transport = %T, want *http.Transport", srv.Client().Transport)
-	}
-	cfg.RootCAs = transport.TLSClientConfig.RootCAs
-	conn, err := (&tls.Dialer{Config: cfg}).DialContext(markedContext(t), "tcp", srv.Listener.Addr().String())
-	if err != nil {
-		t.Fatalf("DialContext = %v, want a connection", err)
-	}
-	if err := conn.Close(); err != nil || logged.Load() != 1 {
-		t.Fatalf("Close = %v after %d warnings under the dial's context, want nil after 1", err, logged.Load())
-	}
+	synctest.Test(t, func(t *testing.T) {
+		certFile, keyFile := writeKeyPair(t, t.TempDir(), certA)
+		pair, err := loadKeyPair(certFile, keyFile)
+		if err != nil {
+			t.Fatalf("loadKeyPair = %v, want the pair", err)
+		}
+		var logged atomic.Int32
+		cfg, err := LoadClientTLS(&ClientTLSConfig{ErrorLog: slog.New(markHandler{records: &logged}),
+			CertFile: certFile, KeyFile: keyFile, CAFile: certFile, Interval: time.Minute})
+		if err != nil {
+			t.Fatalf("LoadClientTLS = %v, want a config", err)
+		}
+		cfg.ServerName = certA
+		writeFile(t, keyFile, []byte("garbage"))
+		time.Sleep(time.Minute)
+		clientEnd, serverEnd := net.Pipe()
+		server := tls.Server(serverEnd, &tls.Config{Certificates: []tls.Certificate{pair},
+			MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAnyClientCert, SessionTicketsDisabled: true})
+		served := make(chan error, 1)
+		go func() { served <- server.HandshakeContext(t.Context()) }()
+		err = errors.Join(tls.Client(clientEnd, cfg).HandshakeContext(markedContext(t)), <-served)
+		synctest.Wait()
+		if err != nil || logged.Load() != 1 {
+			t.Fatalf("handshake = %v with %d records in its context, want nil with 1", err, logged.Load())
+		}
+	})
 }
