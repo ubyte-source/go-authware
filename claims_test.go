@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -33,13 +34,17 @@ func testPolicy() *claimPolicy {
 // TestClaimPolicyValidateClaimsWideSkew grants a skew of an hour whole, to an exp
 // before now and to an nbf and an iat after it, all of them within a second.
 func TestClaimPolicyValidateClaimsWideSkew(t *testing.T) {
-	p := testPolicy()
-	p.skew = time.Hour
-	edge := mustJSON(t, claimsWith(map[string]any{claimExp: testUnix - hourSeconds + 0.5,
-		testClaimNbf: testUnix + hourSeconds + 0.5, claimIat: testUnix + hourSeconds + 0.5}))
-	if c, err := p.validateClaims(edge, time.Unix(testUnix, 0).Add(time.Second/2)); err != nil {
-		t.Fatalf("validateClaims(times an hour off) = %+v, %v; want nil under a skew of an hour", c, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Until(time.Unix(testUnix, 0)))
+		p := testPolicy()
+		p.skew = time.Hour
+		edge := mustJSON(t, claimsWith(map[string]any{claimExp: testUnix - hourSeconds + 0.5,
+			testClaimNbf: testUnix + hourSeconds + 0.5, claimIat: testUnix + hourSeconds + 0.5}))
+		time.Sleep(time.Second / 2)
+		if c, err := p.validateClaims(edge); err != nil {
+			t.Fatalf("validateClaims(times an hour off) = %+v, %v; want nil under a skew of an hour", c, err)
+		}
+	})
 }
 
 // TestClaimPolicyValidateClaimsExact refuses an issuer, and an audience alone or in an
@@ -47,7 +52,7 @@ func TestClaimPolicyValidateClaimsWideSkew(t *testing.T) {
 func TestClaimPolicyValidateClaimsExact(t *testing.T) {
 	refused := func(claim string, value any, want error) {
 		payload := mustJSON(t, claimsWith(map[string]any{claim: value}))
-		if c, err := testPolicy().validateClaims(payload, time.Unix(testUnix, 0)); !errors.Is(err, want) {
+		if c, err := testPolicy().validateClaims(payload); !errors.Is(err, want) {
 			t.Errorf("validateClaims(%s: %q) = %+v, %v, want %v", claim, value, c, err, want)
 		}
 	}
@@ -63,44 +68,49 @@ func TestClaimPolicyValidateClaimsExact(t *testing.T) {
 // TestClaimPolicyValidateClaimsEncoding reads names and strings through their
 // escapes, and refuses a member that repeats another one through them.
 func TestClaimPolicyValidateClaimsEncoding(t *testing.T) {
-	now := time.Unix(testUnix, 0)
-	valid := `{"iss":"` + strings.ReplaceAll(testIssuerURL, "/", `\/`) + `","aud":["` + escape('m') +
-		testMCPServer[1:] + `"],"exp":1800000060,"scp":["a\/b"],`
-	c, err := testPolicy().validateClaims(valid+`"sub":"`+escape('u')+testUser[1:]+`"}`, now)
-	if err != nil || c.subject != testUser || !slices.Equal(c.scopes, []string{"a/b"}) {
-		t.Errorf("validateClaims(escaped strings) = %+v, %v, want subject %s and scope a/b", c, err, testUser)
-	}
-	c, err = testPolicy().validateClaims(valid+`"sub":"a","s`+escape('u')+`b":"b"}`, now)
-	if !errors.Is(err, errClaimsShape) || !reflect.ValueOf(c).IsZero() {
-		t.Errorf("validateClaims(sub repeated through an escape) = %+v, %v, want the zero claims, errClaimsShape", c,
-			err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Until(time.Unix(testUnix, 0)))
+		valid := `{"iss":"` + strings.ReplaceAll(testIssuerURL, "/", `\/`) + `","aud":["` + escape('m') +
+			testMCPServer[1:] + `"],"exp":1800000060,"scp":["a\/b"],`
+		c, err := testPolicy().validateClaims(valid + `"sub":"` + escape('u') + testUser[1:] + `"}`)
+		if err != nil || c.subject != testUser || !slices.Equal(c.scopes, []string{"a/b"}) {
+			t.Errorf("validateClaims(escaped strings) = %+v, %v, want subject %s and scope a/b", c, err, testUser)
+		}
+		c, err = testPolicy().validateClaims(valid + `"sub":"a","s` + escape('u') + `b":"b"}`)
+		if !errors.Is(err, errClaimsShape) || !reflect.ValueOf(c).IsZero() {
+			t.Errorf("validateClaims(sub repeated through an escape) = %+v, %v, want the zero claims, errClaimsShape",
+				c, err)
+		}
+	})
 }
 
 // TestClaimPolicyValidateClaimsNamesTheClaim compares the whole refusal of each claim
 // that holds a boolean, of no audience, and of a scope and a subject out of form.
 func TestClaimPolicyValidateClaimsNamesTheClaim(t *testing.T) {
 	t.Parallel()
-	refused := func(claim string, value any, want error, text string) {
-		members := map[string]any{claimSub: nil, testClaimAzp: "z", claimScope: nil}
-		members[claim] = value
-		_, err := testPolicy().validateClaims(mustJSON(t, claimsWith(members)), time.Unix(testUnix, 0))
-		if !errors.Is(err, want) || err.Error() != text {
-			t.Errorf("validateClaims(%s: %#v) = %v, want %s", claim, value, err, text)
-		}
-	}
 	const noString, noTime = " is not a string", " is not a time"
 	const noStrings = " is neither a string nor an array of strings"
-	for claim, not := range map[string]string{
-		claimIss: noString, claimSub: noString, claimClientID: noString, testClaimAzp: noString,
-		claimScope: noString, claimExp: noTime, testClaimNbf: noTime, claimIat: noTime, claimAud: noStrings,
-		claimScp: noStrings,
-	} {
-		refused(claim, true, errMalformedClaims, "malformed JWT claims: "+claim+not)
-	}
-	refused(claimAud, nil, errAudience, "invalid token audience: no aud")
-	refused(claimScope, "a\tb", errMalformedClaims, "malformed JWT claims: a scope is not a scope token")
-	refused(claimSub, " ", errMalformedClaims, "malformed JWT claims: the subject is not a header value")
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(time.Until(time.Unix(testUnix, 0)))
+		refused := func(claim string, value any, want error, text string) {
+			members := map[string]any{claimSub: nil, testClaimAzp: "z", claimScope: nil}
+			members[claim] = value
+			_, err := testPolicy().validateClaims(mustJSON(t, claimsWith(members)))
+			if !errors.Is(err, want) || err.Error() != text {
+				t.Errorf("validateClaims(%s: %#v) = %v, want %s", claim, value, err, text)
+			}
+		}
+		for claim, not := range map[string]string{
+			claimIss: noString, claimSub: noString, claimClientID: noString, testClaimAzp: noString,
+			claimScope: noString, claimExp: noTime, testClaimNbf: noTime, claimIat: noTime, claimAud: noStrings,
+			claimScp: noStrings,
+		} {
+			refused(claim, true, errMalformedClaims, "malformed JWT claims: "+claim+not)
+		}
+		refused(claimAud, nil, errAudience, "invalid token audience: no aud")
+		refused(claimScope, "a\tb", errMalformedClaims, "malformed JWT claims: a scope is not a scope token")
+		refused(claimSub, " ", errMalformedClaims, "malformed JWT claims: the subject is not a header value")
+	})
 }
 
 func TestNumericDate(t *testing.T) {
@@ -177,14 +187,16 @@ func FuzzClaimPolicyValidateClaims(f *testing.F) {
 	f.Add(mustJSON(f, testClaims()) + "x")
 	f.Add(strings.TrimSuffix(mustJSON(f, testClaims()), "}") + `,"x":{"a":1,"a":1}}`)
 	f.Add(strings.TrimSuffix(mustJSON(f, testClaims()), "}") + `,"x":1e400,"y":[{"a":-1E+999}]}`)
-	now := time.Unix(testUnix, 0)
 	f.Fuzz(func(t *testing.T, payload string) {
-		c, err := testPolicy().validateClaims(payload, now)
-		want, wantErr := referenceClaims(payload)
-		if !errors.Is(err, wantErr) || (wantErr == nil) != (err == nil) || c.subject != want.subject ||
-			!slices.Equal(c.scopes, want.scopes) {
-			t.Fatalf("validateClaims(%q) = %+v, %v; want %+v, %v", payload, c, err, want, wantErr)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			time.Sleep(time.Until(time.Unix(testUnix, 0)))
+			c, err := testPolicy().validateClaims(payload)
+			want, wantErr := referenceClaims(payload)
+			if !errors.Is(err, wantErr) || (wantErr == nil) != (err == nil) || c.subject != want.subject ||
+				!slices.Equal(c.scopes, want.scopes) {
+				t.Fatalf("validateClaims(%q) = %+v, %v; want %+v, %v", payload, c, err, want, wantErr)
+			}
+		})
 	})
 }
 

@@ -92,8 +92,8 @@ type rawClaims struct {
 }
 
 // validateClaims parses payload, a UTF-8 JSON object with unique member
-// names, and checks it against p at now.
-func (p *claimPolicy) validateClaims(payload string, now time.Time) (tokenClaims, error) {
+// names, and checks it against p and the clock.
+func (p *claimPolicy) validateClaims(payload string) (tokenClaims, error) {
 	var raw rawClaims
 	if err := jsonobj.Iterate(payload, errClaimsShape, raw.set); err != nil {
 		return tokenClaims{}, err
@@ -104,7 +104,7 @@ func (p *claimPolicy) validateClaims(payload string, now time.Time) (tokenClaims
 	if err := p.checkIdentity(&raw); err != nil {
 		return tokenClaims{}, err
 	}
-	if err := p.checkTimes(&raw, now); err != nil {
+	if err := p.checkTimes(&raw, time.Now()); err != nil {
 		return tokenClaims{}, err
 	}
 	subject, err := raw.subject()

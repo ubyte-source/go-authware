@@ -305,7 +305,6 @@ func tokenText(err error) string {
 }
 
 func (a *oauthAuthenticator) validateToken(ctx context.Context, raw string) (*Identity, error) {
-	now := time.Now()
 	buf, ok := a.buffers.Get().(*[]byte)
 	if !ok {
 		buf = new([]byte)
@@ -322,7 +321,7 @@ func (a *oauthAuthenticator) validateToken(ctx context.Context, raw string) (*Id
 	if a.accessType && !tok.header.accessType {
 		return nil, errAccessType
 	}
-	key, err := a.resolver.key(ctx, tok.header.kid, alg, now)
+	key, err := a.resolver.key(ctx, tok.header.kid, alg, time.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -330,7 +329,7 @@ func (a *oauthAuthenticator) validateToken(ctx context.Context, raw string) (*Id
 	if err != nil {
 		return nil, err
 	}
-	c, err := a.policy.validateClaims(tok.claims, now)
+	c, err := a.policy.validateClaims(tok.claims)
 	if err != nil {
 		return nil, err
 	}

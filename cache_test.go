@@ -68,8 +68,9 @@ func runCacheSteps(t *testing.T, c *cache[int32], src *countingSource, steps []c
 	}
 }
 
-// TestCacheGetStale serves the last value for 24 h while refetches fail: each starts
-// 30s after the failure of the one before, however long that took.
+// TestCacheGetStale serves the last value for 24 h while refetches fail, and none once
+// a refetch ends past them: each starts 30s after the failure of the one before,
+// however long that took.
 func TestCacheGetStale(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		src := &countingSource{takes: 2 * fetchPause}
@@ -81,6 +82,7 @@ func TestCacheGetStale(t *testing.T) {
 			{at: ttl, result: 1, fetches: 2},
 			{at: ttl + backoff - time.Nanosecond, result: 1, fetches: 2},
 			{at: ttl + backoff, result: 1, fetches: 3},
+			{at: staleLimit - src.takes - time.Nanosecond, result: 1, fetches: 4},
 			{at: staleLimit - time.Nanosecond, result: 1, fetches: 4},
 			{at: staleLimit, want: errRetryBackoff, fetches: 4},
 			{at: staleLimit + backoff, want: errUpstream, fetches: 5},
@@ -88,6 +90,8 @@ func TestCacheGetStale(t *testing.T) {
 		})
 		src.failing.Store(false)
 		runCacheSteps(t, c, src, []cacheStep{{at: staleLimit + 2*backoff, result: 6, fetches: 6}})
+		src.failing.Store(true)
+		runCacheSteps(t, c, src, []cacheStep{{at: 2*staleLimit + 2*backoff - src.takes, want: errUpstream, fetches: 7}})
 	})
 }
 
