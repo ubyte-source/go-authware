@@ -194,15 +194,11 @@ func (s nameSet) maskParams(vals url.Values) url.Values {
 // maskedParam reports whether the query parameter name, in any case, is in s
 // or carries a credential.
 func (s nameSet) maskedParam(name string) bool {
-	for _, credential := range [...]string{
+	credentials := nameSet{
 		oauthwire.ParamAccessToken, oauthwire.ParamRefreshToken, oauthwire.ParamIDToken, paramCode,
 		paramCodeVerifier, oauthwire.ParamClientSecret, "client_assertion", "password", "api_key",
-	} {
-		if strings.EqualFold(name, credential) {
-			return true
-		}
 	}
-	return s.has(name)
+	return credentials.has(name) || s.has(name)
 }
 
 // maskUserinfo renders u with its password, when it has one, as
