@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ubyte-source/go-jsonfast"
+
 	"github.com/ubyte-source/go-authware/v2/internal/jsonobj"
 	"github.com/ubyte-source/go-authware/v2/internal/oauthwire"
 )
@@ -66,8 +68,8 @@ func expired(c *http.Cookie, now time.Time) bool {
 		return true
 	}
 	date := c.RawExpires
-	if _, rest, named := strings.Cut(date, ", "); named {
-		date = rest
+	if _, rest, named := strings.Cut(date, ","); named {
+		date = strings.TrimLeft(rest, " ")
 	}
 	for _, layout := range [...]string{
 		"2 Jan 2006 15:04:05 MST", "2-Jan-2006 15:04:05 MST", "2-Jan-06 15:04:05 MST", time.ANSIC,
@@ -83,44 +85,23 @@ func (a *loginAnswer) header(name string) (string, error) {
 	return required(a.Header.Get(name), "header "+name)
 }
 
-// memberWalk finds the value at names, each a member of the one before, in one walk
-// over the tokens of a JSON object.
-type memberWalk struct {
-	names []string
-	// depth counts the open objects and arrays, and met the names whose object is open.
-	depth, met int
-	// found is the value, or its opener.
-	found string
-}
-
-// take reads the next token, which starts the member name unless this is empty.
-func (w *memberWalk) take(name, token string) {
-	at := w.depth == w.met+1 && name == w.names[w.met]
-	last := w.met == len(w.names)-1
-	switch {
-	case at && last:
-		w.found = token
-	case at && token == "{":
-		w.met++
-	}
-	switch token {
-	case "{", "[":
-		w.depth++
-	case "}", "]":
-		w.depth--
-		w.met = min(w.met, w.depth-1)
-	}
-}
-
 // member returns the string at path, member names joined by dots, in the JSON object
 // of the body.
 func (a *loginAnswer) member(path string) (string, error) {
-	w := memberWalk{names: strings.Split(path, ".")}
-	err := jsonobj.Walk(string(a.Body), jsonobj.Refusal(ErrInvalidTokenResponse), w.take)
-	var value string
-	if err == nil && w.found != "" {
-		value, err = jsonobj.String(path, w.found, ErrInvalidTokenResponse)
+	body := string(a.Body)
+	ignore := func(_, _ string) error { return nil }
+	if err := jsonobj.Iterate(body, jsonobj.Refusal(ErrInvalidTokenResponse), ignore); err != nil {
+		return "", err
 	}
+	at := jsonfast.CursorOf(body)
+	for name := range strings.SplitSeq(path, ".") {
+		at, _ = at.FindMember(name)
+	}
+	raw, there := at.Raw()
+	if !there {
+		return required("", "member "+path)
+	}
+	value, err := jsonobj.String(path, raw, ErrInvalidTokenResponse)
 	if err != nil {
 		return "", err
 	}
