@@ -1,6 +1,7 @@
 package authware
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ubyte-source/go-authware/v2/internal/netguard"
@@ -172,6 +174,24 @@ func TestNewIssuer(t *testing.T) {
 		guarded(caller) {
 		t.Fatalf("newIssuer = %+v, want %+v with the caller's client untouched and no log", got, want)
 	}
+}
+
+// TestIssuerFetch stalls a fetch until its context ends: its failure is logged once,
+// under its values in a context that goes on.
+func TestIssuerFetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logs logCapture
+		iss := newIssuer(&Config{ErrorLog: slog.New(&logs), OAuth: OAuthConfig{Issuer: testIssuerURL},
+			HTTPClient: &http.Client{Transport: roundTripFunc(stall)}})
+		ctx, cancel := context.WithTimeout(marked(t), time.Second)
+		defer cancel()
+		_, err := iss.fetch(ctx, time.Now())
+		synctest.Wait()
+		if got := logs.logged(); !logs.warned("authware: metadata fetch failed", err) ||
+			!errors.Is(err, context.DeadlineExceeded) || !got[0].inMarked {
+			t.Fatalf("fetch = %v, logged %+v, want one warning in a marked context that has not ended", err, got)
+		}
+	})
 }
 
 // FuzzFetchMetadata checks every document of the issuer testIssuerURL

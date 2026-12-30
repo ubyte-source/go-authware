@@ -29,15 +29,11 @@ var errRefreshBackoff = errors.New(errPrefix + "token refresh backing off after 
 type cacheConfig struct {
 	// resume returns the instant from which another refresh may follow one that failed
 	// with err at now.
-	resume  func(err error, now time.Time) time.Time
-	log     *slog.Logger
+	resume func(err error, now time.Time) time.Time
+	// report logs err, the failure of a refresh.
+	report  func(ctx context.Context, err error)
 	skew    time.Duration
 	timeout time.Duration
-}
-
-// Report logs err, the failure of a refresh.
-func (c *cacheConfig) Report(ctx context.Context, err error) {
-	c.log.LogAttrs(ctx, slog.LevelWarn, errPrefix+"token refresh failed", slog.Any("error", err))
 }
 
 // CacheOption configures NewCachedSource.
@@ -64,7 +60,15 @@ func WithTimeout(d time.Duration) CacheOption {
 // WithErrorLog sets the logger that receives, at warn level, the cause of
 // every failed refresh; nil, the default, logs nothing.
 func WithErrorLog(log *slog.Logger) CacheOption {
-	return cacheOption(func(c *cacheConfig) { c.log = log })
+	return cacheOption(func(c *cacheConfig) { c.report = reportTo(log) })
+}
+
+// reportTo returns the report of failed refreshes to log, or to nowhere when it is nil.
+func reportTo(log *slog.Logger) func(ctx context.Context, err error) {
+	log = cmp.Or(log, slog.New(slog.DiscardHandler))
+	return func(ctx context.Context, err error) {
+		log.LogAttrs(ctx, slog.LevelWarn, errPrefix+"token refresh failed", slog.Any("error", err))
+	}
 }
 
 // entry pairs a token with the instant it becomes due for refresh, a zero
@@ -105,7 +109,7 @@ type CachedSource struct {
 // each wrapping ErrInvalidConfig. Concurrent refreshes share one upstream call,
 // and a token already expired when it arrives counts as a failed refresh.
 func NewCachedSource(src TokenSource, opts ...CacheOption) (*CachedSource, error) {
-	cfg := &cacheConfig{resume: resumeAfter, skew: defaultCacheSkew}
+	cfg := &cacheConfig{resume: resumeAfter, report: reportTo(nil), skew: defaultCacheSkew}
 	for _, opt := range opts {
 		if opt != nil {
 			opt.applyCache(cfg)
@@ -121,13 +125,7 @@ func NewCachedSource(src TokenSource, opts ...CacheOption) (*CachedSource, error
 		return nil, err
 	}
 	cfg.timeout = cmp.Or(cfg.timeout, defaultTimeout)
-	cfg.log = cmp.Or(cfg.log, slog.New(slog.DiscardHandler))
-	return cfg.source(src, cfg), nil
-}
-
-// source returns the CachedSource of src under c; to receives each failed refresh.
-func (c *cacheConfig) source(src TokenSource, to flight.Reporter) *CachedSource {
-	return &CachedSource{src: src, settings: c, group: flight.Group[*Token]{Failures: to}}
+	return &CachedSource{src: src, settings: cfg}, nil
 }
 
 // Token returns the cached token or refreshes it. After a failed refresh no
@@ -186,7 +184,10 @@ func (c *CachedSource) fetch(ctx context.Context) (*Token, error) {
 	if seen != nil && seen.fresh() {
 		return seen.tok, nil
 	}
-	tok, now, err := unexpiredToken(ctx, c.src)
+	tok, err := flight.Call(func() (*Token, error) { return unexpiredToken(ctx, c.src) }, func(err error) {
+		c.settings.report(context.WithoutCancel(ctx), err)
+	})
+	now := time.Now()
 	if err != nil {
 		c.failure.Store(&err)
 		c.backoff.Hold(c.settings.resume(err, now))
@@ -222,13 +223,12 @@ func resumeAfter(_ error, now time.Time) time.Time {
 // errRefreshedExpired refuses a refreshed token expired when its answer arrives.
 var errRefreshedExpired = fmt.Errorf(errPrefix+"token refresh: %w: token already expired", ErrInvalidTokenResponse)
 
-// unexpiredToken fetches the token of src and returns the instant its answer
-// arrived, refusing a token expired at that instant.
-func unexpiredToken(ctx context.Context, src TokenSource) (*Token, time.Time, error) {
+// unexpiredToken fetches the token of src, refusing one already expired when its answer
+// arrives.
+func unexpiredToken(ctx context.Context, src TokenSource) (*Token, error) {
 	tok, err := fetchToken(ctx, src)
-	now := time.Now()
-	if err == nil && !tok.Expires.IsZero() && !now.Before(tok.Expires) {
-		return nil, now, errRefreshedExpired
+	if err == nil && !tok.Expires.IsZero() && !time.Now().Before(tok.Expires) {
+		return nil, errRefreshedExpired
 	}
-	return tok, now, err
+	return tok, err
 }

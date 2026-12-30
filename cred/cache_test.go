@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"net/http"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -46,14 +48,22 @@ func TestNewCachedSource(t *testing.T) {
 	}
 }
 
+// TestNewCachedSourceDefaults gets no logger, then a nil one: a failure is logged
+// nowhere, not even to the default one.
 func TestNewCachedSourceDefaults(t *testing.T) {
-	c, err := NewCachedSource(&sequence{}, WithTimeout(0), WithErrorLog(nil))
-	if err != nil {
-		t.Fatalf(wantCache, err)
-	}
-	if got := c.settings; got.skew != wantSkew || got.timeout != wantTimeout ||
-		got.log.Enabled(t.Context(), slog.LevelError) {
-		t.Fatalf("defaults = %+v, want skew 30s, timeout 10s and a log that discards", got)
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	defer log.SetOutput(os.Stderr)
+	for _, opt := range []CacheOption{nil, WithErrorLog(nil)} {
+		c, err := NewCachedSource(&sequence{}, WithTimeout(0), opt)
+		if err != nil {
+			t.Fatalf(wantCache, err)
+		}
+		got := c.settings
+		got.report(t.Context(), errSource)
+		if got.skew != wantSkew || got.timeout != wantTimeout || logs.Len() != 0 {
+			t.Fatalf("defaults = %+v, logged %q, want skew 30s, timeout 10s and nothing", got, logs.String())
+		}
 	}
 }
 
@@ -118,6 +128,7 @@ func TestWithErrorLog(t *testing.T) {
 			time.Sleep(pause / 2)
 		}
 		const want = `level=WARN msg="cred: token refresh failed" error="test: source failed"`
+		synctest.Wait()
 		got := logs.String()
 		if !errors.Is(first, errSource) || strings.Count(got, want) != 3 || strings.Count(got, "\n") != 3 {
 			t.Fatalf("first Token = %v, log = %q, want each of the three failed refreshes warned once", first, got)
@@ -125,19 +136,25 @@ func TestWithErrorLog(t *testing.T) {
 	})
 }
 
-// TestWithErrorLogAsks lets the log of a failed refresh ask the same source for a
-// token, as one that sends its records with it does: it has the failure at once.
+// TestWithErrorLogAsks has the log of a program send each record with a token of the
+// source that logs to it: a line of the program has the failure of the refresh, and the
+// record of that failure the pause after it, both at once.
 func TestWithErrorLogAsks(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var c *CachedSource
-		var asked error
-		asking := callHandler(func() { _, asked = c.Token(t.Context()) })
-		c, src := newCache(t, time.Hour, WithErrorLog(slog.New(asking)))
+		var asked []error
+		logger := askingLog(2, func() {
+			_, err := c.Token(t.Context())
+			asked = append(asked, err)
+		})
+		c, src := newCache(t, time.Hour, WithErrorLog(logger))
 		src.fail(errSource)
 		start := time.Now()
-		if _, err := c.Token(t.Context()); !errors.Is(err, errSource) || !errors.Is(asked, errRefreshBackoff) ||
-			time.Since(start) != 0 {
-			t.Fatalf("Token = %v and %v to the log after %v, want errSource and errRefreshBackoff at once", err, asked,
+		logger.Info("a line of the program")
+		synctest.Wait()
+		if len(asked) != 2 || !errors.Is(asked[0], errSource) || errors.Is(asked[0], errRefreshBackoff) ||
+			!errors.Is(asked[1], errRefreshBackoff) || time.Since(start) != 0 {
+			t.Fatalf("Token = %v to the log after %v, want errSource, then errRefreshBackoff, at once", asked,
 				time.Since(start))
 		}
 	})
@@ -276,7 +293,7 @@ func TestCachedSourceTokenBackoffWrapsTheFailure(t *testing.T) {
 			return resumeAfter(cause, now)
 		}
 		var logged atomic.Int32
-		c.settings.log = slog.New(markHandler{records: &logged})
+		c.settings.report = reportTo(slog.New(markHandler{records: &logged}))
 		ctx := markedContext(t)
 		c.Invalidate(nextToken(t, c))
 		time.Sleep(time.Second)
@@ -285,6 +302,7 @@ func TestCachedSourceTokenBackoffWrapsTheFailure(t *testing.T) {
 		for i, cause := range causes {
 			src.fail(cause)
 			_, err := c.Token(ctx)
+			synctest.Wait()
 			if n := int(logged.Load()); !errors.Is(err, cause) || err.Error() != cause.Error() || n != i+1 {
 				t.Fatalf("Token(failing) = %v with %d failures logged, want %v alone with %d", err, n, cause, i+1)
 			}
@@ -383,8 +401,9 @@ func TestCachedSourceTokenTimeout(t *testing.T) {
 			}
 			start := time.Now()
 			_, err = c.Token(markedContext(t))
-			if waited := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || waited != bound ||
-				logged.Load() != 1 {
+			waited := time.Since(start)
+			synctest.Wait()
+			if !errors.Is(err, context.DeadlineExceeded) || waited != bound || logged.Load() != 1 {
 				t.Errorf("Token = %v after %v with %d records, want context.DeadlineExceeded after %v with one", err,
 					waited, logged.Load(), bound)
 			}
@@ -624,8 +643,7 @@ func TestCachedSourceFetchExpired(t *testing.T) {
 }
 
 // TestUnexpiredToken passes a token that expires after its answer arrives, not one
-// that expires as it does or before, nor none, and returns the instant of arrival; the
-// answer takes 10s.
+// that expires as it does or before, nor none; the answer takes 10s.
 func TestUnexpiredToken(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const delay = 10 * time.Second
@@ -638,17 +656,15 @@ func TestUnexpiredToken(t *testing.T) {
 				time.Sleep(delay)
 				return &Token{Value: secret.New(seq1), Expires: start.Add(lifetime)}, nil
 			})
-			tok, arrived, err := unexpiredToken(t.Context(), src)
-			if !errors.Is(err, want) || (tok == nil) != (want != nil) || !arrived.Equal(start.Add(delay)) {
-				t.Errorf("unexpiredToken(living %v, answered in %v) = %v, %v, arrived %v; want %v, arrived %v",
-					lifetime, delay, tok, err, arrived.Sub(start), want, delay)
+			if tok, err := unexpiredToken(t.Context(), src); !errors.Is(err, want) || (tok == nil) != (want != nil) {
+				t.Errorf("unexpiredToken(living %v, answered in %v) = %v, %v, want %v", lifetime, delay, tok, err, want)
 			}
 		}
 		const text = "cred: token refresh: invalid token response: token already expired"
 		if errRefreshedExpired.Error() != text {
 			t.Errorf("errRefreshedExpired = %v, want %s", errRefreshedExpired, text)
 		}
-		if tok, _, err := unexpiredToken(t.Context(), nilSource{}); tok != nil || !errors.Is(err, ErrNoToken) {
+		if tok, err := unexpiredToken(t.Context(), nilSource{}); tok != nil || !errors.Is(err, ErrNoToken) {
 			t.Errorf("unexpiredToken(no token) = %v, %v, want nil, ErrNoToken", tok, err)
 		}
 	})

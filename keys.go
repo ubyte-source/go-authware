@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/ubyte-source/go-authware/v2/internal/flight"
 	"github.com/ubyte-source/go-authware/v2/internal/retry"
 )
 
@@ -104,11 +105,10 @@ func (s *keySource) fetch(ctx context.Context, now time.Time) (*jwkSet, error) {
 		}
 		jwksURL = md.jwksURI
 	}
-	set, err := s.download(ctx, jwksURL)
-	if err != nil {
-		s.idp.log.LogAttrs(ctx, slog.LevelWarn, errPrefix+"key fetch failed", slog.Any("error", err))
-	}
-	return set, err
+	return flight.Call(func() (*jwkSet, error) { return s.download(ctx, jwksURL) }, func(err error) {
+		s.idp.log.LogAttrs(context.WithoutCancel(ctx), slog.LevelWarn, errPrefix+"key fetch failed",
+			slog.Any("error", err))
+	})
 }
 
 // errNoJWKSURI refuses issuer metadata that names no JWKS.

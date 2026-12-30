@@ -677,13 +677,15 @@ func (m *markedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		Body: io.NopCloser(strings.NewReader(okToken))}, nil
 }
 
-// markHandler is a slog.Handler that enables only a marked context and counts
-// the records it handles.
+// markHandler is a slog.Handler that enables only a marked context that has not ended
+// and counts the records it handles.
 type markHandler struct {
 	records *atomic.Int32
 }
 
-func (markHandler) Enabled(ctx context.Context, _ slog.Level) bool { return isMarked(ctx) }
+func (markHandler) Enabled(ctx context.Context, _ slog.Level) bool {
+	return isMarked(ctx) && ctx.Err() == nil
+}
 
 func (h markHandler) Handle(context.Context, slog.Record) error {
 	h.records.Add(1)
@@ -707,6 +709,20 @@ func (h callHandler) Handle(context.Context, slog.Record) error {
 func (h callHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 
 func (h callHandler) WithGroup(string) slog.Handler { return h }
+
+// askingLog returns a log that writes one record at a time, as the handlers of log/slog
+// do, and calls ask for each of the first n.
+func askingLog(n int, ask func()) *slog.Logger {
+	turn := make(chan struct{}, 1)
+	return slog.New(callHandler(func() {
+		turn <- struct{}{}
+		defer func() { <-turn }()
+		if n > 0 {
+			n--
+			ask()
+		}
+	}))
+}
 
 // pauseAfter runs load on a goroutine of its own and returns, once load has
 // returned, a resume function that lets the goroutine pass the result to

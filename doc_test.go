@@ -29,6 +29,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -840,21 +841,24 @@ func (p *fakeIDP) received() []idpRequest {
 	return slices.Clone(p.requests)
 }
 
-// logRecord is what a logCapture keeps of a record: level, message, the error among its
-// attributes, how many these are and whether its context carries the mark.
+// logRecord is what a logCapture keeps of a record: level, message, the file that logs
+// it, the error among its attributes, how many these are and whether its context
+// carries the mark and has not ended.
 type logRecord struct {
 	level    slog.Level
 	msg      string
+	file     string
 	err      error
 	attrs    int
 	inMarked bool
 }
 
 // logCapture is a slog.Handler that keeps every record it handles; with onlyMarked
-// it handles only the info records of a marked context, and with hold it keeps each
-// record once hold closes.
+// it handles only the info records of a marked context, with hold it keeps each record
+// once hold closes, and it calls then after it kept each.
 type logCapture struct {
 	hold       chan struct{}
+	then       func()
 	mu         sync.Mutex
 	records    []logRecord
 	onlyMarked bool
@@ -866,14 +870,16 @@ func (c *logCapture) Enabled(ctx context.Context, level slog.Level) bool {
 	return !c.onlyMarked || isMarked(ctx) && level == slog.LevelInfo
 }
 
-// Handle keeps the level, message and error attribute of r, once hold closes.
+// Handle keeps what a logRecord holds of r, once hold closes, and calls then.
 //
 //nolint:gocritic // hugeParam: slog.Handler requires the Record by value
 func (c *logCapture) Handle(ctx context.Context, r slog.Record) error {
 	if c.hold != nil {
 		<-c.hold
 	}
-	rec := logRecord{level: r.Level, msg: r.Message, attrs: r.NumAttrs(), inMarked: isMarked(ctx)}
+	source, _ := runtime.CallersFrames([]uintptr{r.PC}).Next()
+	rec := logRecord{level: r.Level, msg: r.Message, file: filepath.Base(source.File), attrs: r.NumAttrs(),
+		inMarked: isMarked(ctx) && ctx.Err() == nil}
 	r.Attrs(func(a slog.Attr) bool {
 		if err, ok := a.Value.Any().(error); ok && a.Key == "error" {
 			rec.err = err
@@ -881,8 +887,11 @@ func (c *logCapture) Handle(ctx context.Context, r slog.Record) error {
 		return true
 	})
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.records = append(c.records, rec)
+	c.mu.Unlock()
+	if c.then != nil {
+		c.then()
+	}
 	return nil
 }
 
@@ -900,10 +909,11 @@ func (c *logCapture) logged() []logRecord {
 }
 
 // warned reports whether c kept one record for each cause, in order, and no other: a
-// warning with msg and nothing but an error that errorMatches the cause.
+// warning of a Go file with msg and nothing but an error that errorMatches the cause.
 func (c *logCapture) warned(msg string, causes ...error) bool {
 	return slices.EqualFunc(c.logged(), causes, func(rec logRecord, cause error) bool {
-		return rec.level == slog.LevelWarn && rec.msg == msg && rec.attrs == 1 && errorMatches(rec.err, cause)
+		return rec.level == slog.LevelWarn && rec.msg == msg && filepath.Ext(rec.file) == ".go" &&
+			rec.attrs == 1 && errorMatches(rec.err, cause)
 	})
 }
 

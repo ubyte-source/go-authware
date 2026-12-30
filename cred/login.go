@@ -17,7 +17,8 @@ type LoginConfig struct {
 	// cookie is used.
 	HTTPClient *http.Client
 	// ErrorLog receives, at warn level, every failed login with its tenant; nil, the
-	// default, logs nothing.
+	// default, logs nothing. The context of a record names the tenant of its request, so
+	// a handler that signs with this login names its own.
 	ErrorLog *slog.Logger
 	// URL is the login endpoint, which receives a POST.
 	URL string

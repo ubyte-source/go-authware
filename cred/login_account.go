@@ -60,8 +60,8 @@ func newAccount(e *loginEndpoint, log *slog.Logger, timeout time.Duration) *acco
 	}
 }
 
-// Report logs the logins that failed in err, the failure of a tenantLogin.
-func (a *account) Report(ctx context.Context, err error) {
+// report logs the logins that failed in err, the failure of a tenantLogin.
+func (a *account) report(ctx context.Context, err error) {
 	var held *heldError
 	if !errors.As(err, &held) {
 		return

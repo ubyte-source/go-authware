@@ -38,12 +38,12 @@ func TestNewKeySource(t *testing.T) {
 // its metadata and fails the download of a discovered and of a configured JWKS: each
 // failure is logged once, by its fetch, which returns no set.
 func TestKeySourceFetchLogsOnce(t *testing.T) {
-	const notFound = "answer refused: status 404"
+	const base, notFound = "https://" + testIssuerHost, "answer refused: status 404"
 	for _, tc := range []struct {
-		name, msg, jwksPath string
-		docs                map[string]func(string) string
-		cause               string
-		classes             []error
+		name, msg, jwksURL string
+		docs               map[string]func(string) string
+		cause              string
+		classes            []error
 	}{
 		{"failed discovery", "authware: metadata fetch failed", "", nil,
 			"discovery failed: " + notFound + "\n" + notFound, nil},
@@ -52,26 +52,34 @@ func TestKeySourceFetchLogsOnce(t *testing.T) {
 			"discovery failed: invalid server metadata: no jwks_uri", []error{errDiscovery, errMetadata}},
 		{"failed download", "authware: key fetch failed", "",
 			openIDDoc(func(b string) string { return metadataDoc(b, b) }), notFound, nil},
-		{"configured JWKS", "authware: key fetch failed", testJWKSPath, nil, notFound, nil},
+		{"configured JWKS", "authware: key fetch failed", testJWKSURL, nil, notFound, nil},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := newMetadataServer(t, tc.docs)
+		synctest.Test(t, func(t *testing.T) {
 			var logs logCapture
-			cfg := withDefaults(&Config{ErrorLog: slog.New(&logs), OAuth: OAuthConfig{Issuer: srv.URL}})
-			if tc.jwksPath != "" {
-				cfg.OAuth.JWKSURL = srv.URL + tc.jwksPath
-			}
+			oc := OAuthConfig{Issuer: base, JWKSURL: tc.jwksURL}
+			cfg := withDefaults(&Config{ErrorLog: slog.New(&logs), OAuth: oc})
+			cfg.HTTPClient = &http.Client{Transport: hostTransport{testIssuerHost: http.HandlerFunc(
+				func(w http.ResponseWriter, r *http.Request) {
+					doc, ok := tc.docs[r.URL.EscapedPath()]
+					if !ok {
+						http.NotFound(w, r)
+						return
+					}
+					writeBody(t, w, doc(base))
+				})}}
 			s, now := newKeySource(&cfg.OAuth, newIssuer(cfg)), time.Unix(testUnix, 1)
 			_, err := s.get(marked(t), now)
 			if !errors.Is(err, ErrKeysUnavailable) || err.Error() != ErrKeysUnavailable.Error()+": "+tc.cause ||
 				slices.ContainsFunc(tc.classes, func(class error) bool { return !errors.Is(err, class) }) {
-				t.Fatalf("get = %v, want ErrKeysUnavailable: %s, wrapping %v", err, tc.cause, tc.classes)
+				t.Fatalf("%s: get = %v, want ErrKeysUnavailable: %s, wrapping %v", tc.name, err, tc.cause, tc.classes)
 			}
+			synctest.Wait()
 			if got := logs.logged(); !logs.warned(tc.msg, errors.Unwrap(err)) || !got[0].inMarked {
-				t.Fatalf("logged %+v, want one %q record of the failure in the caller's context", got, tc.msg)
+				t.Fatalf("%s: logged %+v, want one %q record of the failure in the caller's context", tc.name, got,
+					tc.msg)
 			}
 			if set, err := s.fetch(t.Context(), now); set != nil || err == nil {
-				t.Fatalf("fetch = %+v, %v, want no set with the failure", set, err)
+				t.Fatalf("%s: fetch = %+v, %v, want no set with the failure", tc.name, set, err)
 			}
 		})
 	}
@@ -219,6 +227,7 @@ func TestKeySourceKeyJoinsRefetch(t *testing.T) {
 				t.Errorf("key(b) during the rotation = %v, want the key of the refetch", err)
 			}
 		}
+		synctest.Wait()
 		if n, got := fetches.Load(), logs.logged(); n != 2 || len(got) != 0 {
 			t.Fatalf("JWKS fetches = %d with %+v logged, want 2 and nothing logged: the first and the one forced "+
 				"refetch", n, got)
@@ -266,6 +275,51 @@ func TestKeySourceKeyPausedClient(t *testing.T) {
 	}
 }
 
+// TestKeySourceKeyFromErrorLog has the log of a program ask for a key for each record,
+// one at a time, while the provider is down: a line of the program has the last key at
+// once, and so have the records of the metadata and key fetches that it makes fail.
+func TestKeySourceKeyFromErrorLog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		set, err := parseJWKS(string(jwksDocument(t, publicJWK(t, testRSAKey(), map[string]any{memberKid: "a"}))))
+		if err != nil {
+			t.Fatalf("parseJWKS = %v, want the key a", err)
+		}
+		logs, turn, asked := &logCapture{}, make(chan struct{}, 1), []error(nil)
+		cfg := withDefaults(&Config{ErrorLog: slog.New(logs), OAuth: OAuthConfig{Issuer: testIssuerURL}})
+		cfg.HTTPClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, errUpstream
+		})}
+		s, alg := newKeySource(&cfg.OAuth, newIssuer(cfg)), mustAlgorithm(t, algRS256)
+		s.sets.snap.Store(&snapshot[*jwkSet]{fetched: time.Now(), value: set})
+		s.idp.metadata.snap.Store(&snapshot[*serverMetadata]{
+			fetched: time.Now(), value: &serverMetadata{jwksURI: testJWKSURL},
+		})
+		logs.then = func() {
+			turn <- struct{}{}
+			defer func() { <-turn }()
+			if len(asked) < 4 {
+				_, err := s.key(t.Context(), "a", alg, time.Now())
+				asked = append(asked, err)
+			}
+		}
+		time.Sleep(wantKeysTTL)
+		start := time.Now()
+		cfg.ErrorLog.Info("a line of the program")
+		synctest.Wait()
+		records := logs.logged()
+		got := make([]string, len(records))
+		for i, rec := range records {
+			got[i] = rec.msg
+		}
+		slices.Sort(got)
+		want := []string{"a line of the program", "authware: key fetch failed", "authware: metadata fetch failed"}
+		if !slices.Equal(asked, []error{nil, nil, nil}) || !slices.Equal(got, want) || time.Since(start) != 0 {
+			t.Fatalf("key = %v to the log of %q after %v, want the last key at once for each of %q", asked, got,
+				time.Since(start), want)
+		}
+	})
+}
+
 func TestKeySourceGet(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -285,17 +339,15 @@ func TestKeySourceGet(t *testing.T) {
 	}
 }
 
-// TestKeySourceFetchCachesMetadata refetches the keys after the TTL: the
-// metadata is discovered again only once its own TTL passes, and no success
-// is logged.
+// TestKeySourceFetchCachesMetadata refetches the keys after the TTL: the metadata is
+// discovered again only once its own TTL passes.
 func TestKeySourceFetchCachesMetadata(t *testing.T) {
 	jwks := jwksDocument(t, publicJWK(t, testRSAKey(), nil))
 	srv := newMetadataServer(t, map[string]func(string) string{
 		testOpenIDConfiguration: func(b string) string { return metadataDoc(b, b) },
 		testJWKSPath:            func(string) string { return string(jwks) },
 	})
-	var logs logCapture
-	cfg := withDefaults(&Config{ErrorLog: slog.New(&logs), OAuth: OAuthConfig{Issuer: srv.URL}})
+	cfg := withDefaults(&Config{OAuth: OAuthConfig{Issuer: srv.URL}})
 	s := newKeySource(&cfg.OAuth, newIssuer(cfg))
 	now := time.Unix(testUnix, 1)
 	for _, at := range []time.Duration{0, time.Second, defaultKeysCacheTTL} {
@@ -304,8 +356,8 @@ func TestKeySourceFetchCachesMetadata(t *testing.T) {
 		}
 	}
 	want := []string{testOpenIDConfiguration, testJWKSPath, testJWKSPath, testOpenIDConfiguration, testJWKSPath}
-	if got := logs.logged(); !slices.Equal(srv.paths, want) || len(got) != 0 {
-		t.Fatalf("requests = %v with %+v logged, want %v and nothing logged", srv.paths, got, want)
+	if !slices.Equal(srv.paths, want) {
+		t.Fatalf("requests = %v, want %v", srv.paths, want)
 	}
 }
 
