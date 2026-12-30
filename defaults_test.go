@@ -96,7 +96,7 @@ func loginProbes() map[string][]string {
 		"Wait of every login after one answered with 429": {
 			"cred:TestAccountTry", "cred:TestTenantLoginTokenLimited", "cred:TestTenantLoginTokenLimitedRefused",
 		},
-		"Longer wait of a tenant whose own login was just denied": {
+		"Longer wait of a tenant denied since it last opened": {
 			"cred:TestAccountHold", "cred:TestTenantLoginTokenDenied",
 		},
 	}
@@ -181,8 +181,8 @@ func limitConstants() map[string][]string {
 		"Wait of every login after refused credentials": {
 			"cred:firstWait", "cred:baseWait", "cred:longestWait",
 		},
-		"Wait of every login after one answered with 429":         {"cred:limitWait", "cred:longestWait"},
-		"Longer wait of a tenant whose own login was just denied": {"cred:maxLag"},
+		"Wait of every login after one answered with 429":     {"cred:limitWait", "cred:longestWait"},
+		"Longer wait of a tenant denied since it last opened": {"cred:maxLag"},
 		"Token lifetime":                    {"internal/oauthwire:MaxLifetime"},
 		"Bearer token, API key, replay key": {".:minSecretLen", "replay:minKeyLen"},
 		"Time claims":                       {".:maxNumericDate"},

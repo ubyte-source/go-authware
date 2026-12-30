@@ -229,7 +229,7 @@ cloud metadata services. It defends against:
 | Tenants that never opened denied alone before another of them waits | 4 at once, and one more every 30s |
 | Wait of every login after refused credentials | 2 min after the second refusal in a row, 32 min after the third and fourth, then doubled at every second one more up to 256 min; one refusal more in a signer where no login has opened |
 | Wait of every login after one answered with 429 | 1s, doubled at each further one up to 256 min, and never less than after a refusal in its place |
-| Longer wait of a tenant whose own login was just denied | as long as the wait of every login, up to 2 min |
+| Longer wait of a tenant denied since it last opened | as long as the wait of every login, up to 2 min |
 | Token lifetime | `expires_in` positive, clamped to 1ns to 1 year; an absolute expiry positive and capped at 1 year from now |
 | Bearer token, API key, replay key | at least 32 bytes |
 | HMAC secret | at least 32 bytes; 48 for HS384, 64 for HS512 |
