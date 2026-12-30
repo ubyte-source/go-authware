@@ -436,12 +436,12 @@ func TestSessionsSourceCopies(t *testing.T) {
 	}
 }
 
-// TestSeatRank puts a seat without a session whose wait after a failed login is over
-// before every other, and any other at its last use.
+// TestSeatRank puts a seat without a live session whose wait after a failed login is
+// over before every other, and any other at its last use.
 func TestSeatRank(t *testing.T) {
 	const used = 7
 	src, end := &sequence{}, time.Unix(expiresOn, 1)
-	st := &seat{used: used, cached: &CachedSource{src: src, settings: &cacheConfig{log: slog.New(slog.DiscardHandler),
+	st := &seat{used: used, cached: &CachedSource{src: src, settings: &cacheConfig{
 		resume: func(error, time.Time) time.Time { return end }, timeout: wantTimeout}}}
 	check := func(when string, now time.Time, want uint64) {
 		t.Helper()
@@ -464,4 +464,7 @@ func TestSeatRank(t *testing.T) {
 	check("after a login that failed to replace an open session", end, used)
 	st.cached.Invalidate(tok)
 	check("after the end of a session that no login replaced", end, 0)
+	st.cached.cur.Store(&entry{tok: &Token{Expires: end.Add(time.Second)}})
+	check("before the end of the lifetime of a session", end.Add(time.Second-time.Nanosecond), used)
+	check("at the end of the lifetime of a session", end.Add(time.Second), 0)
 }
