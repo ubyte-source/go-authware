@@ -163,9 +163,10 @@ func FuzzClaimPolicyValidateClaims(f *testing.F) {
 		claimsWith(map[string]any{claimExp: testUnix - policySkew - 0.5}),
 		claimsWith(map[string]any{testClaimNbf: testUnix + policySkew + 0.25}),
 		claimsWith(map[string]any{claimExp: testUnix - policySkew - 1, claimAud: []any{testMCPServer, 1}}),
-		claimsWith(map[string]any{claimExp: json.Number(longDate())}), claimsWith(map[string]any{claimExp: 1 << 53}),
-		claimsWith(map[string]any{testClaimNbf: 1 << 53}), claimsWith(map[string]any{claimIat: 1 << 53}),
-		claimsWith(map[string]any{claimExp: 1 << 36}), claimsWith(map[string]any{testClaimNbf: 1 << 36}),
+		claimsWith(map[string]any{claimExp: json.Number(longDate())}),
+		claimsWith(map[string]any{claimExp: int64(1 << 53)}),
+		claimsWith(map[string]any{testClaimNbf: int64(1 << 53)}), claimsWith(map[string]any{claimIat: int64(1 << 53)}),
+		claimsWith(map[string]any{claimExp: int64(1 << 36)}), claimsWith(map[string]any{testClaimNbf: int64(1 << 36)}),
 		claimsWith(map[string]any{claimAud: []any{testMCPServer, true}}),
 		claimsWith(map[string]any{claimExp: 1, claimSub: 1}), claimsWith(map[string]any{claimCHash: "h", claimIss: 1}),
 	} {

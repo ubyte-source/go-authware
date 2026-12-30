@@ -66,13 +66,17 @@ type loginStep struct {
 	tenant, want string
 }
 
+// loginTime is how long the server takes to answer a login of runLogins, so that a wait
+// counted from the start of one falls short.
+const loginTime = 2 * time.Second
+
 // runLogins runs steps through one account under a fake clock.
 func runLogins(t *testing.T, steps []loginStep) {
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		time.Sleep(time.Nanosecond) // the clock of a bubble starts on a whole second
 		srv := &loginServer{}
-		a, logins := accountOf(t, srv), map[string]*tenantLogin{}
+		a, logins := accountOf(t, slowly(srv, loginTime)), map[string]*tenantLogin{}
 		for i, st := range steps {
 			if st.status != nil {
 				srv.status = st.status
@@ -121,10 +125,10 @@ func TestTenantLoginTokenStrays(t *testing.T) {
 		{tenant: "typo1", want: "alone typo1 alpha 32m0s"},
 		{tenant: "typo2", want: "held strays"},
 		{tenant: "gone", want: "alone gone alpha 32m0s"},
-	}, afterWait(pause-time.Nanosecond, "beta", "strays", "open beta"), []loginStep{
+	}, afterWait(pause-10*loginTime-time.Nanosecond, "beta", "strays", "open beta"), []loginStep{
 		{tenant: "alpha", want: "open alpha"},
 		{tenant: "slow2", want: "429 slow2 alpha 2m0s"},
-	}, afterWait(pause, "typo3", "strays", "alone typo3 alpha 2m0s"), []loginStep{
+	}, afterWait(pause-4*loginTime, "typo3", "strays", "alone typo3 alpha 2m0s"), []loginStep{
 		{wait: 2 * pause, tenant: "typo9", want: "alone typo9 alpha 2m0s"},
 		{tenant: "typo10", want: "alone typo10 alpha 2m0s"},
 		{tenant: "typo11", want: "held strays"},
@@ -189,8 +193,12 @@ func TestTenantLoginTokenDenied(t *testing.T) {
 		{status: answering(http.StatusTooManyRequests), tenant: "a", want: "429 a -"},
 	}, afterWait(limited, "b", "429", "429 b"), afterWait(4*limited, "a", "429", "429 a"),
 		afterWait(8*limited, "b", "429", "429 b")))
+	runLogins(t, slices.Concat([]loginStep{
+		{status: answering(http.StatusTooManyRequests), tenant: "a", want: "429 a -"},
+	}, afterWait(2*limited, "a", "429", "429 a")))
 	runLogins(t, slices.Concat(refused, []loginStep{
-		{status: answering(http.StatusBadGateway), wait: 2 * first, tenant: "a", want: "502 a 30s"},
+		{status: answering(http.StatusBadGateway), wait: first, tenant: "c", want: "502 c 30s"},
+	}, afterWait(first-loginTime, "a", "403", "502 a 30s"), []loginStep{
 		{status: answering(http.StatusForbidden), tenant: "c", want: "403 c 2m0s"},
 	}, afterWait(refusalWaits()[1]+first, "a", "403", "403 a 32m0s")))
 }

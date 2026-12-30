@@ -116,9 +116,11 @@ func TestNewFacade(t *testing.T) {
 	}
 }
 
-// TestEndpointErrorWrite answers a refused request 400 and an issuer the facade
-// cannot reach or use 503 with Retry-After: 30, each as an OAuth JSON error.
+// TestEndpointErrorWrite answers a refused request 400 and an issuer the facade cannot
+// reach or use 503, each as an OAuth JSON error; the 503 alone sets Retry-After, to 30,
+// in place of the value that an outer handler gave it.
 func TestEndpointErrorWrite(t *testing.T) {
+	const outer = "1"
 	tests := []struct {
 		e      *endpointError
 		status int
@@ -126,13 +128,14 @@ func TestEndpointErrorWrite(t *testing.T) {
 		retry  []string
 	}{
 		{badRequest("invalid_request", "bad"), http.StatusBadRequest,
-			`{"error":"invalid_request","error_description":"bad"}`, nil},
+			`{"error":"invalid_request","error_description":"bad"}`, []string{outer}},
 		{unavailable(), http.StatusServiceUnavailable,
 			`{"error":"temporarily_unavailable","error_description":"authorization server unavailable"}`,
 			[]string{"30"}},
 	}
 	for _, tc := range tests {
 		w := httptest.NewRecorder()
+		w.Header().Set("Retry-After", outer)
 		tc.e.write(w)
 		if got := w.Header().Values("Retry-After"); w.Code != tc.status || w.Body.String() != tc.body ||
 			!slices.Equal(got, tc.retry) {
@@ -280,6 +283,20 @@ func TestFacadeRecordUsable(t *testing.T) {
 			up.tokenURL.String() != testIDPToken {
 			t.Fatalf("record = %+v, %v, want %s and %s", up, err, testIDPAuthorize, testIDPToken)
 		}
+	}
+}
+
+// TestFacadeEndpointsConcurrent serves the endpoints of metadata that holds no record
+// to callers at once, time after time: they share the facade without a data race.
+func TestFacadeEndpointsConcurrent(t *testing.T) {
+	f := testFacade(t, facadeConfig(newFakeIDP(t)))
+	for range 50 {
+		atOnce(func() {
+			if up, err := f.endpoints(t.Context()); err != nil || up.authorizeURL != testIDPAuthorize {
+				t.Errorf("endpoints = %+v, %v, want those of %s", up, err, testIDPAuthorize)
+			}
+		})
+		f.idp.metadata.snap.Load().value.derived.Store(nil)
 	}
 }
 

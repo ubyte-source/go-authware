@@ -700,7 +700,7 @@ func FuzzOAuthAuthenticatorValidateToken(f *testing.F) {
 	f.Add(signToken(f, algHS256, mac, "", claimsWith(map[string]any{claimSub: testClientID})))
 	f.Add(signToken(f, algHS256, []byte(testLongSecret), "", claimsWith(map[string]any{claimExp: 1})))
 	f.Add(signToken(f, algRS256, testRSAKey(), "", testClaims()))
-	f.Add(signToken(f, algHS256, mac, "", claimsWith(map[string]any{claimExp: 1 << 53})))
+	f.Add(signToken(f, algHS256, mac, "", claimsWith(map[string]any{claimExp: int64(1 << 53)})))
 	oc := hmacOAuth()
 	oc.HMACSecret, oc.ClockSkew = secret.New(testBlockSecret), policySkew*time.Second
 	a := newTestOAuth(f, oc, nil)
