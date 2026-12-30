@@ -287,7 +287,7 @@ cloud metadata services. It defends against:
   function in the module, listed by `make fuzz-list`: token parsing
   (`FuzzParseJWS`, `FuzzParseHeader`, `FuzzSplitJWS`, `FuzzAppendSegment`),
   signatures of every algorithm against the standard library
-  (`FuzzVerifySignature`, `FuzzEncodeDER`), key sets (`FuzzParseJWKS`), claims
+  (`FuzzVerifySignature`), key sets (`FuzzParseJWKS`), claims
   (`FuzzClaimPolicyValidateClaims`, `FuzzDecodeClaimValue`), end-to-end
   validation (`FuzzOAuthAuthenticatorValidateToken`), the check answer of any
   subject and scope (`FuzzGateCheckHandler`), the Authorization header

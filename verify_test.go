@@ -49,9 +49,6 @@ func verifyCases(tb testing.TB) []verifyCase {
 // testInput is the signing input of the verification tests.
 const testInput = "header.payload"
 
-// signBit is the sign bit of a DER integer, which also marks a long-form length.
-const signBit = 0x80
-
 // verifyRoom returns the room that parseJWS leaves for a verification.
 func verifyRoom() []byte { return make([]byte, 0, verifyScratch) }
 
@@ -152,30 +149,21 @@ func TestECKeyVerify(t *testing.T) {
 	}
 }
 
-// TestECKeyVerifyScratch checks that verify leaves the digest of the input
-// in the caller's room and the DER signature of R||S after it.
+// TestECKeyVerifyScratch checks that verify leaves the digest of the input in the
+// caller's room.
 func TestECKeyVerifyScratch(t *testing.T) {
 	priv := mustECKey(t, elliptic.P256())
 	k, alg := &ecKey{ecPub: &priv.PublicKey}, mustAlgorithm(t, algES256)
-	input, sig, room := []byte(testInput), signInput(t, algES256, priv, testInput), verifyRoom()
-	for sig[len(sig)-1] != '\n' { // one signature in 256 ends in a line break
-		sig = signInput(t, algES256, priv, testInput)
-	}
-	if len(sig) != 2*sizeP256 || !k.verify(alg, input, sig, room) {
-		t.Fatalf("verify(ES256 signature of %d bytes) = false, want true", len(sig))
-	}
-	sum := sha256.Sum256(input)
-	der, err := asn1.Marshal(struct{ R, S *big.Int }{new(big.Int).SetBytes(sig[:sizeP256]),
-		new(big.Int).SetBytes(sig[sizeP256:])})
-	got := room[:cap(room)]
-	if err != nil || !bytes.Equal(got[:sha256.Size], sum[:]) || !bytes.Contains(got[sha256.Size:], der) {
-		t.Errorf("room after verify = %x, want the digest %x, then the DER signature %x (%v)", got, sum, der, err)
+	room, sum := verifyRoom(), sha256.Sum256([]byte(testInput))
+	ok := k.verify(alg, []byte(testInput), signInput(t, algES256, priv, testInput), room)
+	if got := room[:sha256.Size]; !ok || !bytes.Equal(got, sum[:]) {
+		t.Errorf("verify(ES256 signature) = %t with %x in the room, want true with the digest %x", ok, got, sum)
 	}
 }
 
 // FuzzVerifySignature verifies input and signature bytes under every
-// algorithm against the standard library alone: ECDSA through big.Int
-// integers, HMAC through a fresh MAC and the others through their packages.
+// algorithm against the standard library alone: ECDSA through the DER of the
+// signature, HMAC through a fresh MAC and the others through their packages.
 func FuzzVerifySignature(f *testing.F) {
 	cases := verifyCases(f)
 	// After testInput each gives a digest, or a MAC, that starts and ends with a zero.
@@ -239,41 +227,10 @@ func referenceVerify(signer any, alg algorithm, input, sig []byte) bool {
 		return rsa.VerifyPKCS1v15(&k.PublicKey, alg.hash, sum, sig) == nil
 	case *ecdsa.PrivateKey:
 		r, s := new(big.Int).SetBytes(sig[:len(sig)/2]), new(big.Int).SetBytes(sig[len(sig)/2:])
-		return len(sig) == 2*alg.size && ecdsa.Verify(&k.PublicKey, sum, r, s)
+		der, err := asn1.Marshal(struct{ R, S *big.Int }{r, s})
+		return err == nil && len(sig) == 2*alg.size && ecdsa.VerifyASN1(&k.PublicKey, sum, der)
 	case ed25519.PrivateKey:
 		return ed25519.Verify(ed25519.PublicKey(k[ed25519.SeedSize:]), input, sig)
 	}
 	return false
-}
-
-// FuzzEncodeDER checks every pair of integers against encoding/asn1: the DER is that
-// of the pair, in the room it is given.
-func FuzzEncodeDER(f *testing.F) {
-	ff := bytes.Repeat([]byte{0xFF}, sizeP521)
-	// Bodies of 0x80 and 0x7F bytes: the shortest long-form and longest short-form length.
-	b62, b61 := slices.Concat([]byte{0x7F}, ff[:61]), slices.Concat([]byte{0x7F}, ff[:60])
-	f.Add([]byte{0}, []byte{0, signBit})
-	f.Add(ff, []byte{0, 0, 0, 1})
-	f.Add(ff, ff)
-	f.Add(b62, b62)
-	f.Add(b62, b61)
-	f.Add([]byte{1, 0}, []byte{signBit, 0})
-	f.Add([]byte(" \x00\n"), []byte("\n\x01 "))
-	f.Fuzz(func(t *testing.T, r, s []byte) {
-		if len(r) == 0 || len(r) > sizeP521 || len(s) == 0 || len(s) > sizeP521 {
-			return
-		}
-		want, err := asn1.Marshal(struct{ R, S *big.Int }{new(big.Int).SetBytes(r), new(big.Int).SetBytes(s)})
-		if err != nil {
-			t.Fatalf("Marshal(%x, %x) = %v, want its DER", r, s, err)
-		}
-		// A short-form header of two bytes starts one byte into the room.
-		room, start := make([]byte, derSignatureSize), 1
-		if want[1] >= signBit {
-			start = 0
-		}
-		if got := encodeDER(room[:0], r, s); !bytes.Equal(got, want) || &got[0] != &room[start] {
-			t.Fatalf("encodeDER(%x, %x) = %x, want %x at %d in the room", r, s, got, want, start)
-		}
-	})
 }

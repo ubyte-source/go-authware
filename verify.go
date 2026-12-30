@@ -9,6 +9,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/sha512"
+	"math/big"
 	"time"
 
 	"github.com/ubyte-source/go-authware/v2/internal/keyedmac"
@@ -20,13 +21,12 @@ type verificationKey interface {
 	// fits reports whether alg verifies with the key.
 	fits(alg algorithm) bool
 	// verify checks sig over input under alg, which fits the key; scratch is
-	// empty room of verifyScratch bytes for the digest and the DER signature.
+	// empty room of verifyScratch bytes for the digest.
 	verify(alg algorithm, input, sig, scratch []byte) bool
 }
 
-// verifyScratch is the room verify needs after the decoded token: a digest
-// and a DER signature.
-const verifyScratch = sha512.Size + derSignatureSize
+// verifyScratch is the room verify needs after the decoded token: a digest.
+const verifyScratch = sha512.Size
 
 // verifySignature checks sig over input with key under alg, in scratch; a
 // key that alg does not fit verifies nothing.
@@ -98,49 +98,6 @@ func (k *rsaKey) verify(alg algorithm, input, sig, scratch []byte) bool {
 	return rsa.VerifyPKCS1v15(k.rsaPub, alg.hash, sum, sig) == nil
 }
 
-// maxDERBody is the longest body of a DER signature: the two INTEGERs of a
-// P-521 signature, each a tag, a length and up to 67 bytes.
-const maxDERBody = 2 * (2 + sizeP521 + 1)
-
-// DER framing: a SEQUENCE header of up to derHeader bytes around a body of
-// up to maxDERBody; highBit makes a length the long form and an INTEGER
-// negative.
-const (
-	derHeader        = 3
-	derSignatureSize = derHeader + maxDERBody
-	derSequence      = 0x30
-	derInteger       = 0x02
-	highBit          = 0x80
-)
-
-// encodeDER writes the big-endian integers r and s, each one to sizeP521
-// bytes, as the ASN.1 SEQUENCE that VerifyASN1 reads into the array of room,
-// empty with derSignatureSize bytes of capacity, and returns it.
-func encodeDER(room, r, s []byte) []byte {
-	der := room[:derHeader]
-	body := appendDERInteger(appendDERInteger(der[derHeader:], r), s)
-	n := min(len(body), maxDERBody)
-	if n < highBit {
-		der[1], der[2] = derSequence, byte(n)
-		return der[1 : derHeader+n]
-	}
-	der[0], der[1], der[2] = derSequence, highBit|1, byte(n)
-	return der[:derHeader+n]
-}
-
-// appendDERInteger appends the ASN.1 INTEGER of the unsigned big-endian v,
-// one to sizeP521 bytes, in its shortest form.
-func appendDERInteger(b, v []byte) []byte {
-	for len(v) > 1 && v[0] == 0 {
-		v = v[1:]
-	}
-	n := min(len(v), sizeP521)
-	if v[0]&highBit != 0 {
-		return append(append(b, derInteger, byte(n+1), 0), v[:n]...)
-	}
-	return append(append(b, derInteger, byte(n)), v[:n]...)
-}
-
 type ecKey struct {
 	ecPub *ecdsa.PublicKey
 }
@@ -154,8 +111,8 @@ func (k *ecKey) verify(alg algorithm, input, sig, scratch []byte) bool {
 	if len(sig) != 2*alg.size {
 		return false
 	}
-	sum := digest(alg.hash, input, scratch)
-	return ecdsa.VerifyASN1(k.ecPub, sum, encodeDER(sum[len(sum):], sig[:alg.size], sig[alg.size:]))
+	r, s := new(big.Int).SetBytes(sig[:alg.size]), new(big.Int).SetBytes(sig[alg.size:])
+	return ecdsa.Verify(k.ecPub, digest(alg.hash, input, scratch), r, s)
 }
 
 type edKey struct {
