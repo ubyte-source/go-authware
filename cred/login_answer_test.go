@@ -54,7 +54,7 @@ func TestExpired(t *testing.T) {
 	for _, date := range []string{
 		"Fri, 2 Jan 2026 03:04:05 GMT", "Fri, 02-Jan-2026 03:04:05 GMT", "Fri, 2-Jan-26 03:04:05 GMT",
 		"Friday, 02-Jan-2026 03:04:05 UTC", "Friday, 02-Jan-26 03:04:05 GMT", "02 Jan 2026 03:04:05 -0000",
-		"Fri Jan  2 03:04:05 2026",
+		"Fri Jan  2 03:04:05 2026", "Fri,  2 Jan 2026 03:04:05 GMT", "Fri,02 Jan 2026 03:04:05 GMT",
 	} {
 		c, err := http.ParseSetCookie("sid=a; Expires=" + date)
 		if err != nil || expired(c, end.Add(-time.Nanosecond)) || !expired(c, end) {
@@ -141,8 +141,8 @@ func nested(depth, n int) (doc, path string) {
 	return doc, strings.TrimSuffix(strings.Repeat("a.", depth), ".")
 }
 
-// TestLoginAnswerMemberCostIsLinear walks the answer once, however deep the member
-// lies.
+// TestLoginAnswerMemberCostIsLinear reads a member in time linear in the answer,
+// however deep it lies.
 func TestLoginAnswerMemberCostIsLinear(t *testing.T) {
 	const size, shallow, deep = 1 << 16, 1, 32
 	run := func(depth, n int) func() {

@@ -30,7 +30,6 @@ func limitProbes() map[string][]string {
 		"Discovery document": {".:TestIssuerDiscover", ".:TestIssuerDiscoverRejects"},
 		"JSON nesting": {
 			"internal/jsonobj:TestIterateCostIsLinear", "internal/jsonobj:TestIterateRefusalAllocs",
-			"internal/jsonobj:TestWalk", "internal/jsonobj:TestWalkRejects",
 		},
 		"Facade `/register` and `/token` request bodies": {
 			".:TestFacadeServeRegisterBodyLimit", ".:TestFacadeServeTokenBodyLimit",
