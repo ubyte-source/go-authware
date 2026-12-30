@@ -4,39 +4,55 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/textproto"
 	"net/url"
 	"strings"
 )
 
-// Exchange sends req, built from a URL its caller checked, through client, returns
-// what read makes of the response and closes its body; a failed send fails it,
-// and so do a failed read and close, joined, with the zero T. A 101 reads empty.
+// queryless is a body whose read failures leave out query, that of the URL asked for.
+type queryless struct {
+	io.ReadCloser
+
+	query string
+}
+
+// Read reads the body.
+func (b queryless) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	return n, unqueried(err, b.query)
+}
+
+// Exchange sends req, built from a URL its caller checked, through client, returns what
+// read makes of the response, empty for a 101, and closes its body. A failed send, or a
+// failed read and close, joined, fail it and name that URL without its query.
 func Exchange[T any](client *http.Client, req *http.Request, read func(*http.Response) (T, error)) (T, error) {
 	var zero T
+	query := req.URL.RawQuery
 	resp, err := client.Do(req) //nolint:gosec // G704: callers build req from a policy-checked URL
 	if err != nil {
-		return zero, fmt.Errorf("send request: %w", masked(err))
+		return zero, fmt.Errorf("send request: %w", masked(err, query))
 	}
 	body := resp.Body
+	resp.Body = queryless{ReadCloser: body, query: query}
 	if resp.StatusCode == http.StatusSwitchingProtocols {
 		resp.Body = http.NoBody // no timeout ends a read of the connection a 101 hands over
 	}
 	v, readErr := read(resp)
-	if err := joinClose(readErr, body.Close()); err != nil {
+	if err := joinClose(readErr, unqueried(body.Close(), query)); err != nil {
 		return zero, err
 	}
 	return v, nil
 }
 
 // masked returns err, the error of a failed send, without what may hold a credential in
-// its text: the query of the URL and what the cause quotes.
-func masked(err error) error {
+// its text: query, that of the URL, and what the cause quotes.
+func masked(err error, query string) error {
 	var sent *url.Error
 	if errors.As(err, &sent) {
 		sent.URL, _, _ = strings.Cut(sent.URL, "?")
-		sent.Err = unquoted(sent.Err)
+		sent.Err = unquoted(unqueried(sent.Err, query))
 	}
 	return err
 }
@@ -57,6 +73,20 @@ func (e *reworded) Unwrap() error { return e.err }
 func (e *reworded) Timeout() bool {
 	var cause interface{ Timeout() bool }
 	return errors.As(e.err, &cause) && cause.Timeout()
+}
+
+// unqueried returns err, nil too, without the query, and the "?" before it, where the
+// client or the answer names the URL.
+func unqueried(err error, query string) error {
+	if err == nil || query == "" {
+		return err
+	}
+	text := err.Error()
+	clean := strings.ReplaceAll(text, "?"+query, "")
+	if clean == text {
+		return err
+	}
+	return &reworded{err: err, text: clean}
 }
 
 // unquoted returns err, not nil, without the words of an answer that net/http cannot

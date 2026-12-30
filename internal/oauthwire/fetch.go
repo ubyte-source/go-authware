@@ -25,14 +25,24 @@ func Fetch(client *http.Client, req *http.Request, limit int64, tooLarge error,
 func FetchAnswer(client *http.Client, req *http.Request, limit int64, tooLarge error,
 	refused func(status int, code, description string) error,
 ) (Answer, error) {
+	query := req.URL.RawQuery
 	return netguard.Exchange(client, req, func(resp *http.Response) (Answer, error) {
 		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 			head, err := readHead(resp.Body)
-			code, description := errorMembers(head)
+			code, description := errorMembers(head, withSent(query, resp.Request))
 			return Answer{}, errors.Join(refused(resp.StatusCode, code, description), err)
 		}
 		return readAnswer(resp, limit, tooLarge)
 	})
+}
+
+// withSent returns query, that of a URL, and the one its transport sent with it in the
+// request r, where r tells: a client can add a key to each request.
+func withSent(query string, r *http.Request) string {
+	if r == nil || r.URL == nil || r.URL.RawQuery == query {
+		return query
+	}
+	return query + "&" + r.URL.RawQuery
 }
 
 // readAnswer returns resp with its body read within limit bytes, failing with tooLarge

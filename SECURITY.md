@@ -157,9 +157,16 @@ cloud metadata services. It defends against:
   logs URLs without their password or the values of credential query and
   fragment parameters, URL-valued headers (`Location`, `Content-Location`,
   `Referer`) included, and requests and responses as method or status, masked
-  URL and masked header; `cred.Token` logs only its type and expiry, and the
-  error text of a failed token, login, metadata or key request holds neither
-  the query of its URL nor a word of an answer that net/http cannot parse.
+  URL and masked header; `cred.Token` logs only its type and expiry. The error
+  text of a token, login, metadata or key request whose send, read or close
+  fails names its URL without the query and holds no word of an answer that
+  net/http cannot parse. That of a login quotes no answer. Of an answer that
+  is not 2xx, that of a key or issuer metadata request quotes only the OAuth
+  error code, and that of a token or metadata service request the code and the
+  description; if the request went out with a query, each ends at a `?` past
+  an XML declaration or at a `name=` of that query, so a key that the answer
+  repeats with neither before it is quoted. Of a refused 2xx answer, both
+  quote the value at fault, such as a `kty`, an issuer or a `token_type`.
 - **Anti-replay.** `replay` binds method, host, request URI, body digest,
   timestamp and nonce under HMAC-SHA256, checks the MAC before recording
   the nonce and the window again after it, so a replay whose body outlasts

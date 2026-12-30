@@ -23,9 +23,9 @@ type OAuth2Error struct {
 	Status int
 	// Code is the OAuth error code, empty when the body carries none.
 	Code string
-	// Description is the error_description, or an excerpt of a body that is
-	// not an OAuth error. The answer of a login, which may repeat the
-	// credentials sent, leaves both empty.
+	// Description is the error_description, or an excerpt of a body that is no OAuth
+	// error; for a URL with a query, up to a "?" past an XML declaration or a "name=" of
+	// that query. A login, whose answer may repeat credentials, leaves both empty.
 	Description string
 }
 

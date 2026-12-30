@@ -5,6 +5,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -74,6 +75,41 @@ func TestFetch(t *testing.T) {
 	_, err := fetchBody(t, http.StatusUnauthorized, &closeBody{Reader: strings.NewReader(coded)}, bodySize)
 	if want := (refusal{http.StatusUnauthorized, "Invalid\x01/", testBody + "\x01="}); refusedAs(err) != want {
 		t.Errorf("coded refusal: Fetch = %v, want %+v", err, want)
+	}
+}
+
+// TestFetchAnswerRepeatedQuery ends the words of a refusal, not its code, where they
+// repeat the query of the URL, though the transport takes it off, or the one it sent.
+func TestFetchAnswerRepeatedQuery(t *testing.T) {
+	t.Parallel()
+	sent := func(query string) *http.Request { return &http.Request{URL: &url.URL{RawQuery: query}} }
+	for _, tc := range []struct {
+		request           *http.Request
+		query, said, want string
+		status            int
+	}{
+		{nil, "v=1&key=s3cr3t", "no route ?v=1&key=s3cr3t", "no route", http.StatusNotFound},
+		{&http.Request{}, "client", "no route ?client", "no route", http.StatusFound},
+		{sent(""), "s3%20Cr3t==", "no route s3%20Cr3t==", "no route", http.StatusServiceUnavailable},
+		{sent("s3cr3t"), "", "no route ?s3cr3t", "no route", http.StatusNotFound},
+		{sent("key=s3cr3t&v=1"), "v=1", "no route key=s3cr3t", "no route", http.StatusNotFound},
+		{sent(""), "", "what route? key=1", "what route? key=1", http.StatusNotFound},
+	} {
+		for _, end := range []error{io.EOF, errRead} {
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				r.URL.RawQuery = ""
+				text := strings.NewReader(`{"error":"invalid_client","error_description":"` + tc.said + `"}`)
+				return &http.Response{StatusCode: tc.status, Header: http.Header{}, Request: tc.request,
+					Body: io.NopCloser(io.MultiReader(text, iotest.ErrReader(end)))}, nil
+			})}
+			req := NewGetRequest(t.Context(), tokenURL())
+			req.URL.RawQuery = tc.query
+			_, err := FetchAnswer(client, req, bodySize, errTooLarge, refuse)
+			if want := (refusal{tc.status, "invalid_client", tc.want}); refusedAs(err) != want {
+				t.Errorf("query %q, answer %q, %v: FetchAnswer = %+v, want %+v", tc.query, tc.said, end,
+					refusedAs(err), want)
+			}
+		}
 	}
 }
 
