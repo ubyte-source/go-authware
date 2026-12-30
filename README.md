@@ -79,8 +79,8 @@ gate.Mount(mux, "/mcp") // protected resource metadata for /mcp
 
 Static credentials are compared as SHA-256 digests in constant time, and the
 `Authorization` scheme must be an ASCII token before it is compared
-case-insensitively. A repeated `Authorization` or API key header is
-rejected. The sections of the other modes must stay empty; `Realm` (default
+case-insensitively. The header a credential is read from is rejected when
+repeated. The sections of the other modes must stay empty; `Realm` (default
 `restricted`) names the protection space in challenges.
 
 ### Identity
@@ -538,8 +538,9 @@ src, err := cred.NewClientCredentials(&cred.ClientCredentialsConfig{
 - Token and login endpoints must be `https`, or `http` to a loopback host, and
   are reached through a copy of `HTTPClient` that refuses redirects. Cloud
   metadata endpoints may also be plain `http` on a link-local address or
-  `metadata.google.internal`. The `Timeout` of each source config bounds
-  every exchange (default 10s).
+  `metadata.google.internal`: where `HTTP_PROXY` is set, `NO_PROXY` must name
+  that host, or the request goes to the proxy. The `Timeout` of each source
+  config bounds every exchange (default 10s).
 - Every error that stops `AsSigner` or `NewTransport` from attaching a
   credential wraps `ErrCredential`, and the request that follows a redirect,
   which `NewTransport` refuses to send, fails with `ErrRedirect`. An error
@@ -554,12 +555,12 @@ src, err := cred.NewClientCredentials(&cred.ClientCredentialsConfig{
   and no other refresh starts for 30s: meanwhile a cached token that has not
   expired is still served, and without one `Token` fails at once with an
   error wrapping that failure.
-- With `AsSigner` over a `CachedSource`, a 401 answer invalidates the token
-  it carried, at most once every 30s, so an upstream that rejects every
-  token costs one token fetch per pause. A request whose body can be
-  replayed is then retried once when the source yields another token, after
-  the 401 body is drained (at most 4 KiB) so the connection is reused;
-  otherwise the 401 is returned.
+- With `AsSigner` over a `CachedSource`, the first 401 answer to a request
+  invalidates the token it carried, at most once every 30s, so an upstream
+  that rejects every token costs one token fetch per pause. A request whose
+  body can be replayed is then retried once when the source yields another
+  token, after the 401 body is drained (at most 4 KiB) so the connection is
+  reused; otherwise the 401 is returned.
 - `NewRefreshToken` never runs two exchanges at once, and a rotated refresh
   token is saved before the access token is returned. When `Save` fails, the
   exchange returns no token and an error wrapping `ErrRotationNotSaved` and
@@ -629,11 +630,11 @@ if err != nil {
   takes the place of a tenant that has none and whose wait after a failed login
   is over, or else of the one named longest ago. A tenant that loses its place
   then waits as one that never opened and was never refused.
-- A session is used until a request signed with it is answered with 401. Where
-  the server ends a session without a 401, set `Lifetime`: another then opens
-  30s before its end, or at half of one under a minute. A request answered
-  with 401 is sent once more in a new session when its body can be replayed;
-  a tenant drops one session every 30s at most.
+- A session is used until a request first signed with it is answered with 401.
+  Where the server ends a session without a 401, set `Lifetime`: another then
+  opens 30s before its end, or at half of one under a minute. A request
+  answered with 401 is sent once more in a new session when its body can be
+  replayed; a tenant drops one session every 30s at most.
 - The error of a login refused with a status is an `*OAuth2Error` with the
   status alone, as the text of the answer may repeat the credentials; that of
   an answer that lacks a value wraps `ErrInvalidTokenResponse`. `ErrorLog`
