@@ -12,6 +12,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/ubyte-source/go-authware/v2/internal/flight"
 )
 
 // newTestKeySource fetches testJWKSURL through client, with the default cache TTL.
@@ -273,6 +275,40 @@ func TestKeySourceKeyPausedClient(t *testing.T) {
 			t.Errorf("key = %v, want %s", err, want)
 		}
 	}
+}
+
+// TestKeySourceKeyRefreshIsOneFetch leaves a refresh alone while it discovers the
+// issuer: it goes on to the keys, which stall, and ends one FetchTimeout after it
+// started, also for a caller that joins it, and warns once under the values it got.
+func TestKeySourceKeyRefreshIsOneFetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logs logCapture
+		discovered := answerWith(http.StatusOK, metadataDoc(testIssuerURL, testIssuerURL))
+		cfg := withDefaults(&Config{ErrorLog: slog.New(&logs), OAuth: OAuthConfig{Issuer: testIssuerURL}})
+		cfg.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.String() == testIssuerURL+testJWKSPath {
+				return stall(r)
+			}
+			time.Sleep(3 * time.Second)
+			return discovered(r)
+		})}
+		s, alg, start := newKeySource(&cfg.OAuth, newIssuer(cfg)), mustAlgorithm(t, algRS256), time.Now()
+		first, cancel := context.WithTimeout(marked(t), time.Second)
+		defer cancel()
+		_, left := s.key(first, "", alg, time.Now())
+		time.Sleep(4 * time.Second)
+		_, err := s.key(t.Context(), "", alg, time.Now())
+		if elapsed := time.Since(start); !errors.Is(left, flight.ErrAbandoned) || errors.Is(err, flight.ErrAbandoned) ||
+			!errors.Is(err, ErrKeysUnavailable) || elapsed != wantFetchTimeout {
+			t.Fatalf("key = %v, then %v %v after the refresh started, want it left alone, then its failure after %v",
+				left, err, elapsed, wantFetchTimeout)
+		}
+		synctest.Wait()
+		if got := logs.logged(); !logs.warned("authware: key fetch failed", context.DeadlineExceeded) ||
+			!got[0].inMarked {
+			t.Fatalf("logged %+v, want one warning in a marked context that has not ended", got)
+		}
+	})
 }
 
 // TestKeySourceKeyFromErrorLog has the log of a program ask for a key for each record,
