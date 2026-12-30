@@ -144,6 +144,26 @@ func TestNewTransportToken(t *testing.T) {
 	closeResponse(t, resp)
 }
 
+// TestNewTransportTrailer sends the trailer that the caller fills while the body is
+// read.
+func TestNewTransportTrailer(t *testing.T) {
+	const sum = "X-Sum"
+	r := newReq(t, http.MethodPost, testAPIURL, strings.NewReader(testPayload))
+	r.Trailer = http.Header{sum: nil}
+	base := roundTripFunc(func(sent *http.Request) (*http.Response, error) {
+		r.Trailer.Set(sum, "1")
+		if got := sent.Trailer.Get(sum); got != "1" {
+			t.Errorf("trailer sent = %q, want the one the caller set", got)
+		}
+		return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody, Request: sent}, nil
+	})
+	resp, err := NewTransport(base, &Token{Value: secret.New(testPayload)}).RoundTrip(r)
+	if err != nil {
+		t.Fatalf(wantAnswer, err)
+	}
+	closeResponse(t, resp)
+}
+
 // TestNewTransportRenewingAllocs signs with the token a cache shares, whose
 // header value is rendered once.
 func TestNewTransportRenewingAllocs(t *testing.T) {
