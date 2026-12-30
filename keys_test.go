@@ -246,6 +246,26 @@ func TestKeySourceKeyUnavailable(t *testing.T) {
 	})
 }
 
+// TestKeySourceKeyPausedClient fails a fetch, and a forced refetch, whose client meets
+// the pause of another gate: the refusal carries that failure, not a pause of its own.
+func TestKeySourceKeyPausedClient(t *testing.T) {
+	paused := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errRetryBackoff
+	})}
+	now, alg := time.Unix(testUnix, 1), mustAlgorithm(t, algRS256)
+	first, forced := newTestKeySource(paused), newTestKeySource(paused)
+	forced.sets.snap.Store(&snapshot[*jwkSet]{fetched: now, value: &jwkSet{}})
+	const sent = `send request: Get "` + testJWKSURL + `": waiting after a failed fetch`
+	for want, s := range map[string]*keySource{
+		"authware: verification keys unavailable: " + sent:                                                     first,
+		"authware: verification keys unavailable: no JWT verification key found; refetching the keys: " + sent: forced,
+	} {
+		if _, err := s.key(t.Context(), "b", alg, now); err == nil || err.Error() != want {
+			t.Errorf("key = %v, want %s", err, want)
+		}
+	}
+}
+
 func TestKeySourceGet(t *testing.T) {
 	for _, tc := range []struct {
 		name string

@@ -66,7 +66,7 @@ func (s *keySource) key(ctx context.Context, kid string, alg algorithm, now time
 	}
 	fresh, refetchErr := s.sets.force(ctx, now.Add(time.Since(start)), &s.forced)
 	switch {
-	case errors.Is(errRetryBackoff, refetchErr):
+	case isPause(refetchErr):
 		return nil, s.refetchWaiting
 	case refetchErr != nil:
 		return nil, failure(ErrKeysUnavailable, "", refetchFailure(err, refetchErr))
@@ -84,7 +84,7 @@ func refetchFailure(missing, refetchErr error) error {
 func (s *keySource) get(ctx context.Context, now time.Time) (*jwkSet, error) {
 	set, err := s.sets.get(ctx, now)
 	switch {
-	case errors.Is(errRetryBackoff, err):
+	case isPause(err):
 		return nil, s.waiting
 	case err != nil:
 		return nil, failure(ErrKeysUnavailable, "", err)
