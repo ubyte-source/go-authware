@@ -21,9 +21,9 @@ const (
 	HeaderTimestamp = "X-Auth-Timestamp"
 	// HeaderNonce carries 16 random bytes as 32 lowercase hex digits.
 	HeaderNonce = "X-Auth-Nonce"
-	// HeaderSignature carries 64 lowercase hex digits of the HMAC-SHA256 of
-	// six lines joined by "\n": method, host with ASCII letters lowercased and
-	// no IPv6 zone, request URI, hex SHA-256 of the body, timestamp and nonce.
+	// HeaderSignature carries 64 lowercase hex digits of the HMAC-SHA256 of six lines
+	// joined by "\n": method, host with ASCII letters lowercased and no IPv6 zone, request
+	// URI, its path as url.URL.EscapedPath, hex SHA-256 of the body, timestamp and nonce.
 	HeaderSignature = "X-Auth-Signature"
 )
 
@@ -167,8 +167,8 @@ func appendHost(b []byte, host string) []byte {
 	return appendLower(appendLower(b, head), tail)
 }
 
-// appendRequestURI appends to b the request URI that a server reads in a request to u:
-// the path, "/" for an empty one, and the raw query.
+// appendRequestURI appends to b the request URI of u: the path as EscapedPath returns
+// it, or as Opaque holds it, "/" for an empty one, and the raw query.
 func appendRequestURI(b []byte, u *url.URL) []byte {
 	b = append(b, cmp.Or(netguard.WirePath(u), "/")...)
 	if u.ForceQuery || u.RawQuery != "" {

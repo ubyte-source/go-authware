@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -36,7 +37,8 @@ func NewSigner(key secret.Value) (*Signer, error) {
 // crypto/rand nonce and the signature headers on r once it hashes the body as the
 // package comment states, failing with [ErrInvalidBody] on a bad one.
 func (s *Signer) Sign(_ context.Context, r *http.Request) error {
-	if !netguard.SentAsIs(cmp.Or(r.Host, r.URL.Host)) {
+	sent := asRead(r)
+	if !netguard.SentAsIs(cmp.Or(sent.Host, sent.URL.Host)) {
 		return ErrInvalidHost
 	}
 	var body *[sha256.Size]byte
@@ -50,7 +52,7 @@ func (s *Signer) Sign(_ context.Context, r *http.Request) error {
 	st := s.mac.get()
 	defer s.mac.put(st)
 	_, _ = rand.Read(st.random[:])
-	b := st.input(r, body)
+	b := st.input(sent, body)
 	ts := len(b)
 	b = strconv.AppendInt(b, time.Now().Unix(), decimalBase)
 	nonce := len(b) + 1
@@ -67,4 +69,20 @@ func (s *Signer) Sign(_ context.Context, r *http.Request) error {
 	h := r.Header
 	h[HeaderTimestamp], h[HeaderNonce], h[HeaderSignature] = vals[:1:1], vals[1:2:2], vals[2:]
 	return nil
+}
+
+// asRead returns r with the URL and the Host that a server reads: net/http sends an
+// Opaque URL as it is, and an authority in it takes the place of the Host. One that no
+// server can read stays.
+func asRead(r *http.Request) *http.Request {
+	if r.URL.Opaque == "" {
+		return r
+	}
+	u, err := url.ParseRequestURI(r.URL.RequestURI())
+	if err != nil {
+		return r
+	}
+	c := *r
+	c.URL, c.Host = u, cmp.Or(u.Host, r.Host, r.URL.Host)
+	return &c
 }
