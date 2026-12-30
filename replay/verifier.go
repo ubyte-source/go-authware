@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ubyte-source/go-authware/v2/internal/netguard"
@@ -157,33 +158,21 @@ func readEnvelope(h http.Header) (envelope, error) {
 	return envelope{nonce: nonce[0], signature: sig[0], unix: unix}, nil
 }
 
-const timestampBits = 64
+const timestampBits = 63
 
 // parseTimestamp accepts only the canonical decimal form of a non-negative
 // int64: no sign, no leading zeros.
 func parseTimestamp(s string) (int64, bool) {
-	if s == "" || s[0] == '+' || s[0] == '-' || (s[0] == '0' && s != "0") {
+	v, err := strconv.ParseUint(s, decimalBase, timestampBits)
+	if err != nil || (s[0] == '0' && s != "0") {
 		return 0, false
 	}
-	v, err := strconv.ParseInt(s, decimalBase, timestampBits)
-	if err != nil {
-		return 0, false
-	}
-	return v, true
+	return int64(v), true
 }
 
 // isLowerHex reports whether s is n lowercase hex digits.
 func isLowerHex(s string, n int) bool {
-	if len(s) != n {
-		return false
-	}
-	for i := range len(s) {
-		c := s[i]
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
+	return len(s) == n && strings.Trim(s, "0123456789abcdef") == ""
 }
 
 // bodyDigest returns the SHA-256 of the body r has, refusing one over

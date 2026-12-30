@@ -313,21 +313,11 @@ func dottedOID(s string) (asn1.ObjectIdentifier, bool) {
 // unescaped returns the value that entry, an escaped attribute value, spells:
 // each backslash escapes the byte after it.
 func unescaped(entry string) string {
-	if !strings.Contains(entry, `\`) {
+	const escape = `\`
+	if !strings.Contains(entry, escape) {
 		return entry
 	}
-	var b strings.Builder
-	escaped := false
-	for i := range len(entry) {
-		c := entry[i]
-		if c == '\\' && !escaped {
-			escaped = true
-			continue
-		}
-		escaped = false
-		b.WriteByte(c)
-	}
-	return b.String()
+	return strings.NewReplacer(escape+escape, escape, escape, "").Replace(entry)
 }
 
 // pinPrefix starts the subject a pinned key reports in place of its DN.
