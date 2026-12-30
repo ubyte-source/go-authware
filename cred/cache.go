@@ -25,14 +25,19 @@ var errNilSource = fmt.Errorf("%w: nil token source", ErrInvalidConfig)
 // error that carries it also wraps that failure.
 var errRefreshBackoff = errors.New(errPrefix + "token refresh backing off after a failure")
 
-// cacheConfig holds the settings of NewCachedSource.
+// cacheConfig holds the settings of a CachedSource.
 type cacheConfig struct {
-	log *slog.Logger
 	// resume returns the instant from which another refresh may follow one that failed
 	// with err at now.
 	resume  func(err error, now time.Time) time.Time
+	log     *slog.Logger
 	skew    time.Duration
 	timeout time.Duration
+}
+
+// Report logs err, the failure of a refresh.
+func (c *cacheConfig) Report(ctx context.Context, err error) {
+	c.log.LogAttrs(ctx, slog.LevelWarn, errPrefix+"token refresh failed", slog.Any("error", err))
 }
 
 // CacheOption configures NewCachedSource.
@@ -112,7 +117,12 @@ func NewCachedSource(src TokenSource, opts ...CacheOption) (*CachedSource, error
 	}
 	cfg.timeout = cmp.Or(cfg.timeout, defaultTimeout)
 	cfg.log = cmp.Or(cfg.log, slog.New(slog.DiscardHandler))
-	return &CachedSource{src: src, settings: cfg}, nil
+	return cfg.source(src, cfg), nil
+}
+
+// source returns the CachedSource of src under c; to receives each failed refresh.
+func (c *cacheConfig) source(src TokenSource, to flight.Reporter) *CachedSource {
+	return &CachedSource{src: src, settings: c, group: flight.Group[*Token]{Failures: to}}
 }
 
 // Token returns the cached token or refreshes it. After a failed refresh no
@@ -164,8 +174,8 @@ func (c *CachedSource) refresh(ctx context.Context) (*Token, error) {
 }
 
 // fetch runs inside the flight, so a refresh that finished while the caller
-// queued is reused instead of repeated; a failure is logged and backs off. A
-// drop that lands during the fetch keeps its pause on the new token.
+// queued is reused instead of repeated; a failure backs off. A drop that lands
+// during the fetch keeps its pause on the new token.
 func (c *CachedSource) fetch(ctx context.Context) (*Token, error) {
 	seen := c.cur.Load()
 	if seen != nil && seen.fresh() {
@@ -175,7 +185,6 @@ func (c *CachedSource) fetch(ctx context.Context) (*Token, error) {
 	if err != nil {
 		c.failure.Store(&err)
 		c.backoff.Hold(c.settings.resume(err, now))
-		c.settings.log.LogAttrs(ctx, slog.LevelWarn, errPrefix+"token refresh failed", slog.Any("error", err))
 		return nil, err
 	}
 	c.backoff.Reset()

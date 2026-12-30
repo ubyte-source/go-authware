@@ -134,6 +134,39 @@ func TestGroupJoinChecksThePausesInOrder(t *testing.T) {
 	}
 }
 
+// reporter is a Reporter that calls itself.
+type reporter func(ctx context.Context, err error)
+
+func (r reporter) Report(ctx context.Context, err error) { r(ctx, err) }
+
+// TestGroupFailures reports the error of a call, under its context, to a Reporter that
+// calls the Group again, which starts another call: the callers of the first have the
+// error once Report returns, and no call that succeeds is reported.
+func TestGroupFailures(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var g Group[int]
+		reports, handled := 0, 2*time.Second
+		g.Failures = reporter(func(ctx context.Context, err error) {
+			reports++
+			if end, ok := ctx.Deadline(); !ok || time.Until(end) != time.Minute || !errors.Is(err, errCall) {
+				t.Errorf("Report(until %v, %v), want the context of the call, a minute, and errCall", end, err)
+			}
+			another := func(context.Context) (int, error) { return sharedValue, nil }
+			if v, err := g.Do(ctx, time.Minute, another); err != nil || v != sharedValue {
+				t.Errorf("Do of Report = %d, %v, want 7 of another call", v, err)
+			}
+			time.Sleep(handled)
+		})
+		start := time.Now()
+		v, err := g.Do(t.Context(), time.Minute, func(context.Context) (int, error) { return failedValue, errCall })
+		if v != failedValue || !errors.Is(err, errCall) || time.Since(start) != handled || reports != 1 {
+			t.Fatalf("Do = %d, %v after %v and %d reports, want 5, errCall after 2s and one", v, err, time.Since(start),
+				reports)
+		}
+	})
+}
+
 // TestGroupDoLeaderCancel cancels the only caller of a call, which gives up at once:
 // the call runs on, past the deadline of that caller, and serves the next one.
 func TestGroupDoLeaderCancel(t *testing.T) {

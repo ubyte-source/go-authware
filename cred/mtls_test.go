@@ -247,6 +247,39 @@ func TestLoadClientTLSReloadFailure(t *testing.T) {
 	})
 }
 
+// TestLoadClientTLSReloadFailureAsks lets the log of a failed reload make a handshake
+// with the same config, as one that sends its records with it does: it serves the pair
+// before the failure, and reloads nothing.
+func TestLoadClientTLSReloadFailureAsks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		certFile, keyFile := writeKeyPair(t, t.TempDir(), certA)
+		var cfg *tls.Config
+		handshakes := 0
+		handshake := func() {
+			handshakes++
+			if handshakes > 2 {
+				t.Fatal("a handshake of the log logs another failure, want one for each interval")
+			}
+			if cert, err := cfg.GetClientCertificate(&tls.CertificateRequestInfo{}); err != nil ||
+				commonName(t, cert) != certA {
+				t.Errorf("handshake %d served %v, %v, want %s", handshakes, cert, err, certA)
+			}
+		}
+		cfg, err := LoadClientTLS(&ClientTLSConfig{
+			ErrorLog: slog.New(callHandler(handshake)), CertFile: certFile, KeyFile: keyFile, Interval: time.Hour,
+		})
+		if err != nil {
+			t.Fatalf("LoadClientTLS = %v, want a config", err)
+		}
+		writeFile(t, keyFile, []byte("garbage"))
+		time.Sleep(time.Hour)
+		handshake()
+		if handshakes != 2 {
+			t.Fatalf("handshakes = %d, want that after the failure and that of its log", handshakes)
+		}
+	})
+}
+
 // TestNewCertReloader logs nothing without an ErrorLog, not even to the default logger.
 func TestNewCertReloader(t *testing.T) {
 	if r := newCertReloader(&ClientTLSConfig{}, nil); r.log.Enabled(t.Context(), slog.LevelError) {

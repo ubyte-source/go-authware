@@ -694,6 +694,20 @@ func (h markHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 
 func (h markHandler) WithGroup(string) slog.Handler { return h }
 
+// callHandler is a slog.Handler that calls itself for every record.
+type callHandler func()
+
+func (callHandler) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h callHandler) Handle(context.Context, slog.Record) error {
+	h()
+	return nil
+}
+
+func (h callHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+
+func (h callHandler) WithGroup(string) slog.Handler { return h }
+
 // pauseAfter runs load on a goroutine of its own and returns, once load has
 // returned, a resume function that lets the goroutine pass the result to
 // finish and returns what finish returns.
