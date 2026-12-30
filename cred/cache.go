@@ -82,6 +82,11 @@ func (e *entry) fresh() bool {
 	return e.tok != nil && (e.refreshAt.IsZero() || time.Now().Before(e.refreshAt))
 }
 
+// live reports whether e exists and holds a token that has not expired at now.
+func (e *entry) live(now time.Time) bool {
+	return e != nil && e.tok != nil && (e.tok.Expires.IsZero() || now.Before(e.tok.Expires))
+}
+
 // CachedSource memoizes the tokens of a TokenSource until they are due for
 // refresh, sharing its own copy of each with every caller. It must not be
 // copied.
@@ -136,7 +141,7 @@ func (c *CachedSource) Token(ctx context.Context) (*Token, error) {
 	if err == nil {
 		return tok, nil
 	}
-	if e := c.cur.Load(); e != nil && e.tok != nil && time.Now().Before(e.tok.Expires) {
+	if e := c.cur.Load(); e.live(time.Now()) {
 		return e.tok, nil
 	}
 	return nil, err

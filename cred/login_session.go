@@ -22,10 +22,10 @@ type seat struct {
 	used uint64
 }
 
-// rank orders the seats by which goes first at now: those without a session whose wait
-// after a failed login is over, and then by the last request that named their tenant.
+// rank orders the seats by which goes first at now: those without a live session whose
+// wait after a failed login is over, then by the last request that named their tenant.
 func (s *seat) rank(now time.Time) uint64 {
-	if e := s.cached.cur.Load(); (e == nil || e.tok == nil) && s.cached.backoff.Ended(now) {
+	if !s.cached.cur.Load().live(now) && s.cached.backoff.Ended(now) {
 		return 0
 	}
 	return s.used
