@@ -16,8 +16,8 @@ const (
 )
 
 // Check parses raw and returns it when it is an absolute https URL, or an
-// http URL to a loopback host, with a host and no userinfo. Errors wrap
-// insecure and never echo raw, which may carry credentials.
+// http URL to a loopback host, put in lower case, with a host and no userinfo.
+// Errors wrap insecure and never echo raw, which may carry credentials.
 func Check(raw string, insecure error) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -34,6 +34,7 @@ func Check(raw string, insecure error) (*url.URL, error) {
 	case u.Scheme == SchemeHTTPS:
 		return u, nil
 	case u.Scheme == SchemeHTTP && isLoopback(host):
+		u.Host = strings.ToLower(u.Host) // net/http sends LOCALHOST through HTTP_PROXY
 		return u, nil
 	}
 	return nil, fmt.Errorf("%w: scheme %q to host %q", insecure, u.Scheme, host)

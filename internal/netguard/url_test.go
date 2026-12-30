@@ -196,7 +196,10 @@ func referenceCheck(raw string) (want *url.URL, text string) {
 		return nil, prefix + "userinfo not allowed"
 	case u.Hostname() == "":
 		return nil, prefix + "missing host"
-	case u.Scheme == "https", u.Scheme == "http" && referenceLoopback(u.Hostname()):
+	case u.Scheme == "https":
+		return u, ""
+	case u.Scheme == "http" && referenceLoopback(u.Hostname()):
+		u.Host = strings.ToLower(u.Host)
 		return u, ""
 	}
 	return nil, fmt.Sprintf(prefix+"scheme %q to host %q", u.Scheme, u.Hostname())
@@ -207,7 +210,7 @@ func FuzzCheck(f *testing.F) {
 		"https://idp.example.com/x", "http://localhost:8080/t", "http://127.0.0.2/x", "http://[::1]/x",
 		"http://[::ffff:127.0.0.1]/x", "http://[0:0:0:0:0:0:0:1]/x", "http://[::1%25lo]/x", "http://127.1/x",
 		"https://u:p@idp.example.com/x", "http://@localhost/x", "ftp://h/x", "ftp://localhost/x", "https://:443/x",
-		"%zz", "",
+		"%zz", "", "http://LocalHost/X",
 	} {
 		f.Add(raw)
 	}
