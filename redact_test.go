@@ -378,15 +378,22 @@ func TestSensitiveHeaders(t *testing.T) {
 	}
 }
 
+// TestRedactorWithGroup masks in an open group what it masks outside one and, in a
+// group of a sensitive name, every attribute at any depth but an empty one, which
+// stays out of the record.
 func TestRedactorWithGroup(t *testing.T) {
 	var buf bytes.Buffer
 	h := NewRedactor(slog.NewTextHandler(&buf, nil))
 	if got := h.WithGroup(""); got != h {
 		t.Fatalf("WithGroup(\"\") = %v, want the receiver %v", got, h)
 	}
-	slog.New(h.WithGroup("g")).Info(logMessage, slog.String("cookie", leaked), slog.String("k", logKey))
-	if out := buf.String(); !strings.Contains(out, "g.cookie="+redactedValue) || !strings.Contains(out, "g.k=v") {
-		t.Fatalf("log = %s, want the group g with the cookie masked", out)
+	slog.New(h.WithGroup("g")).Info(logMessage, slog.String("cookie", leaked), slog.String("user", "u1"))
+	slog.New(h.WithGroup("cookie")).With(slog.String("s", leaked)).WithGroup("g").LogAttrs(t.Context(),
+		slog.LevelInfo, logMessage, slog.Attr{}, slog.String("", leaked))
+	for _, want := range []string{" g.cookie=*** g.user=u1\n", " cookie.s=*** \"cookie.g.\"=***\n"} {
+		if out := buf.String(); !strings.Contains(out, want) {
+			t.Errorf("log = %s, want%s in it", out, want)
+		}
 	}
 }
 
