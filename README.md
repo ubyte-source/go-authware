@@ -121,11 +121,14 @@ middleware answers with a fixed body naming only the status:
 | `ErrKeysUnavailable`    | 503    | none; `Retry-After: 30` |
 
 In `ModeOAuth` every 401 and scope 403 challenge also carries
-`resource_metadata`, pointing at the protected resource metadata of the
-requested path. API key challenges are `ApiKey realm="..."`. `ModeMTLS` and
-`ModeNone` have no challenge scheme, so they answer 403 without
-`WWW-Authenticate` where a 401 would need one. Parameter values are
-quoted-string escaped.
+`resource_metadata`, pointing at the protected resource metadata of the path
+the gate receives, for `CheckHandler` of the one in `X-Original-URI`, and at
+the bare one for `/` or a path without a leading slash: put
+`http.StripPrefix`, or another handler that shortens the path, behind the gate
+and not before it, or the challenge names the metadata of another path. API
+key challenges are `ApiKey realm="..."`. `ModeMTLS` and `ModeNone` have no
+challenge scheme, so they answer 403 without `WWW-Authenticate` where a 401
+would need one. Parameter values are quoted-string escaped.
 
 A refused request is answered, never logged, and `Gate.Authenticate` returns
 its cause. `Config.ErrorLog`, when set, receives at warn level the causes no

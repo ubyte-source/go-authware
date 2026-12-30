@@ -146,6 +146,20 @@ func TestGateMiddlewareChallenges(t *testing.T) {
 	}
 }
 
+// TestGateMiddlewareStripped challenges with the bare metadata URL a request whose path
+// http.StripPrefix left without its first slash.
+func TestGateMiddlewareStripped(t *testing.T) {
+	h := http.StripPrefix("/files/", mustGate(t, validOAuth()).Middleware(http.NotFoundHandler()))
+	const want = `Bearer realm="restricted", resource_metadata="` + testAPIOrigin +
+		`/.well-known/oauth-protected-resource"`
+	for _, path := range []string{"/files/tool/1", "/files/%2Ftool"} {
+		w := serve(h, newReq(t, http.MethodGet, testAPIOrigin+path, http.NoBody))
+		if got := w.Header().Get(headerChallenge); got != want {
+			t.Errorf("Middleware of %s behind StripPrefix = %q, want %q", path, got, want)
+		}
+	}
+}
+
 // TestGateMiddlewareKeepsTheContext serves next under a child of the context of the
 // request, which ends with it.
 func TestGateMiddlewareKeepsTheContext(t *testing.T) {
