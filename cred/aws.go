@@ -114,8 +114,8 @@ type datedKey struct {
 }
 
 // sigV4's Sign sets r.Host, X-Amz-* headers and a canonical query; unless
-// UnsignedPayload is set, a body without GetBody becomes a copy, setting GetBody and
-// ContentLength, or http.NoBody if that fails, after Host, X-Amz-Date and token.
+// UnsignedPayload is set, a body without GetBody becomes a copy that can be sent again,
+// or http.NoBody if the read fails, after Host, X-Amz-Date and token.
 type sigV4 struct {
 	cfg     SigV4Config
 	key     atomic.Pointer[datedKey]

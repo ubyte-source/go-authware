@@ -23,32 +23,55 @@ func digest(body string) [sha256.Size]byte { return sha256.Sum256([]byte(body)) 
 const largeRepeats = 1000
 
 // TestDigesterDigestBuffers reads a body without GetBody, whatever size it declares,
-// into one that can be sent again and declares its own.
+// into one that can be sent again and declares its own, http.NoBody for an empty one;
+// before a Trailer it stays a body that declares what it did.
 func TestDigesterDigestBuffers(t *testing.T) {
 	t.Parallel()
 	var d Digester
-	for _, declared := range []int64{0, 1, math.MaxInt64} {
-		original := &trackedBody{Reader: strings.NewReader(atLimit)}
+	trailer := http.Header{"X-Sum": nil}
+	for _, tc := range []struct {
+		trailer        http.Header
+		body, sent     string
+		declared, want int64
+	}{
+		{nil, atLimit, atLimit, 0, testLimit}, {nil, atLimit, atLimit, 1, testLimit},
+		{nil, atLimit, atLimit, math.MaxInt64, testLimit}, {http.Header{}, "", noBody, -1, 0},
+		{trailer, atLimit, atLimit, -1, -1}, {trailer, "", "", 0, 0},
+	} {
+		original := &trackedBody{Reader: strings.NewReader(tc.body)}
 		r := outbound(t, original)
-		r.ContentLength = declared
+		r.ContentLength, r.Trailer = tc.declared, tc.trailer
 		got, err := d.Digest(r, testLimit, errTooLarge)
-		if err != nil || got != digest(atLimit) || original.closes != 1 || r.ContentLength != testLimit {
-			t.Fatalf("Digest = %x, %v after %d closes, length %d, want the digest of 12345 after 1, length 5", got, err,
-				original.closes, r.ContentLength)
+		if err != nil || got != digest(tc.body) || original.closes != 1 || r.ContentLength != tc.want {
+			t.Fatalf("Digest(%q) = %x, %v after %d closes, length %d, want its digest after 1, length %d", tc.body, got,
+				err, original.closes, r.ContentLength, tc.want)
 		}
-		for _, read := range []func() (io.ReadCloser, error){
-			func() (io.ReadCloser, error) { return r.Body, nil },
-			r.GetBody, r.GetBody,
-		} {
-			rc, err := read()
-			if err != nil {
-				t.Fatalf("read = %v, want the body", err)
+		body := r.Body
+		for i := range 3 {
+			if got := textOf(t, body); got != tc.sent {
+				t.Fatalf("copy %d of the body %q = %q, want %q", i, tc.body, got, tc.sent)
 			}
-			if again, err := io.ReadAll(rc); err != nil || string(again) != atLimit {
-				t.Fatalf("replayed body = %q, %v, want 12345", again, err)
+			if body, err = r.GetBody(); err != nil {
+				t.Fatalf("GetBody = %v, want a copy", err)
 			}
 		}
 	}
+}
+
+// noBody stands for http.NoBody among the texts of textOf.
+const noBody = "http.NoBody"
+
+// textOf reads body to its end.
+func textOf(t *testing.T, body io.ReadCloser) string {
+	t.Helper()
+	if body == http.NoBody {
+		return noBody
+	}
+	text, err := io.ReadAll(body)
+	if err != nil {
+		t.Fatalf("ReadAll = %v, want the text of the body", err)
+	}
+	return string(text)
 }
 
 func TestDigesterDigestStreams(t *testing.T) {
