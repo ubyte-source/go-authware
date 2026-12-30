@@ -253,9 +253,10 @@ const (
 	testRealm      = " Realm of a long name, past the 64 bytes that a cut might keep of a text/"
 )
 
-// Documented spellings of the challenge header, claim and JWK member names, discovery
-// paths and an OAuth error code.
+// Documented spellings of the cache and challenge headers, claim and JWK member names,
+// discovery paths and an OAuth error code.
 const (
+	headerCacheControl      = "Cache-Control"
 	headerChallenge         = "WWW-Authenticate"
 	testClaimNbf            = "nbf"
 	testMemberKty           = "kty"
@@ -994,6 +995,17 @@ func serve(h http.Handler, r *http.Request) *httptest.ResponseRecorder {
 		panic(fmt.Sprintf("header after the status = %v, want it as sent: %v", w.Header(), sent))
 	}
 	return w
+}
+
+// serveStale is serve behind a handler that has set a value under each of names, which
+// the answer must replace.
+func serveStale(h http.HandlerFunc, r *http.Request, names ...string) *httptest.ResponseRecorder {
+	return serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for _, name := range names {
+			w.Header().Set(name, "stale")
+		}
+		h(w, r)
+	}), r)
 }
 
 // oauthErrorCode returns the error member of an OAuth JSON error body, which quotes no

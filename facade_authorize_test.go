@@ -21,7 +21,7 @@ import (
 func requestAuthorize(t *testing.T, f *facade, rawQuery string) *httptest.ResponseRecorder {
 	t.Helper()
 	r := newReq(t, http.MethodGet, testMCPOrigin+pathAuthorize+"?"+rawQuery, http.NoBody)
-	return serve(http.HandlerFunc(f.serveAuthorize), r)
+	return serveStale(f.serveAuthorize, r, headerCacheControl)
 }
 
 // upstreamAuthorize splits the redirect in w into its endpoint and its query, which is
@@ -37,16 +37,17 @@ func upstreamAuthorize(tb testing.TB, w *httptest.ResponseRecorder) (endpoint st
 	return loc.Scheme + "://" + loc.Host + loc.Path, loc.Query()
 }
 
-// TestFacadeServeAuthorizePassesTheContext discovers the upstream endpoints
-// under the context of the request.
+// TestFacadeServeAuthorizePassesTheContext discovers the upstream endpoints under the
+// context of the request, whose answer names the one of them that it redirects to.
 func TestFacadeServeAuthorizePassesTheContext(t *testing.T) {
 	var fetches atomic.Int32
 	cfg := facadeConfig(newFakeIDP(t))
 	cfg.HTTPClient.Transport = markCounting(&fetches, cfg.HTTPClient.Transport)
 	r := newReq(t, http.MethodGet, testMCPOrigin+pathAuthorize+"?"+claudeAuthorizeQuery().Encode(), http.NoBody)
-	w := serve(http.HandlerFunc(testFacade(t, cfg).serveAuthorize), r.WithContext(marked(t)))
-	if w.Code != http.StatusFound || fetches.Load() != 1 {
-		t.Fatalf("authorize = %d after %d marked fetches, want 302 after 1", w.Code, fetches.Load())
+	w := serveStale(testFacade(t, cfg).serveAuthorize, r.WithContext(marked(t)), headerLocation)
+	if endpoint, _ := upstreamAuthorize(t, w); endpoint != testIDPAuthorize || fetches.Load() != 1 {
+		t.Fatalf("authorize redirects to %s after %d marked fetches, want %s after 1", endpoint, fetches.Load(),
+			testIDPAuthorize)
 	}
 }
 

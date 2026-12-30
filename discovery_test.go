@@ -72,13 +72,18 @@ func TestIssuerDiscover(t *testing.T) {
 }
 
 // TestIssuerDiscoverRejects refuses, at both locations, a document over the size limit,
-// one that names its issuer twice, and one of no issuer or of one near the one asked.
+// one that names its issuer twice, one of no issuer or of one near the one asked, and
+// one with endpoints on another origin, whose first it names.
 func TestIssuerDiscoverRejects(t *testing.T) {
 	docs := map[string]string{
 		sizedDoc(testIssuerURL, metadataLimit+1): "body too large",
 		`{"issuer":"x","issuer":"` + testIssuerURL + `"}`: "invalid server metadata: not one UTF-8 JSON object " +
 			"nested at most 32 deep in which no object repeats a name",
 	}
+	const other, refused = "https://other.example", "endpoint off the issuer origin: "
+	docs[metadataDoc(testIssuerURL, other)] = refused + other + testJWKSPath
+	docs[`{"issuer":"`+testIssuerURL+`","token_endpoint":"`+other+`/token","authorization_endpoint":"`+other+
+		`/authorize"}`] = refused + other + "/authorize"
 	for _, iss := range append(near(testIssuerURL), "") {
 		docs[metadataDoc(iss, testIssuerURL)] = fmt.Sprintf("discovered issuer differs: %q", iss)
 	}

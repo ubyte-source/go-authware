@@ -16,6 +16,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -30,18 +31,17 @@ import (
 // member, a byte that spoils a credential, the allocations of refusals and of a decoded
 // token's text, and a token whose header is no base64url.
 const (
-	headerSubject      = "X-Auth-Subject"
-	headerScopes       = "X-Auth-Scopes"
-	headerMethod       = "X-Auth-Method"
-	headerCacheControl = "Cache-Control"
-	testAPIOrigin      = "http://api.example"
-	testEndpoint       = "/mcp"
-	memberResource     = "resource"
-	wrongByte          = "x"
-	denyAllocs         = 2
-	oauthDenyAllocs    = 3
-	decodedTextAllocs  = 1
-	malformedJWT       = "a.b.c"
+	headerSubject     = "X-Auth-Subject"
+	headerScopes      = "X-Auth-Scopes"
+	headerMethod      = "X-Auth-Method"
+	testAPIOrigin     = "http://api.example"
+	testEndpoint      = "/mcp"
+	memberResource    = "resource"
+	wrongByte         = "x"
+	denyAllocs        = 2
+	oauthDenyAllocs   = 3
+	decodedTextAllocs = 1
+	malformedJWT      = "a.b.c"
 )
 
 // testBearerMethod is the documented bearer token transport.
@@ -1106,6 +1106,22 @@ func TestGateAuthenticateAllocs(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// TestGateAuthenticateBytes refuses the longest token for a few times its bytes.
+func TestGateAuthenticateBytes(t *testing.T) {
+	g := mustGate(t, validOAuth())
+	head, tail := segment(`{"alg":"HS256"}`)+jwsSeparator, jwsSeparator+segment("sig")
+	r := newReq(t, http.MethodGet, testEndpoint, http.NoBody)
+	r.Header.Set(headerAuthorization, "Bearer "+head+strings.Repeat("A", maxTokenSize-len(head)-len(tail))+tail)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := g.Authenticate(r)
+	runtime.ReadMemStats(&after)
+	const most = 8 * maxTokenSize
+	if took := after.TotalAlloc - before.TotalAlloc; !errors.Is(err, errSignature) || took > most {
+		t.Fatalf("Authenticate = %v for %d bytes, want %v for %d at most", err, took, errSignature, most)
 	}
 }
 

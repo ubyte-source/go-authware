@@ -448,6 +448,21 @@ func TestCachedSourceInvalidateConcurrent(t *testing.T) {
 	}
 }
 
+// TestCachedSourceTokenDropped hands the refreshed token to every caller that waits for
+// it, though the first one served drops it at once.
+func TestCachedSourceTokenDropped(t *testing.T) {
+	for range 64 {
+		c, _ := newCache(t, 0)
+		atOnce(func() {
+			tok, err := c.Token(t.Context())
+			if tok == nil || err != nil {
+				t.Errorf("Token = %v, %v, want a token", tok, err)
+			}
+			c.Invalidate(tok)
+		})
+	}
+}
+
 // TestCachedSourceTokenFailuresConcurrent has callers refused in short pauses while
 // other refreshes fail, for the race detector: each finds the failure of a refresh.
 func TestCachedSourceTokenFailuresConcurrent(t *testing.T) {

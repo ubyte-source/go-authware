@@ -55,6 +55,11 @@ func TestLoginConfigValidate(t *testing.T) {
 			c.Headers = secrets(map[string]string{"accept": "text/plain"})
 			c.Body, c.TenantMember, c.TenantEcho = secret.New("user=u"), "", ""
 		}, "login body is not JSON, and no login header names another type"},
+		{"body of a type no header can carry", func(c *LoginConfig) {
+			c.Headers, c.Username = secrets(map[string]string{"content-type": "{username}"}), "application/json "
+			c.Body, c.TenantMember, c.TenantEcho = secret.New("user=u"), "", ""
+		}, `login header "Content-Type" is empty or not a valid header value` + newline +
+			"cred: invalid config: login body is not JSON, and no login header names another type"},
 		{"no session", func(c *LoginConfig) { c.SessionHeaders = nil },
 			"no session header refers to the login's answer"},
 		{"member path", func(c *LoginConfig) { c.TenantMember = "params." },

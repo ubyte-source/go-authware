@@ -23,8 +23,18 @@ const writeErrorAllocs = 11
 // headerContentType names the type of an answer.
 const headerContentType = "Content-Type"
 
-func TestWriteError(t *testing.T) {
+// stale returns a recorder whose header holds a value under each of names, which an
+// answer must replace.
+func stale(names ...string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
+	for _, name := range names {
+		rec.Header().Set(name, "stale")
+	}
+	return rec
+}
+
+func TestWriteError(t *testing.T) {
+	rec := stale(headerContentType, "Cache-Control", "Pragma")
 	WriteError(rec, http.StatusUnauthorized, "invalid_request", `bad "redirect_uri"`)
 	const body = `{"error":"invalid_request","error_description":"bad \"redirect_uri\""}`
 	want := http.Header{headerContentType: {"application/json"}, "Cache-Control": {"no-store"}, "Pragma": {"no-cache"}}
@@ -78,7 +88,7 @@ func TestWriteErrorOverlapping(t *testing.T) {
 
 func TestWriteJSON(t *testing.T) {
 	t.Parallel()
-	rec := httptest.NewRecorder()
+	rec := stale(headerContentType, "Cache-Control")
 	const body = ` {"a":` + oddJSON + `"} `
 	WriteJSON(rec, http.StatusCreated, []byte(body))
 	want := http.Header{headerContentType: {"application/json"}, "Cache-Control": {"no-store"}}

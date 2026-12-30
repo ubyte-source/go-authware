@@ -450,10 +450,11 @@ func TestSigV4SignRefusesBodies(t *testing.T) {
 		want    error
 		token   string
 	}{
-		"failing read":  {failingReader{}, nil, io.ErrUnexpectedEOF, ""},
-		"failing close": {unclosable{strings.NewReader(testData)}, nil, errBodyClose, awsExampleSTS},
-		"over 1 MiB":    {struct{ io.Reader }{strings.NewReader(over)}, nil, ErrBodyTooLarge, awsExampleSTS},
-		"failing copy":  {strings.NewReader(testData), copied(nil, errStore), errStore, ""},
+		"failing read":           {failingReader{}, nil, io.ErrUnexpectedEOF, ""},
+		"failing close":          {unclosable{strings.NewReader(testData)}, nil, errBodyClose, awsExampleSTS},
+		"over 1 MiB":             {struct{ io.Reader }{strings.NewReader(over)}, nil, ErrBodyTooLarge, awsExampleSTS},
+		"over 1 MiB, unclosable": {unclosable{strings.NewReader(over)}, nil, errBodyClose, ""},
+		"failing copy":           {strings.NewReader(testData), copied(nil, errStore), errStore, ""},
 		"failing read of the copy": {strings.NewReader(testData), copied(io.NopCloser(failingReader{}), nil),
 			io.ErrUnexpectedEOF, awsExampleSTS},
 		"failing close of the copy": {strings.NewReader(testData), copied(unclosable{strings.NewReader(testData)},
@@ -466,6 +467,7 @@ func TestSigV4SignRefusesBodies(t *testing.T) {
 		left := map[bool]io.ReadCloser{true: http.NoBody, false: r.Body}[tc.getBody == nil]
 		err := newTestSigV4(t, testService, tc.token).Sign(t.Context(), r)
 		if err == nil || !errors.Is(err, ErrInvalidBody) || !errors.Is(err, tc.want) ||
+			strings.Count(err.Error(), ErrInvalidBody.Error()) != 1 ||
 			(err.Error() == "cred: invalid body: body too large") != errors.Is(tc.want, ErrBodyTooLarge) {
 			t.Errorf("Sign(%s) = %v; want ErrInvalidBody and %v", name, err, tc.want)
 		}

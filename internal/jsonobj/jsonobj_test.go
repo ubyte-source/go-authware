@@ -117,7 +117,7 @@ func TestIterateCallbackError(t *testing.T) {
 // or costScale times as many, nested 1 or levels-2 arrays deep; a run over the larger
 // may take costMargin*costScale times as long, and over the deeper costMargin times.
 const (
-	costItems    = 1 << 12
+	costItems    = 1 << 14
 	costScale    = 8
 	costMargin   = 3
 	costTrials   = 5

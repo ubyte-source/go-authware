@@ -44,7 +44,8 @@ func tokenRequest(tb testing.TB, body, contentType string) *http.Request {
 
 func postToken(tb testing.TB, f *facade, body, contentType string) *httptest.ResponseRecorder {
 	tb.Helper()
-	return serve(http.HandlerFunc(f.serveToken), tokenRequest(tb, body, contentType))
+	return serveStale(f.serveToken, tokenRequest(tb, body, contentType), headerContentType, headerCacheControl,
+		headerPragma)
 }
 
 // refreshGrant returns a refresh request for testRefreshToken.
