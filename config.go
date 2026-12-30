@@ -34,9 +34,9 @@ const (
 type Config struct {
 	// HTTPClient is the base of every outbound fetch; New uses a guarded copy.
 	HTTPClient *http.Client
-	// ErrorLog, unless nil, gets at warn level the cause of each failed fetch and of each
-	// facade request the upstream fails, and at debug level that of a token relay canceled
-	// with its request. Its handler must not ask the same gate, which waits for it.
+	// ErrorLog, unless nil, gets at warn level the cause of each failed fetch and relay
+	// and of unusable upstream endpoints, at debug level that of a relay canceled with its
+	// request. Its handler may authenticate requests with the gate, not call its facade.
 	ErrorLog *slog.Logger
 	// Mode (AUTH_MODE) is required; there is no inference.
 	Mode Mode

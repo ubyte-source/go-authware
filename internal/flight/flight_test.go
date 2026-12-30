@@ -3,7 +3,9 @@ package flight
 import (
 	"context"
 	"errors"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -36,6 +38,13 @@ func unstarted(t *testing.T) Func[int] {
 		t.Error("Func started, want it refused or the call in flight joined")
 		return 0, nil
 	}
+}
+
+// goroutine returns the name that a stack trace gives the goroutine of its caller.
+func goroutine() string {
+	trace := make([]byte, 64)
+	name, _, _ := strings.Cut(string(trace[:runtime.Stack(trace, false)]), " [")
+	return name
 }
 
 // share starts callers goroutines that each send to results what join returns.
@@ -134,35 +143,31 @@ func TestGroupJoinChecksThePausesInOrder(t *testing.T) {
 	}
 }
 
-// reporter is a Reporter that calls itself.
-type reporter func(ctx context.Context, err error)
-
-func (r reporter) Report(ctx context.Context, err error) { r(ctx, err) }
-
-// TestGroupFailures reports the error of a call, under its context, to a Reporter that
-// calls the Group again, which starts another call: the callers of the first have the
-// error once Report returns, and no call that succeeds is reported.
-func TestGroupFailures(t *testing.T) {
+// TestCall gives the caller of a call that fails its error while failed, which gets it
+// too on the goroutine of the call, waits for that caller; one that succeeds never
+// reaches failed.
+func TestCall(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		var g Group[int]
-		reports, handled := 0, 2*time.Second
-		g.Failures = reporter(func(ctx context.Context, err error) {
-			reports++
-			if end, ok := ctx.Deadline(); !ok || time.Until(end) != time.Minute || !errors.Is(err, errCall) {
-				t.Errorf("Report(until %v, %v), want the context of the call, a minute, and errCall", end, err)
-			}
-			another := func(context.Context) (int, error) { return sharedValue, nil }
-			if v, err := g.Do(ctx, time.Minute, another); err != nil || v != sharedValue {
-				t.Errorf("Do of Report = %d, %v, want 7 of another call", v, err)
-			}
-			time.Sleep(handled)
-		})
-		start := time.Now()
-		v, err := g.Do(t.Context(), time.Minute, func(context.Context) (int, error) { return failedValue, errCall })
-		if v != failedValue || !errors.Is(err, errCall) || time.Since(start) != handled || reports != 1 {
-			t.Fatalf("Do = %d, %v after %v and %d reports, want 5, errCall after 2s and one", v, err, time.Since(start),
-				reports)
+		returned, reported, ran := make(chan struct{}), []error(nil), []string{goroutine()}
+		failed := func(err error) {
+			<-returned
+			reported, ran = append(reported, err), append(ran, goroutine())
+		}
+		v, err := Call(func() (int, error) {
+			ran = append(ran, goroutine())
+			return failedValue, errCall
+		}, failed)
+		shared, none := Call(func() (int, error) { return sharedValue, nil }, failed)
+		close(returned)
+		synctest.Wait()
+		if v != failedValue || !errors.Is(err, errCall) || shared != sharedValue || none != nil ||
+			!slices.Equal(reported, []error{errCall}) {
+			t.Fatalf("Call = %d, %v, then %d, %v, with %v reported; want 5 and errCall, 7 and nil, errCall once",
+				v, err, shared, none, reported)
+		}
+		if ran[1] == ran[0] || ran[2] != ran[1] {
+			t.Fatalf("caller, call and failed ran on %q, want the last two on one goroutine of their own", ran)
 		}
 	})
 }

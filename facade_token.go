@@ -43,7 +43,8 @@ func (f *facade) serveToken(w http.ResponseWriter, r *http.Request) {
 			(errors.Is(err, context.Canceled) || errors.Is(err, context.Cause(ctx))) {
 			level = slog.LevelDebug
 		}
-		f.idp.log.LogAttrs(r.Context(), level, errPrefix+"token relay failed", slog.Any("error", err))
+		f.idp.log.LogAttrs(context.WithoutCancel(r.Context()), level, errPrefix+"token relay failed",
+			slog.Any("error", err))
 		unavailable().write(w)
 		return
 	}

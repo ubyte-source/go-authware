@@ -146,9 +146,9 @@ func TestAccountTryBound(t *testing.T) {
 func TestAccountReport(t *testing.T) {
 	var logs strings.Builder
 	a := newAccount(nil, slog.New(slog.NewTextHandler(&logs, nil)), 0)
-	a.Report(t.Context(), errRefreshedExpired)
+	a.report(t.Context(), errRefreshedExpired)
 	if logs.Len() != 0 {
-		t.Fatalf("Report of %v logged %q, want nothing", errRefreshedExpired, logs.String())
+		t.Fatalf("report of %v logged %q, want nothing", errRefreshedExpired, logs.String())
 	}
 }
 

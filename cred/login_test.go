@@ -214,6 +214,7 @@ func TestNewLoginErrorLog(t *testing.T) {
 				if _, err := sessionOf(t, s, tenant); tenant == "alpha" && statusOf(err) != tc.refused {
 					t.Fatalf("%s: session of alpha = %v, want the status %d", name, err, tc.refused)
 				}
+				synctest.Wait()
 			}
 			var got []string
 			for line := range strings.Lines(logs.String()) {

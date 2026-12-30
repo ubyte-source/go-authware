@@ -163,6 +163,7 @@ func TestFacadeEndpointsRecordsEachMetadataOnce(t *testing.T) {
 		_, second := f.endpoints(t.Context())
 		f.idp.metadata.snap.Store(&snapshot[*serverMetadata]{fetched: time.Now(), value: held})
 		up, err := f.endpoints(t.Context())
+		synctest.Wait()
 		if !reflect.ValueOf(up).IsZero() || !errors.Is(first, errUpstreamEndpoint) || !errors.Is(again, first) ||
 			!errors.Is(err, first) || idp.discoveries.Load() != 2 ||
 			!logs.warned("authware: upstream endpoints unusable", first, second) {
@@ -245,7 +246,7 @@ func TestFacadeEndpointsWarnsOnce(t *testing.T) {
 }
 
 // TestFacadeRecordWarnsOnce calls record twice on one metadata with unusable
-// endpoints, as two callers that both found no record do: only the first call
+// endpoints, as two callers that both found no record and left do: only the first call
 // records and warns them.
 func TestFacadeRecordWarnsOnce(t *testing.T) {
 	idp := newFakeIDP(t)
@@ -258,15 +259,18 @@ func TestFacadeRecordWarnsOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("metadata error = %v, want nil", err)
 	}
-	firstUp, first := f.record(t.Context(), md)
-	secondUp, second := f.record(t.Context(), md)
+	over, cancel := context.WithCancel(marked(t))
+	cancel()
+	firstUp, first := f.record(over, md)
+	secondUp, second := f.record(over, md)
 	d := md.derived.Load()
 	if !reflect.ValueOf(firstUp).IsZero() || !reflect.ValueOf(secondUp).IsZero() ||
 		!errors.Is(first, errUpstreamEndpoint) || !errors.Is(second, errUpstreamEndpoint) || d == nil ||
-		!errors.Is(d.err, first) || !logs.warned("authware: upstream endpoints unusable", first) {
+		!errors.Is(d.err, first) || !logs.warned("authware: upstream endpoints unusable", first) ||
+		!logs.logged()[0].inMarked {
 		t.Fatalf("record twice = %+v, %v and %+v, %v, recorded %+v, logged %+v; want the zero upstream and "+
-			"errUpstreamEndpoint twice, the first recorded and warned once", firstUp, first, secondUp, second, d,
-			logs.logged())
+			"errUpstreamEndpoint twice, the first recorded and warned once in a marked context that has not ended",
+			firstUp, first, secondUp, second, d, logs.logged())
 	}
 }
 

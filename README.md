@@ -133,9 +133,12 @@ would need one. Parameter values are quoted-string escaped.
 A refused request is answered, never logged, and `Gate.Authenticate` returns
 its cause. `Config.ErrorLog`, when set, receives at warn level the causes no
 answer carries: every failed fetch of the keys or the issuer metadata, also
-while stale ones are served, and every facade request the upstream fails. Its
-handler must not ask the same gate, whose requests wait for a fetch until it is
-logged.
+while stale ones are served, every failed relay of the facade, and upstream
+endpoints it cannot use. No request waits for the record of a failed fetch, so
+its handler may authenticate requests with the same gate, but not call its
+facade, whose requests wait for theirs. A record may follow the answer to its
+request: the log must still take it then, the request whose context values it
+carries may be over, and a program that ends right after a failure may lose it.
 
 ### Authorization
 

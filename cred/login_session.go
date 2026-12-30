@@ -103,8 +103,9 @@ const loginSteps = 3
 func (s *sessions) newSource(tenant string) *CachedSource {
 	cfg := &cacheConfig{
 		resume:  heldUntil,
+		report:  s.account.report,
 		skew:    defaultCacheSkew,
 		timeout: loginSteps * min(s.account.timeout, math.MaxInt64/loginSteps),
 	}
-	return cfg.source(&tenantLogin{account: s.account, tenant: tenant, opened: tenant == ""}, s.account)
+	return &CachedSource{src: &tenantLogin{account: s.account, tenant: tenant, opened: tenant == ""}, settings: cfg}
 }

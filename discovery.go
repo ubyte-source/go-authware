@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ubyte-source/go-authware/v2/internal/flight"
 	"github.com/ubyte-source/go-authware/v2/internal/jsonobj"
 	"github.com/ubyte-source/go-authware/v2/internal/netguard"
 )
@@ -77,11 +78,10 @@ func newIssuer(cfg *Config) *issuer {
 // fetch discovers the metadata of the issuer, logging its failure; the cache
 // that calls it keeps the time.
 func (i *issuer) fetch(ctx context.Context, _ time.Time) (*serverMetadata, error) {
-	md, err := i.discover(ctx)
-	if err != nil {
-		i.log.LogAttrs(ctx, slog.LevelWarn, errPrefix+"metadata fetch failed", slog.Any("error", err))
-	}
-	return md, err
+	return flight.Call(func() (*serverMetadata, error) { return i.discover(ctx) }, func(err error) {
+		i.log.LogAttrs(context.WithoutCancel(ctx), slog.LevelWarn, errPrefix+"metadata fetch failed",
+			slog.Any("error", err))
+	})
 }
 
 // discover fetches the metadata of the issuer, first as OpenID Connect

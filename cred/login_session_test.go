@@ -54,49 +54,53 @@ func TestSessionsTokenNoTenants(t *testing.T) {
 // TestSessionsTokenKeepsContext logs in, tells whose refusal it is and reports it under
 // the values of the request's context.
 func TestSessionsTokenKeepsContext(t *testing.T) {
-	srv := &loginServer{status: failingOnly(http.StatusUnauthorized, "typo")}
-	marks := 0
-	var logged atomic.Int32
-	cfg := loginConfig(roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if isMarked(r.Context()) {
-			marks++
+	synctest.Test(t, func(t *testing.T) {
+		srv := &loginServer{status: failingOnly(http.StatusUnauthorized, "typo")}
+		marks := 0
+		var logged atomic.Int32
+		cfg := loginConfig(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if isMarked(r.Context()) {
+				marks++
+			}
+			return srv.RoundTrip(r)
+		}))
+		cfg.ErrorLog = slog.New(markHandler{records: &logged})
+		ctx, err := WithTenant(markedContext(t), "typo")
+		if err != nil {
+			t.Fatalf("WithTenant = %v, want a context", err)
 		}
-		return srv.RoundTrip(r)
-	}))
-	cfg.ErrorLog = slog.New(markHandler{records: &logged})
-	ctx, err := WithTenant(markedContext(t), "typo")
-	if err != nil {
-		t.Fatalf("WithTenant = %v, want a context", err)
-	}
-	if _, err := mustSessions(t, cfg).Token(ctx); !errors.Is(err, ErrInvalidTenant) || srv.seen() != "typo -" ||
-		marks != 2 || logged.Load() != 1 {
-		t.Fatalf("token of typo = %v after %q, %d logins and %d records under its context, want ErrInvalidTenant, "+
-			"two and one", err, srv.seen(), marks, logged.Load())
-	}
+		_, err = mustSessions(t, cfg).Token(ctx)
+		synctest.Wait()
+		if !errors.Is(err, ErrInvalidTenant) || srv.seen() != "typo -" || marks != 2 || logged.Load() != 1 {
+			t.Fatalf("token of typo = %v after %q, %d logins and %d records under its context, want ErrInvalidTenant, "+
+				"two and one", err, srv.seen(), marks, logged.Load())
+		}
+	})
 }
 
-// TestSessionsTokenLog lets the log of the logins that failed ask for the session of
-// the same tenant and of another, as one that sends its records with them does: neither
-// waits for the logins that it logs.
+// TestSessionsTokenLog has the log of a program ask for the sessions of two tenants for
+// each record: a line of the program makes the logins that fail, and the records of
+// these find both tenants held at once.
 func TestSessionsTokenLog(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var src *sessions
 		var asked []string
 		srv := &loginServer{status: failingOnly(http.StatusTooManyRequests, "", "alpha")}
 		cfg := loginConfig(srv)
-		cfg.ErrorLog = slog.New(callHandler(func() {
+		cfg.ErrorLog = askingLog(3, func() {
 			for _, tenant := range []string{"alpha", "beta"} {
 				_, err := tenantToken(t, src, tenant)
 				asked = append(asked, outcome(err))
 			}
-		}))
+		})
 		src = mustSessions(t, cfg)
 		start := time.Now()
-		_, err := tenantToken(t, src, "alpha")
-		if got := strings.Join(asked, " "); outcome(err) != "429" || got != "429 429 429 429" ||
-			srv.seen() != "alpha -" || time.Since(start) != 0 {
-			t.Fatalf("token of alpha = %v after %q and %v, and %q for the log of both logins; want each held at once "+
-				"by the 429", err, srv.seen(), time.Since(start), got)
+		cfg.ErrorLog.Info("a line of the program")
+		synctest.Wait()
+		if got := strings.Join(asked, " "); got != "429 429 429 429 429 429" || srv.seen() != "alpha -" ||
+			time.Since(start) != 0 {
+			t.Fatalf("tokens of alpha and beta = %q to the log after %q and %v, want each held at once by the 429", got,
+				srv.seen(), time.Since(start))
 		}
 	})
 }
@@ -442,7 +446,7 @@ func TestSeatRank(t *testing.T) {
 	const used = 7
 	src, end := &sequence{}, time.Unix(expiresOn, 1)
 	st := &seat{used: used, cached: &CachedSource{src: src, settings: &cacheConfig{
-		resume: func(error, time.Time) time.Time { return end }, timeout: wantTimeout}}}
+		resume: func(error, time.Time) time.Time { return end }, report: reportTo(nil), timeout: wantTimeout}}}
 	check := func(when string, now time.Time, want uint64) {
 		t.Helper()
 		if got := st.rank(now); got != want {

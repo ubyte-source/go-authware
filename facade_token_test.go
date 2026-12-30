@@ -197,17 +197,20 @@ func TestFacadeServeTokenUpstreamFailures(t *testing.T) {
 			idp.doc = func() (int, string) { return http.StatusNotFound, "" }
 		}, "authware: metadata fetch failed", errDiscovery},
 	} {
-		idp := newFakeIDP(t)
-		tc.setup(idp)
-		var logs logCapture
-		cfg := facadeConfig(idp)
-		cfg.HTTPClient = &http.Client{Transport: hostTransport{testIDPHost: idp, "evil.example": evil}}
-		cfg.ErrorLog = slog.New(&logs)
-		w := postToken(t, testFacade(t, cfg), codeExchange().Encode(), oauthwire.FormContentType)
-		if !unavailableAnswer(t, w) || elsewhere.Load() != 0 || !logs.warned(tc.msg, tc.cause) {
-			t.Errorf("%s: token = %d %v %s after %d requests elsewhere, logged %+v; want the 503 to retry in 30s, "+
-				"none elsewhere and %q", name, w.Code, w.Header(), w.Body, elsewhere.Load(), logs.logged(), tc.msg)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			idp := newFakeIDP(t)
+			tc.setup(idp)
+			var logs logCapture
+			cfg := facadeConfig(idp)
+			cfg.HTTPClient = &http.Client{Transport: hostTransport{testIDPHost: idp, "evil.example": evil}}
+			cfg.ErrorLog = slog.New(&logs)
+			w := postToken(t, testFacade(t, cfg), codeExchange().Encode(), oauthwire.FormContentType)
+			synctest.Wait()
+			if !unavailableAnswer(t, w) || elsewhere.Load() != 0 || !logs.warned(tc.msg, tc.cause) {
+				t.Errorf("%s: token = %d %v %s after %d requests elsewhere, logged %+v; want the 503 to retry in 30s, "+
+					"none elsewhere and %q", name, w.Code, w.Header(), w.Body, elsewhere.Load(), logs.logged(), tc.msg)
+			}
+		})
 	}
 }
 
@@ -283,7 +286,7 @@ var errClientLeft = errors.New("test: client left")
 
 // TestFacadeServeTokenCanceledByClient logs at debug a relay that failed because its
 // client left, and at warn one the upstream failed, also after the client left, or
-// canceled while the client stayed.
+// canceled while the client stayed, each in a context that does not end.
 func TestFacadeServeTokenCanceledByClient(t *testing.T) {
 	for name, tc := range map[string]struct {
 		leave error
@@ -295,7 +298,7 @@ func TestFacadeServeTokenCanceledByClient(t *testing.T) {
 		"upstream failed, client left": {leave: context.Canceled, cause: errUpstream, level: slog.LevelWarn},
 		"upstream canceled":            {cause: context.Canceled, level: slog.LevelWarn},
 	} {
-		ctx, cancel := context.WithCancelCause(t.Context())
+		ctx, cancel := context.WithCancelCause(marked(t))
 		var logs logCapture
 		cfg := facadeConfig(newFakeIDP(t))
 		cfg.ErrorLog = slog.New(&logs)
@@ -309,10 +312,11 @@ func TestFacadeServeTokenCanceledByClient(t *testing.T) {
 		w := serve(http.HandlerFunc(testFacade(t, cfg).serveToken), r)
 		cancel(nil)
 		got := logs.logged()
-		if !unavailableAnswer(t, w) || len(got) != 1 || got[0].level != tc.level ||
+		if !unavailableAnswer(t, w) || len(got) != 1 || got[0].level != tc.level || !got[0].inMarked ||
 			got[0].msg != "authware: token relay failed" || !errors.Is(got[0].err, tc.cause) {
 			t.Errorf("%s: token = %d %v %s, logged %+v; want the 503 to retry in 30s and one token relay record at "+
-				"%v of %v", name, w.Code, w.Header(), w.Body, got, tc.level, tc.cause)
+				"%v of %v in a marked context that has not ended", name, w.Code, w.Header(), w.Body, got, tc.level,
+				tc.cause)
 		}
 	}
 }

@@ -231,7 +231,8 @@ func (f *facade) endpoints(ctx context.Context) (upstream, error) {
 func (f *facade) record(ctx context.Context, md *serverMetadata) (upstream, error) {
 	up, err := newUpstream(md)
 	if md.derived.CompareAndSwap(nil, &derivedUpstream{up: up, err: err}) && err != nil {
-		f.idp.log.LogAttrs(ctx, slog.LevelWarn, errPrefix+"upstream endpoints unusable", slog.Any("error", err))
+		f.idp.log.LogAttrs(context.WithoutCancel(ctx), slog.LevelWarn, errPrefix+"upstream endpoints unusable",
+			slog.Any("error", err))
 	}
 	return up, err
 }
