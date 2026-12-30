@@ -2,6 +2,7 @@ package oauthwire
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 	"testing"
 	"unicode"
@@ -36,12 +37,12 @@ func TestErrorMembersTruncates(t *testing.T) {
 		{"\xff\t upstream down \xff", downText},
 	}
 	for _, tc := range cases {
-		if _, description := errorMembers([]byte(tc.body)); description != tc.want {
+		if _, description := errorMembers([]byte(tc.body), ""); description != tc.want {
 			t.Fatalf("errorMembers(%q) description = %q, want %q", tc.body, description, tc.want)
 		}
 	}
 	long := oneByte + strings.Repeat("é", 1<<16)
-	code, description := errorMembers([]byte(`{"error":"` + long + `","error_description":"` + long + `"}`))
+	code, description := errorMembers([]byte(`{"error":"`+long+`","error_description":"`+long+`"}`), "")
 	for _, s := range []string{code, description} {
 		if s != long[:excerptBytes-1] {
 			t.Fatalf("JSON excerpt of %d bytes: %q, want the 255 bytes before the split rune", len(s), s)
@@ -52,11 +53,40 @@ func TestErrorMembersTruncates(t *testing.T) {
 // TestExcerptCopies pins the one allocation of an excerpt: the copy that
 // frees the body.
 func TestExcerptCopies(t *testing.T) {
-	assertAllocs(t, 1, func() { excerpt("upstream unavailable for maintenance") })
+	assertAllocs(t, 1, func() { excerpt("upstream unavailable for maintenance", "") })
 }
 
-// FuzzErrorMembers checks errorMembers against oauthError, a reference that
-// picks the class of the body from the body itself.
+// repeatedQuery is the query of a URL, an answer to it and what an error quotes of it.
+type repeatedQuery struct{ query, body, want string }
+
+func repeatedQueries() []repeatedQuery {
+	return []repeatedQuery{
+		{"key=s3cr3t", "<a href='&#x2F;in?next=%2Ft%3Fkey%3Ds3cr3t'>", "<a href='&#x2F;in"},
+		{"v=1&t=2;key=s3cr3t==", "bad key=s3cr3t%3D%3D, v=1, key=?", "bad"},
+		{"=s3cr3t", "bad =s3cr3t", "bad"},
+		{"t=1&s3cr3t=", "bad s3cr3t=", "bad"},
+		{"client&&my key=1", "no client=a, my KEY=1, key=1", "no client=a, my KEY=1, key=1"},
+		{"version=1", "\ufeff \t\r\n<?xml\nversion='1'?><error>no</error>",
+			"\ufeff \t\r\n<?xml\nversion='1'?><error>no</error>"},
+		{"key=s3cr3t", "<?xml version='1'?><e>bad key=s3cr3t</e>", "<?xml version='1'?><e>bad"},
+		{"key=s3cr3t", "<?xml version='1'?><?xsl href='/t?key=s3cr3t'?>", "<?xml version='1'?><"},
+		{"s3cr3t", "<?xml-model href='/t?s3cr3t'?>", "<"},
+		{"s3cr3t", "<?xml version='1'><e>/t?s3cr3t</e><?end?>", "<"},
+		{"key=s3cr3t", "bad key=s3cr3t <?xml version='1'?>", "bad"},
+	}
+}
+
+func TestErrorMembersRepeatedQuery(t *testing.T) {
+	t.Parallel()
+	for _, tc := range repeatedQueries() {
+		if _, description := errorMembers([]byte(tc.body), tc.query); description != tc.want {
+			t.Errorf("errorMembers(%q, %q) description = %q, want %q", tc.body, tc.query, description, tc.want)
+		}
+	}
+}
+
+// FuzzErrorMembers checks errorMembers against oauthError, a reference that picks the
+// class of the body from the body itself, for a URL whose query the body may repeat.
 func FuzzErrorMembers(f *testing.F) {
 	for _, body := range []string{
 		`{"error":"invalid_grant","error_description":"d"}`, `{"error":null}`, `{"ERROR":"x"}`, `{"error":"  "}`,
@@ -65,29 +95,38 @@ func FuzzErrorMembers(f *testing.F) {
 		`{"error":"x","error_description":null}`, `{"error":7}`, `[{"error":"x"}]`,
 		`{"error":"x","y":[{"k":1,"k":2}]}`, `{"error":"x","y":[{"k":1},{"k":2}]}`, `{"error":"x","y":{}}`,
 		`{"error":null,"error_description":"d"}`, ` {"error_description":"a\tb","error":"x"} `, `{"error":"x"`, "",
-		"\u2003down", `{"error":"x","y":` + strings.Repeat("[", 32) + strings.Repeat("]", 32) + `}`,
+		"\u2003down? key=s", `{"error":"x","y":` + strings.Repeat("[", 32) + strings.Repeat("]", 32) + `}`,
 		oddText + "/", oddText + "=", `{"error":` + oddJSON + `/","error_description":` + oddJSON + `="}`,
 		`{"error":` + oddJSON + `=","error_description":` + oddJSON + `/"}`,
 	} {
-		f.Add(body)
+		f.Add(body, "")
 	}
 	for _, body := range variations(f, `{"error":"invalid_grant","error_description":"d"}`) {
-		f.Add(body)
+		f.Add(body, "")
 	}
-	f.Fuzz(func(t *testing.T, body string) {
-		code, description := errorMembers([]byte(body))
-		if got, want := (errorParts{code, description}), oauthError(t, body); got != want {
-			t.Fatalf("errorMembers(%q) = %+v, want %+v", body, got, want)
+	for _, tc := range repeatedQueries() {
+		f.Add(tc.body, tc.query)
+	}
+	for _, body := range []string{
+		`{"error":"no v?","error_description":"key=s3cr3t"}`, `{"error":" key=s3cr3t","error_description":"?d"}`,
+		strings.Repeat(oneByte, excerptBytes-1) + "key=s3cr3t",
+	} {
+		f.Add(body, "v=1&key=s3cr3t")
+	}
+	f.Fuzz(func(t *testing.T, body, query string) {
+		code, description := errorMembers([]byte(body), query)
+		if got, want := (errorParts{code, description}), oauthError(t, body, query); got != want {
+			t.Fatalf("errorMembers(%q, %q) = %+v, want %+v", body, query, got, want)
 		}
 	})
 }
 
 // oauthError decodes with encoding/json a strict object whose error is a string
 // and whose error_description is absent, null or a string into their excerpts,
-// unless the code's is empty; any other body gives its own excerpt.
-func oauthError(t *testing.T, body string) errorParts {
+// unless the code is blank; any other body gives its own excerpt.
+func oauthError(t *testing.T, body, query string) errorParts {
 	t.Helper()
-	plain := errorParts{description: excerptOf(body)}
+	plain := errorParts{description: excerptOf(body, query)}
 	if !strictObject(body) {
 		return plain
 	}
@@ -102,20 +141,21 @@ func oauthError(t *testing.T, body string) errorParts {
 	if raw, ok := fields[ParamErrorDescription]; ok && json.Unmarshal(raw, &description) != nil {
 		return plain
 	}
-	want := errorParts{code: excerptOf(*code)}
-	if want.code == "" {
+	if strings.TrimSpace(*code) == "" {
 		return plain
 	}
+	want := errorParts{code: excerptOf(*code, query)}
 	if description != nil {
-		want.description = excerptOf(*description)
+		want.description = excerptOf(*description, query)
 	}
 	return want
 }
 
-// excerptOf is the documented excerpt of s, built rune by rune: the valid
-// runes that end within the first 256 bytes after its leading space, trimmed.
-func excerptOf(s string) string {
-	s = strings.TrimLeftFunc(s, unicode.IsSpace)
+// excerptOf is the documented excerpt of an answer to a URL with query, built rune by
+// rune: the valid runes that end within the first 256 bytes after its leading space,
+// trimmed.
+func excerptOf(s, query string) string {
+	s = strings.TrimLeftFunc(s[:queryStart(s, query)], unicode.IsSpace)
 	var b strings.Builder
 	for i := 0; i < len(s); {
 		r, n := utf8.DecodeRuneInString(s[i:])
@@ -128,4 +168,23 @@ func excerptOf(s string) string {
 		i += n
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// declared matches the XML declaration that a document may start with.
+var declared = regexp.MustCompile(`^[ \t\r\n\x{feff}]*<\?xml[ \t\r\n][^>]*\?>`)
+
+// queryStart returns where s, past an XML declaration, starts to repeat a URL with
+// query, at a "?" or at the name and the "=" of a parameter, or the length of s.
+func queryStart(s, query string) int {
+	for i := len(declared.FindString(s)); i < len(s); i++ {
+		if s[i] == '?' && query != "" {
+			return i
+		}
+		for param := range strings.SplitSeq(strings.ReplaceAll(query, ";", "&"), "&") {
+			if at := strings.IndexByte(param, '='); at >= 0 && strings.HasPrefix(s[i:], param[:at+1]) {
+				return i
+			}
+		}
+	}
+	return len(s)
 }

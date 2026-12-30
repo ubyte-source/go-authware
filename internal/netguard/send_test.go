@@ -28,47 +28,55 @@ func refusing(err error) *http.Client {
 	return &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) { return nil, err })}
 }
 
-// expecting returns a client whose transport gives answer, to req as it is alone.
+// expecting returns a client whose transport gives answer, to req as it is alone, and
+// takes the query off it, as one that moves a key to a header may.
 func expecting(t *testing.T, req *http.Request, answer *http.Response) *http.Client {
 	t.Helper()
 	return &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		if r != req || len(r.Header) != 0 {
 			t.Errorf("sent %+v, want the request as it is, %+v", r, req)
 		}
+		r.URL.RawQuery = ""
 		return answer, nil
 	})}
 }
 
 // TestExchange sends the request as it is, hands its answer to read, closes the body
-// once and returns what read made, or the zero value with the failure of the read, of
-// the close, or of both joined.
+// once and returns what read made, or the zero value with the failure of the body, of
+// read, of the close, or of all joined; the body names no part of the query in its own.
 func TestExchange(t *testing.T) {
 	t.Parallel()
+	const query, secretEnd = `scope="a"&key=s3cr3t`, "s3cr3t"
+	named := func(err error) error { return fmt.Errorf("resume of https://example.com/?%s: %w", query, err) }
 	for name, tc := range map[string]struct {
-		readErr, closeErr error
-		got               string
-		want              []error
+		body, read, closing error
+		got                 string
+		want                []error
 	}{
-		"none":  {nil, nil, atLimit, nil},
-		"read":  {errRead, nil, "", []error{errRead}},
-		"close": {nil, errClose, "", []error{errClose}},
-		"both":  {errRead, errClose, "", []error{errRead, errClose}},
+		"none":  {io.EOF, nil, nil, atLimit, nil},
+		"body":  {errRead, nil, nil, "", []error{errRead}},
+		"read":  {io.EOF, errSend, nil, "", []error{errSend}},
+		"close": {io.EOF, nil, errClose, "", []error{errClose}},
+		"named": {named(errRead), errSend, named(errClose), "", []error{errRead, errSend, errClose}},
 	} {
-		rc, req := &trackedBody{Reader: strings.NewReader(atLimit), err: tc.closeErr}, outbound(t, nil)
+		content := io.MultiReader(strings.NewReader(atLimit), iotest.ErrReader(tc.body))
+		rc, req := &trackedBody{Reader: content, err: tc.closing}, outbound(t, nil)
 		answer := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: rc}
+		req.URL.RawQuery = query
 		got, err := Exchange(expecting(t, req, answer), req, func(resp *http.Response) (string, error) {
-			if resp != answer || resp.Body != io.ReadCloser(rc) {
-				t.Errorf("%s: read of %+v, want the answer as it is, %+v", name, resp, answer)
+			if resp != answer {
+				t.Errorf("%s: read of %+v, want the answer of the transport, %+v", name, resp, answer)
 			}
-			return atLimit, tc.readErr
+			data, err := ReadSized(resp.Body, 0, testLimit, errTooLarge)
+			return string(data), errors.Join(err, tc.read)
 		})
 		if got != tc.got || rc.closes != 1 || (err == nil) != (tc.want == nil) {
 			t.Fatalf("%s: Exchange = %q, %v after %d closes, want %q, %v and 1 close", name, got, err, rc.closes,
 				tc.got, tc.want)
 		}
 		for _, want := range tc.want {
-			if !errors.Is(err, want) {
-				t.Errorf("%s: Exchange = %v, want it to wrap %v", name, err, want)
+			if !errors.Is(err, want) || strings.Contains(err.Error(), secretEnd) {
+				t.Errorf("%s: Exchange = %v, want it to wrap %v and to hold no query", name, err, want)
 			}
 		}
 	}
@@ -93,6 +101,7 @@ func TestExchangeSwitchedProtocols(t *testing.T) {
 // timeout stays one.
 func TestExchangeTransportFailure(t *testing.T) {
 	t.Parallel()
+	const query = `key="s3cr3t"?x`
 	nested := func(err error) error { return &url.Error{Op: "Get", URL: "https://b.example/?key=s3cr3t", Err: err} }
 	for _, tc := range []struct {
 		err     error
@@ -106,10 +115,12 @@ func TestExchangeTransportFailure(t *testing.T) {
 		{nested(context.DeadlineExceeded), "Get ...: context deadline exceeded", true},
 		{nested(&tls.CertificateVerificationError{Err: errSigner}),
 			`Get ...: tls: failed to verify certificate: test: signed by "a"`, false},
+		{fmt.Errorf("{https://example.com/?%s} gives up on /?%[1]s: %w", query, context.DeadlineExceeded),
+			"{https://example.com/} gives up on /: context deadline exceeded", true},
 	} {
 		own := tc.err.Error()
 		r := outbound(t, nil)
-		r.URL.RawQuery = "key=s3cr3t?x"
+		r.URL.RawQuery = query
 		got, err := Exchange(Client(refusing(tc.err), 0), r, func(*http.Response) (string, error) {
 			t.Error("read called after a failed send, want no read")
 			return atLimit, nil
@@ -160,6 +171,20 @@ func TestExchangeBrokenAnswer(t *testing.T) {
 		var quoting textproto.ProtocolError
 		if !errors.As(err, &quoting) || !strings.Contains(string(quoting), line) || err.Error() != tc.want {
 			t.Errorf("Exchange answered %q = %v, want %s, wrapping the error that quotes it", answer, err, tc.want)
+		}
+	}
+}
+
+// TestUnqueried returns an error whose text holds no query as it is.
+func TestUnqueried(t *testing.T) {
+	t.Parallel()
+	for query, err := range map[string]error{
+		"": fmt.Errorf("why? %w", errSend), "a=1": fmt.Errorf("a=1: %w", errSend),
+	} {
+		got := unqueried(err, query)
+		var other *reworded
+		if got.Error() != err.Error() || errors.As(got, &other) {
+			t.Errorf("unqueried(%v, %q) = %v, want the error as it is", err, query, got)
 		}
 	}
 }
