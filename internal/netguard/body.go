@@ -60,7 +60,7 @@ func ReadSized(r io.Reader, size, limit int64, tooLarge error) ([]byte, error) {
 		switch {
 		case int64(len(data)) > limit:
 			return nil, tooLarge
-		case errors.Is(err, io.EOF):
+		case err == io.EOF: //nolint:errorlint // a stream ends with io.EOF itself, a failure may wrap it
 			return data, nil
 		case err != nil:
 			return nil, ReadFailure(err)
