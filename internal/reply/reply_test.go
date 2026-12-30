@@ -82,3 +82,30 @@ func TestErrorAllocs(t *testing.T) {
 		Error(w, http.StatusUnauthorized, Challenge, "Bearer")
 	})
 }
+
+// BenchmarkError answers a missing credential, against http.Error.
+func BenchmarkError(b *testing.B) {
+	const status = http.StatusUnauthorized
+	for name, answer := range map[string]func(w http.ResponseWriter){
+		"Error": func(w http.ResponseWriter) { Error(w, status, Challenge, "Bearer") },
+		"http.Error": func(w http.ResponseWriter) {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "unauthorized", status)
+		},
+	} {
+		got := httptest.NewRecorder()
+		answer(got)
+		if got.Code != status || got.Header().Get("WWW-Authenticate") != "Bearer" ||
+			got.Body.String() != body(status) {
+			b.Fatalf("%s = %d %v %q", name, got.Code, got.Header(), got.Body)
+		}
+		b.Run(name, func(b *testing.B) {
+			w := &discard{h: make(http.Header, 4)}
+			b.ReportAllocs()
+			for b.Loop() {
+				clear(w.h)
+				answer(w)
+			}
+		})
+	}
+}
