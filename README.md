@@ -133,7 +133,9 @@ would need one. Parameter values are quoted-string escaped.
 A refused request is answered, never logged, and `Gate.Authenticate` returns
 its cause. `Config.ErrorLog`, when set, receives at warn level the causes no
 answer carries: every failed fetch of the keys or the issuer metadata, also
-while stale ones are served, and every facade request the upstream fails.
+while stale ones are served, and every facade request the upstream fails. Its
+handler must not ask the same gate, whose requests wait for a fetch until it is
+logged.
 
 ### Authorization
 
@@ -666,8 +668,8 @@ that opened at the start. The outcome says which logins wait and how long:
 
 - While no login opens, at most four refusals in 30 minutes reach the server.
   A login that opens ends the wait of all, no later failure shortens it, and
-  a tenant whose own login was just denied waits up to 2 minutes longer, so
-  that another goes first. Open sessions serve on all the while, also after a
+  a tenant denied since it last opened waits up to 2 minutes longer, so that
+  another goes first. Open sessions serve on all the while, also after a
   401.
 - Four tenants that never opened can be denied alone at once, and one more
   every 30s. Past them one that never opened fails with `ErrTooManyLogins`
