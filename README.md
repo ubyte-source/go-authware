@@ -265,8 +265,8 @@ also serves:
 | Route | Behavior |
 |---|---|
 | `GET /.well-known/oauth-authorization-server` | Metadata with `issuer` = origin, the three endpoints below, `response_types_supported` `[code]`, `grant_types_supported` `[authorization_code, refresh_token]`, `code_challenge_methods_supported` `[S256]`, `token_endpoint_auth_methods_supported` `[none]`, `scopes_supported` = `RequiredScopes` plus `offline_access`; cached like the resource metadata |
-| `GET /authorize` | Requires `response_type=code`, `code_challenge_method=S256` with a 43-character challenge, and an `https` or loopback `http` `redirect_uri` without fragment, and refuses `request` and `request_uri`; anything else gets a 400 JSON error and never a redirect. Valid requests get a 302 to the upstream authorization endpoint, whose own query parameters win |
-| `POST /register` | UTF-8 JSON object of at most 64 KiB without duplicate members or lone surrogate escapes, nested at most 32 levels, with a non-empty `redirect_uris` array of `https` or loopback `http` URLs; answers 201 with the pinned `client_id`, `token_endpoint_auth_method: none`, both grant types, `response_types: [code]` and the `redirect_uris` |
+| `GET /authorize` | Requires `response_type=code`, `code_challenge_method=S256` with a 43-character challenge, and an `https` or loopback `http` `redirect_uri` without userinfo or fragment, and refuses `request` and `request_uri`; anything else gets a 400 JSON error and never a redirect. Valid requests get a 302 to the upstream authorization endpoint, whose own query parameters win |
+| `POST /register` | UTF-8 JSON object of at most 64 KiB without duplicate members or lone surrogate escapes, nested at most 32 levels, with a non-empty `redirect_uris` array of `https` or loopback `http` URLs without userinfo or fragment; answers 201 with the pinned `client_id`, `token_endpoint_auth_method: none`, both grant types, `response_types: [code]` and the `redirect_uris` |
 | `POST /token` | `application/x-www-form-urlencoded` body of at most 64 KiB without repeated parameters; only `authorization_code` (with a 43 to 128 character `code_verifier`) and `refresh_token`, and a `redirect_uri`, when sent, that `/authorize` accepts. A 2xx or 4xx upstream answer of at most 1 MiB, other than a 204 with a body, is relayed with its status, body, `Content-Type` and `WWW-Authenticate` |
 
 Parameters are rewritten in the upstream client's terms: repeated
@@ -291,7 +291,8 @@ facade whose `ClientID` is the `Audience` unless `RequiredScopes` or
 `RequireAccessTokenType` is set. `/token` qualifies `scope` only when
 present. `resource` is `UpstreamResource`, or absent when that is empty.
 `New` refuses a `ScopePrefix` that is not a scope token and an
-`UpstreamResource` that is not an absolute URI without a fragment.
+`UpstreamResource` that does not parse as a URL with a scheme, or that holds
+a fragment or a space.
 
 The upstream endpoints come from the issuer metadata the keys use,
 refreshed after `KeysCacheTTL` and served for up to 24h while discovery

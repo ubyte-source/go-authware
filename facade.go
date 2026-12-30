@@ -17,6 +17,7 @@ import (
 	"github.com/ubyte-source/go-authware/v2/internal/oauthwire"
 	"github.com/ubyte-source/go-authware/v2/internal/problems"
 	"github.com/ubyte-source/go-authware/v2/internal/reply"
+	"github.com/ubyte-source/go-authware/v2/internal/syntax"
 	"github.com/ubyte-source/go-authware/v2/secret"
 )
 
@@ -90,14 +91,14 @@ func (f *FacadeConfig) validate(p *problems.List, required []string) {
 	}
 	policy := newParamPolicy(f, nil)
 	for _, s := range required {
-		if _, ok := policy.qualifyScope(s); !ok {
+		if _, ok := policy.qualifyScope(s); !ok && syntax.IsScope(s) {
 			p.Addf("required scope %q names a resource outside the facade scope prefix", s)
 		}
 	}
 }
 
-// resourceURI reports whether s is an absolute URI without a fragment or a
-// space, as the resource parameter must be.
+// resourceURI reports whether s parses as a URL with a scheme and holds neither a
+// fragment nor a space.
 func resourceURI(s string) bool {
 	u, err := url.Parse(s)
 	return err == nil && u.IsAbs() && !strings.ContainsAny(s, "# ")
@@ -201,7 +202,7 @@ func (f *facade) relayTarget(ctx context.Context, vals url.Values, rewrite func(
 ) {
 	params, ok := rewrite(vals)
 	if !ok {
-		return nil, upstream{}, badRequest(codeInvalidScope, "scope names another resource")
+		return nil, upstream{}, badRequest(codeInvalidScope, "scope is malformed or names another resource")
 	}
 	up, err := f.endpoints(ctx)
 	if err != nil {
@@ -256,7 +257,7 @@ func (f *facade) serveMetadata(w http.ResponseWriter, r *http.Request) {
 }
 
 // validRedirectURI accepts as the redirect URI of a facade client an https or
-// loopback http URL without fragment.
+// loopback http URL without userinfo or fragment.
 func validRedirectURI(raw string) bool {
 	_, err := netguard.Check(raw, ErrInsecureURL)
 	return err == nil && !strings.Contains(raw, "#")

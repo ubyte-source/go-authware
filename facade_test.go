@@ -516,6 +516,26 @@ func TestFacadeConfigValidate(t *testing.T) {
 	}
 }
 
+// TestFacadeConfigValidateEveryProblem names each problem of a facade, a malformed
+// scope left to its own check, and none of one whose scopes are under its prefix.
+func TestFacadeConfigValidateEveryProblem(t *testing.T) {
+	for want, tc := range map[int]struct {
+		facade   FacadeConfig
+		required []string
+	}{
+		0: {FacadeConfig{ClientID: testClientID, ScopePrefix: "api://x/"}, []string{"api://x/read", testRead}},
+		3: {FacadeConfig{ScopePrefix: "a b", UpstreamResource: "c"}, []string{"urn:x", "urn:y"}},
+		4: {FacadeConfig{ClientID: testClientID, ClientSecret: secret.New("s"), ScopePrefix: "a b",
+			UpstreamResource: "c"}, []string{"urn:x", "urn:y", " d", "d ", "", " "}},
+	} {
+		p := problems.New(ErrInvalidConfig)
+		tc.facade.validate(p, tc.required)
+		if len(recorded(p)) != want {
+			t.Errorf("validate(%+v, %q) = %v, want %d problems", tc.facade, tc.required, recorded(p), want)
+		}
+	}
+}
+
 func TestResourceURI(t *testing.T) {
 	for s, want := range map[string]bool{
 		testUpstreamRes: true, "urn:example:api": true, "api://app": true,
