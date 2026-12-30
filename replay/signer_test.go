@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -154,23 +155,28 @@ func TestSignerSignHeaderSlices(t *testing.T) {
 }
 
 // TestSignerSignRefusesAHostNetHTTPAlters pins that Sign refuses, before it changes the
-// request, a host, or else a URL host, that net/http would send empty or convert to
-// punycode, even where it then cuts the punycode with the zone.
+// request, a host, or else a URL host, that net/http would send empty or in punycode,
+// even where it cuts that with the zone, and an Opaque authority that is not ASCII.
 func TestSignerSignRefusesAHostNetHTTPAlters(t *testing.T) {
 	t.Parallel()
+	const valid = "h.example"
 	s := newTestSigner(t)
+	refuses := func(r *http.Request) {
+		t.Helper()
+		r.Body = errBody{}
+		if err := s.Sign(t.Context(), r); !errors.Is(err, ErrInvalidHost) || !errors.Is(err, ErrRejected) ||
+			r.Header != nil {
+			t.Errorf("Sign(host %q, URL %v) = %v, header %v; want ErrInvalidHost and no header", r.Host, r.URL, err,
+				r.Header)
+		}
+	}
 	for _, host := range []string{
 		"b\u00fccher.example", " ", "[fe80::1%a b]", "[fe80::1%en.\u00e9.]:80", "h.example:\u00e9",
 	} {
-		for _, r := range []*http.Request{{Host: host, URL: &url.URL{Host: "h.example"}}, {URL: &url.URL{Host: host}}} {
-			r.Body = errBody{}
-			if err := s.Sign(t.Context(), r); !errors.Is(err, ErrInvalidHost) || !errors.Is(err, ErrRejected) ||
-				r.Header != nil {
-				t.Errorf("Sign(host %q, URL host %q) = %v, header %v; want ErrInvalidHost and no header",
-					r.Host, r.URL.Host, err, r.Header)
-			}
-		}
+		refuses(&http.Request{Host: host, URL: &url.URL{Host: valid}})
+		refuses(&http.Request{URL: &url.URL{Host: host}})
 	}
+	refuses(&http.Request{Host: valid, URL: &url.URL{Scheme: "https", Opaque: "//b\u00fccher.example/"}})
 }
 
 // TestSignerSignZoneHost signs requests to IPv6 literal hosts with and without a
@@ -192,46 +198,85 @@ func TestSignerSignZoneHost(t *testing.T) {
 	}
 }
 
-// TestSignerSignOpaqueURL signs requests whose URL holds the path in Opaque, behind an
-// authority or alone, sends them through net/http's wire form and verifies what a
-// server reads.
-func TestSignerSignOpaqueURL(t *testing.T) {
-	t.Parallel()
-	s, v := newTestSigner(t), newTestVerifier(t)
-	for _, opaque := range []string{"//api.example/a%2Fb", "//api.example", "/a%2Fb"} {
-		r := newRequest(t, http.MethodGet, "https://api.example/?a=1", "")
-		r.URL.Opaque = opaque
-		if err := s.Sign(t.Context(), r); err != nil {
-			t.Fatalf("Sign = %v, want nil", err)
-		}
-		got := received(t, r)
-		if err := v.Verify(t.Context(), got); err != nil {
-			t.Errorf("signed Opaque %q, received %q: Verify = %v, want nil", opaque, got.URL, err)
-		}
-	}
-}
-
 // received returns the request a server reads from what net/http writes for r.
 func received(t *testing.T, r *http.Request) *http.Request {
 	t.Helper()
-	var wire bytes.Buffer
-	if err := r.Write(&wire); err != nil {
-		t.Fatalf("Write = %v, want nil", err)
-	}
-	got, err := http.ReadRequest(bufio.NewReader(&wire))
+	got, err := onWire(r)
 	if err != nil {
-		t.Fatalf("ReadRequest = %v, want a request", err)
+		t.Fatalf("request on the wire = %v, want one", err)
 	}
 	return got
 }
 
-func TestSignerSignNilHeader(t *testing.T) {
+// onWire is received for a request that net/http may refuse to write or to read.
+func onWire(r *http.Request) (*http.Request, error) {
+	var wire bytes.Buffer
+	if err := r.Write(&wire); err != nil {
+		return nil, fmt.Errorf("write: %w", err)
+	}
+	got, err := http.ReadRequest(bufio.NewReader(&wire))
+	if err != nil {
+		return nil, fmt.Errorf("read: %w", err)
+	}
+	return got, nil
+}
+
+// plainHost matches a host that the Host header check of net/http admits.
+var plainHost = regexp.MustCompile(`^[\w!$%&'()*+,:;=.~\[\]-]*$`)
+
+// FuzzAsRead signs a request whose URL holds opaque in Opaque, which leaves the request
+// as it is, sends it through net/http's wire form and verifies what a server reads of
+// it, if any. Sign refuses none but for a host in opaque that net/http does not admit.
+func FuzzAsRead(f *testing.F) {
+	for _, opaque := range []string{
+		"//api.example/a%2Fb", "//Other.example:80", "/a%2Fb", "/a|b^c", "//api.example/a|b?c|d", "/a#b", "b:/c", "%",
+		"b://b\u00fccher.example/c",
+	} {
+		f.Add(opaque, "a=1", false)
+		f.Add(opaque, "a=1", true)
+	}
+	f.Fuzz(func(t *testing.T, opaque, query string, fronted bool) {
+		host := map[bool]string{true: "front.example"}[fronted]
+		r := newRequest(t, http.MethodGet, testURL, "")
+		r.URL.Opaque, r.URL.RawQuery, r.Host = opaque, query, host
+		before := *r.URL
+		if err := newTestSigner(t).Sign(t.Context(), r); err != nil {
+			u, unread := url.ParseRequestURI(r.URL.RequestURI())
+			if !errors.Is(err, ErrInvalidHost) || unread != nil || plainHost.MatchString(u.Host) {
+				t.Fatalf("Sign(Opaque %q) = %v, want nil or, for a host net/http does not admit, ErrInvalidHost",
+					opaque, err)
+			}
+			return
+		}
+		if *r.URL != before || r.Host != host {
+			t.Fatalf("Sign leaves URL %+v and host %q, want them as given, %+v and %q", r.URL, r.Host, before, host)
+		}
+		got, err := onWire(r)
+		if err != nil {
+			return
+		}
+		if err := newTestVerifier(t).Verify(t.Context(), got); err != nil {
+			t.Fatalf("signed Opaque %q, received %q for %q: Verify = %v, want nil", opaque, got.URL, got.Host, err)
+		}
+	})
+}
+
+// TestSignerSignOpaque signs a POST without a header map, with a body without GetBody
+// and an Opaque URL that ends in "?": a server reads all of it, and it verifies.
+func TestSignerSignOpaque(t *testing.T) {
 	t.Parallel()
-	s := newTestSigner(t)
-	r := newRequest(t, http.MethodGet, testURL, "")
-	r.Header = nil
-	if err := s.Sign(t.Context(), r); err != nil || r.Header.Get(HeaderSignature) == "" {
-		t.Fatalf("Sign = %v with headers %v, want the signed headers", err, r.Header)
+	r := newRequest(t, http.MethodPost, testURL, "")
+	r.URL.Opaque, r.Header = "/a?", nil
+	r.Body, r.ContentLength = io.NopCloser(strings.NewReader(testPayload)), int64(len(testPayload))
+	if err := newTestSigner(t).Sign(t.Context(), r); err != nil {
+		t.Fatalf("Sign = %v, want nil", err)
+	}
+	got := received(t, r)
+	if err := newTestVerifier(t).Verify(t.Context(), got); err != nil {
+		t.Errorf("Verify = %v, want nil", err)
+	}
+	if b, err := io.ReadAll(got.Body); err != nil || string(b) != testPayload {
+		t.Errorf("body read = %q, %v, want %s", b, err, testPayload)
 	}
 }
 

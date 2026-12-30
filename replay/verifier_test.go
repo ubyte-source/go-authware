@@ -153,14 +153,13 @@ const (
 	setEnvelope
 	dropEnvelope
 	repeatEnvelope
+	setTarget
 	requestMutations
 )
 
 // mutateRequest changes one part of a signed request as the fuzzer selects
 // and returns the body to send.
 func mutateRequest(r *http.Request, body []byte, field uint8, pos uint16, flip byte, raw string) []byte {
-	names := envelopeNames()
-	name := names[int(pos)%len(names)]
 	switch field % requestMutations {
 	case flipMethod:
 		r.Method = flipByte(r.Method, pos, flip)
@@ -172,18 +171,32 @@ func mutateRequest(r *http.Request, body []byte, field uint8, pos uint16, flip b
 		r.URL.RawQuery = flipByte(r.URL.RawQuery, pos, flip)
 	case flipBody:
 		body = []byte(flipByte(string(body), pos, flip))
-	case flipTimestamp, flipNonce, flipSignature:
-		name = names[field%requestMutations-flipTimestamp]
-		r.Header.Set(name, flipByte(r.Header.Get(name), pos, flip))
-	case setEnvelope:
-		r.Header.Set(name, raw)
-	case dropEnvelope:
-		r.Header.Del(name)
-	case repeatEnvelope:
-		r.Header.Add(name, raw)
+	case setTarget:
+		if u, err := url.ParseRequestURI(raw); err == nil {
+			r.URL = u
+		}
+	default:
+		mutateEnvelope(r.Header, field%requestMutations, pos, flip, raw)
 	}
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	return body
+}
+
+// mutateEnvelope is mutateRequest for the headers of the signature.
+func mutateEnvelope(h http.Header, field uint8, pos uint16, flip byte, raw string) {
+	names := envelopeNames()
+	name := names[int(pos)%len(names)]
+	switch field {
+	case flipTimestamp, flipNonce, flipSignature:
+		name = names[field-flipTimestamp]
+		h.Set(name, flipByte(h.Get(name), pos, flip))
+	case setEnvelope:
+		h.Set(name, raw)
+	case dropEnvelope:
+		h.Del(name)
+	case repeatEnvelope:
+		h.Add(name, raw)
+	}
 }
 
 // tweakHex changes digit i of the hex string s to another hex digit.
@@ -832,8 +845,8 @@ func FuzzVerifierVerify(f *testing.F) {
 }
 
 // addVerifierSeeds adds to FuzzVerifierVerify valid, long and skewed requests, a body
-// over the limit, one of each mutation, the edge envelope values and two hosts that
-// Sign refuses: net/http sends one empty and cuts the punycode of the other.
+// over the limit, each mutation, the edge envelope values, the signed target behind two
+// schemes and two hosts that Sign refuses: net/http sends one empty and cuts the other.
 func addVerifierSeeds(f *testing.F) {
 	f.Helper()
 	long := strings.Repeat("l", sigHexDigits)
@@ -856,6 +869,8 @@ func addVerifierSeeds(f *testing.F) {
 	} {
 		f.Add("", "", "", "", []byte(nil), int32(0), uint8(setEnvelope), uint16(0), byte(0), raw)
 	}
+	f.Add(http.MethodGet, "api.example", "/p", "q", []byte(nil), int32(0), uint8(setTarget), uint16(0), byte(0),
+		"a:b:/p?q")
 	for _, host := range []string{" ", "[%.\u06a6.]"} {
 		f.Add("0", host, "0", "0", []byte("0"), int32(seedSkew), uint8(0), uint16(seedPos), byte(caseBit), "0")
 	}
