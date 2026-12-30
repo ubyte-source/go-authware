@@ -24,7 +24,7 @@ type GCPMetadataConfig struct {
 	// HTTPClient is the base client; a copy that refuses redirects is used.
 	HTTPClient *http.Client
 	// BaseURL overrides http://metadata.google.internal; the service account
-	// path is appended to its path, its query, which url.ParseQuery must accept,
+	// path is joined to its path, its query, which url.ParseQuery must accept,
 	// is kept, and a parameter the source sets overrides one of the same name.
 	BaseURL string
 	// Audience selects ID tokens for that audience instead of access tokens.
@@ -64,22 +64,22 @@ func (c *GCPMetadataConfig) target() (*url.URL, error) {
 	if err := p.Err(); err != nil {
 		return nil, err
 	}
-	leaf := "token"
+	u.Path = cmp.Or(u.Path, "/") // JoinPath makes a relative path of an empty one
 	if c.Audience != "" {
-		leaf = "identity"
+		u = *u.JoinPath(gcpAccountPath, "identity")
 		q.Set(paramAudience, c.Audience)
 		q.Set("format", "full")
 	} else {
+		u = *u.JoinPath(gcpAccountPath, "token")
 		q.Set("scopes", cmp.Or(strings.Join(c.Scopes, ","), defaultGCPScope))
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + gcpAccountPath + leaf
 	u.RawQuery = q.Encode()
 	return &u, nil
 }
 
-// NewGCPMetadata returns a TokenSource backed by the Google Compute Engine
-// metadata server of the default service account, or an error wrapping
-// ErrInvalidConfig.
+// NewGCPMetadata returns a TokenSource backed by the metadata server of the default GCE
+// service account, or an error wrapping ErrInvalidConfig. Where HTTP_PROXY is set,
+// NO_PROXY must name the host of the server.
 func NewGCPMetadata(cfg *GCPMetadataConfig) (TokenSource, error) {
 	if cfg == nil {
 		return nil, errNilConfig

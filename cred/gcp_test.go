@@ -84,17 +84,21 @@ func TestGCPMetadataConfigValidate(t *testing.T) {
 	}
 }
 
-// TestNewGCPMetadataBaseURL appends the service account path to the path of
-// BaseURL and keeps its query.
 func TestNewGCPMetadataBaseURL(t *testing.T) {
-	rec := newRecording(t, answer(http.StatusOK, okToken))
-	src, err := NewGCPMetadata(&GCPMetadataConfig{BaseURL: rec.srv.URL + "/proxy/?x=1"})
-	if err != nil {
-		t.Fatalf(wantGCPSource, err)
-	}
-	mustToken(t, src)
-	if got := rec.requests()[0]; got.path != "/proxy"+gcpAccountPath+"token" || got.query.Get("x") != "1" {
-		t.Fatalf("request = %+v, want the account path below /proxy and x=1 kept", got)
+	for base, want := range map[string]string{
+		"":                              "http://metadata.google.internal",
+		"https://m.example":             "https://m.example",
+		"https://m.example/p/":          "https://m.example/p",
+		"https://m.example/P%2Fa//?x=1": "https://m.example/P%2Fa",
+	} {
+		src, err := NewGCPMetadata(&GCPMetadataConfig{BaseURL: base})
+		if err != nil {
+			t.Fatalf(wantGCPSource, err)
+		}
+		m, ok := src.(*metadataSource)
+		if !ok || !strings.HasPrefix(m.target.String(), want+gcpAccountPath+"token?") {
+			t.Errorf("NewGCPMetadata(%q) asks %v, want the account path below %s", base, m, want)
+		}
 	}
 }
 
