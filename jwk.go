@@ -329,8 +329,7 @@ func parseECKey(crv, x, y string) (verificationKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errUnusableKey, err)
 	}
-	// The curve's own name equals crv but is no view of the document.
-	return &ecKey{ecPub: pub, crv: curve.Params().Name}, nil
+	return &ecKey{ecPub: pub}, nil
 }
 
 // parseEdKey accepts a 32-byte Ed25519 public key.

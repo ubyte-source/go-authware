@@ -263,7 +263,7 @@ func TestParseJWKKeys(t *testing.T) {
 		}},
 		{ecPriv, func(k verificationKey) bool {
 			p, ok := k.(*ecKey)
-			return ok && p.ecPub.Equal(&ecPriv.PublicKey) && p.crv == crvP384
+			return ok && p.ecPub.Equal(&ecPriv.PublicKey)
 		}},
 		{edPriv, func(k verificationKey) bool { p, ok := k.(*edKey); return ok && p.edPub.Equal(edPriv.Public()) }},
 	} {
@@ -747,7 +747,8 @@ func usableKey(k verificationKey) (keyKind, string, bool) {
 		return kindRSA, "", bits >= wantMinRSABits && bits <= wantMaxRSABits && key.rsaPub.E >= wantMinE &&
 			key.rsaPub.E%2 == 1
 	case *ecKey:
-		return kindEC, key.crv, key.ecPub.Params().Name == key.crv && strings.HasPrefix(key.crv, "P-")
+		crv := key.ecPub.Params().Name
+		return kindEC, crv, strings.HasPrefix(crv, "P-")
 	case *edKey:
 		return kindOKP, crvEd25519, len(key.edPub) == ed25519.PublicKeySize
 	}
