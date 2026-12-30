@@ -159,8 +159,11 @@ func replayBody(r *http.Request) (io.ReadCloser, bool) {
 const maxDrain = 4 << 10
 
 // drain reads at most maxDrain bytes of a dropped answer, so that its
-// connection can be reused, and closes it.
+// connection can be reused, and closes it; a RoundTripper may leave body nil.
 func drain(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(body, maxDrain)) //nolint:errcheck // a dropped read has no receiver
 	_ = body.Close()                                           //nolint:errcheck // a dropped close has no receiver
 }

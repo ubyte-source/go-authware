@@ -751,7 +751,9 @@ func TestNewTransportSignerConsumesBody(t *testing.T) {
 	}
 }
 
+// TestDrain reads 4 KiB of a body and closes it, and takes a nil one for no body.
 func TestDrain(t *testing.T) {
+	drain(nil)
 	for size, left := range map[int]int{0: 0, drainBytes + 1: 1} {
 		r := strings.NewReader(strings.Repeat(fillByte, size))
 		body := &closeTracker{Reader: r}
