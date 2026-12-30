@@ -228,10 +228,12 @@ func redactionKeys(keys []string) nameSet {
 	return keys
 }
 
-// redactor is the slog.Handler built by NewRedactor.
+// redactor is the slog.Handler built by NewRedactor; masked, in an open group that
+// names holds, masks every attribute.
 type redactor struct {
-	inner slog.Handler
-	names nameSet
+	inner  slog.Handler
+	names  nameSet
+	masked bool
 }
 
 // NewRedactor wraps inner, not nil, so attributes, headers and URL parameters named
@@ -264,7 +266,7 @@ func (r *redactor) WithAttrs(attrs []slog.Attr) slog.Handler {
 	for i, a := range attrs {
 		cleaned[i] = r.redactAttr(a)
 	}
-	return &redactor{inner: r.inner.WithAttrs(cleaned), names: r.names}
+	return &redactor{inner: r.inner.WithAttrs(cleaned), names: r.names, masked: r.masked}
 }
 
 // WithGroup returns a redactor over the inner handler opened on group name,
@@ -273,13 +275,14 @@ func (r *redactor) WithGroup(name string) slog.Handler {
 	if name == "" {
 		return r
 	}
-	return &redactor{inner: r.inner.WithGroup(name), names: r.names}
+	return &redactor{inner: r.inner.WithGroup(name), names: r.names, masked: r.masked || r.names.has(name)}
 }
 
-// redactAttr masks a sensitive key, then walks the resolved value: groups
-// recursively, and any other value through maskedValue.
+// redactAttr masks a sensitive key, or any in a masked group but the empty attribute,
+// which handlers ignore, then walks the resolved value: groups recursively, and any
+// other value through maskedValue.
 func (r *redactor) redactAttr(a slog.Attr) slog.Attr {
-	if r.names.has(a.Key) {
+	if r.names.has(a.Key) || r.masked && !a.Equal(slog.Attr{}) {
 		return slog.String(a.Key, redactedValue)
 	}
 	a.Value = a.Value.Resolve()
