@@ -125,6 +125,24 @@ func TestWithErrorLog(t *testing.T) {
 	})
 }
 
+// TestWithErrorLogAsks lets the log of a failed refresh ask the same source for a
+// token, as one that sends its records with it does: it has the failure at once.
+func TestWithErrorLogAsks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var c *CachedSource
+		var asked error
+		asking := callHandler(func() { _, asked = c.Token(t.Context()) })
+		c, src := newCache(t, time.Hour, WithErrorLog(slog.New(asking)))
+		src.fail(errSource)
+		start := time.Now()
+		if _, err := c.Token(t.Context()); !errors.Is(err, errSource) || !errors.Is(asked, errRefreshBackoff) ||
+			time.Since(start) != 0 {
+			t.Fatalf("Token = %v and %v to the log after %v, want errSource and errRefreshBackoff at once", err, asked,
+				time.Since(start))
+		}
+	})
+}
+
 func TestWithSkewZero(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, src := newCache(t, time.Hour, WithSkew(0))

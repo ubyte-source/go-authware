@@ -37,9 +37,20 @@ func (c *call[T]) wait(ctx context.Context) (T, error) {
 	}
 }
 
+// Reporter receives the failures of the calls that a Group shares.
+type Reporter interface {
+	// Report receives the context and the error of a call that failed, after the last
+	// caller joined it and before any has its error: a caller that Report itself makes
+	// does not wait for that call.
+	Report(ctx context.Context, err error)
+}
+
 // Group shares one in-flight call among concurrent callers. It is safe for concurrent
 // use, its zero value is ready, and it must not be copied after first use.
 type Group[T any] struct {
+	// Failures, when it is set before the first call, receives each failure.
+	Failures Reporter
+
 	mu      sync.Mutex
 	current atomic.Pointer[call[T]]
 }
@@ -97,13 +108,16 @@ func (g *Group[T]) enter(ctx context.Context, timeout time.Duration, fn Func[T],
 	return c
 }
 
-// run executes fn and clears the group before waking the callers; only the
-// call in flight clears it, so no lock orders the clearing.
+// run executes fn, clears the group and reports a failure before waking the callers;
+// only the call in flight clears it, so no lock orders the clearing.
 func (g *Group[T]) run(ctx context.Context, timeout time.Duration, c *call[T], fn Func[T]) {
 	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 	c.val, c.err = fn(callCtx)
 	g.current.Store(nil)
+	if c.err != nil && g.Failures != nil {
+		g.Failures.Report(callCtx, c.err)
+	}
 	close(c.done)
 }
 

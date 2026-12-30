@@ -84,29 +84,21 @@ func (r *certReloader) clientCertificate(info *tls.CertificateRequestInfo) (*tls
 	return r.serve(info.Context(), r.pair.Load()), nil
 }
 
-// serve returns the pair of loaded, the one clientCertificate found, until it
-// is due, and then the pair a reload reads, or after a failed reload the
-// published one.
+// serve returns the pair of loaded, the one clientCertificate found, until it is due,
+// then the pair a reload reads or, after a failed one, the published pair. The next
+// interval starts before the failure is logged: a handshake of the log reloads nothing.
 func (r *certReloader) serve(ctx context.Context, loaded *loadedCert) *tls.Certificate {
 	if time.Now().Before(loaded.due) {
 		return loaded.cert
 	}
-	if cert := r.reload(ctx); cert != nil {
-		r.pair.Store(&loadedCert{cert: cert, due: time.Now().Add(r.interval)})
-		return cert
+	cert, err := loadKeyPair(r.certFile, r.keyFile)
+	if err == nil {
+		r.pair.Store(&loadedCert{cert: &cert, due: time.Now().Add(r.interval)})
+		return &cert
 	}
 	r.pair.CompareAndSwap(loaded, &loadedCert{cert: loaded.cert, due: time.Now().Add(r.interval)})
+	r.log.LogAttrs(ctx, slog.LevelWarn, errPrefix+"key pair reload failed", slog.Any("error", err))
 	return r.pair.Load().cert
-}
-
-// reload reads the key pair again, or logs why it cannot and returns nil.
-func (r *certReloader) reload(ctx context.Context) *tls.Certificate {
-	cert, err := loadKeyPair(r.certFile, r.keyFile)
-	if err != nil {
-		r.log.LogAttrs(ctx, slog.LevelWarn, errPrefix+"key pair reload failed", slog.Any("error", err))
-		return nil
-	}
-	return &cert
 }
 
 // LoadClientTLS returns a client TLS config presenting the key pair of cfg, loaded
