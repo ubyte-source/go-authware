@@ -35,7 +35,7 @@ jobs:
       - name: Run go vet
         run: make vet
 
-      - name: Run the tests without the race detector
+      - name: Run the tests and the GOARCH=386 tests with their allocation counts
         run: make test
 
       - name: Run the tests with the race detector and coverage

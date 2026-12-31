@@ -40,7 +40,7 @@ CodeQL.
 | `lint`        | golangci-lint v2.16.0 with `.golangci.yml` (gosec runs inside it) |
 | `vuln`        | govulncheck v1.11.0 on the module and the toolchain |
 | `deadcode`    | deadcode v0.54.0 `-test ./...`; any output fails |
-| `test`        | the tests with `-shuffle=on`, without the race detector |
+| `test`        | the tests with `-shuffle=on`, on the default build and with `GOARCH=386`; only this run checks allocation counts, which the race detector changes |
 | `race`        | the tests with `-race`, `-shuffle=on` and `CGO_ENABLED=1`, writing `coverage.out` |
 | `bench-smoke` | every benchmark 100 times, `-benchtime=100x` |
 | `cover`       | `race`, then `coverage.html` and the total; fails below 100% |
