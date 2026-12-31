@@ -45,6 +45,25 @@ func TestMemoryStoreAddKeepsLaterExpiry(t *testing.T) {
 	}
 }
 
+// TestMemoryStoreAddDropsTwo drops two expired nonces in each call, so that a store
+// full of them serves the first call after a silence as fast as any other, and drains.
+func TestMemoryStoreAddDropsTwo(t *testing.T) {
+	t.Parallel()
+	m, now := newTestStore(t, churnCapacity), time.Unix(testUnix, 0)
+	for i := range churnCapacity {
+		if fresh, err := m.add("before "+strconv.Itoa(i), now, now.Add(-time.Second)); !fresh || err != nil {
+			t.Fatalf("add %d before the silence = %t, %v, want true, nil", i, fresh, err)
+		}
+	}
+	for live := 1; live <= churnCapacity; live++ {
+		fresh, err := m.add("after "+strconv.Itoa(live), now.Add(time.Minute), now)
+		if want := max(churnCapacity-2*live, 0) + live; !fresh || err != nil || len(m.byNonce) != want {
+			t.Fatalf("add %d after the silence = %t, %v leaving %d nonces, want true, nil leaving %d", live, fresh, err,
+				len(m.byNonce), want)
+		}
+	}
+}
+
 // TestMemoryStoreSeenModel compares a store that nonces fill, and then reach ever
 // slower, with a map of their expiries, some of them past, and checks its heap after
 // each. One nonce is empty, half are single bytes, and half differ past 64 bytes only.

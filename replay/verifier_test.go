@@ -726,6 +726,22 @@ func TestVerifierMiddlewareServerRequests(t *testing.T) {
 	}
 }
 
+// TestVerifierMiddlewareTrailer passes next the trailer that net/http, when no header
+// announced it, sets on the request it serves once its body ends.
+func TestVerifierMiddlewareTrailer(t *testing.T) {
+	t.Parallel()
+	r := signedRequest(t, newTestSigner(t), http.MethodPost, testURL, oneByte)
+	trailer := http.Header{"X-Sum": {oneByte}}
+	r.Body = io.NopCloser(io.MultiReader(r.Body, stall(func() { r.Trailer = trailer })))
+	var got http.Header
+	newTestVerifier(t).Middleware(http.HandlerFunc(func(_ http.ResponseWriter, served *http.Request) {
+		got = served.Trailer
+	})).ServeHTTP(httptest.NewRecorder(), r)
+	if got.Get("X-Sum") != oneByte {
+		t.Fatalf("next got the trailer %v, want %v", got, trailer)
+	}
+}
+
 // TestVerifierVerifyPassesTheContext hands the store the nonce and the context Verify
 // gets, and Middleware the context of the request.
 func TestVerifierVerifyPassesTheContext(t *testing.T) {

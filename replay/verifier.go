@@ -96,6 +96,7 @@ func (v *Verifier) Middleware(next http.Handler) http.Handler {
 		err := v.Verify(r.Context(), verified)
 		switch {
 		case err == nil:
+			verified.Trailer = r.Trailer // net/http sets one that no header announced on r alone
 			next.ServeHTTP(w, verified)
 		case errors.Is(err, ErrRejected):
 			reply.Error(w, http.StatusUnauthorized, reply.Challenge, HeaderSignature)
