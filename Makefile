@@ -19,6 +19,8 @@ FUZZ_LIST      = mod=$$($(GO) list -m) && out=$$($(GO) test -list='^Fuzz' ./...)
 # SLOW_TESTS selects the passing tests of testtime.json slower than TESTTIME_MAX.
 SLOW_TESTS     = select(.Action == "pass" and .Test != null and .Elapsed > $(TESTTIME_MAX)) | \
 	"\(.Package) \(.Test) \(.Elapsed)s"
+# ARTEFACT matches the paths of build and test output, which no commit holds.
+ARTEFACT       := \.(out|prof|pprof|test|exe|tmp|bak|orig|rej)$$|~$$|(^|\/)coverage[^\/]*\.html$$
 
 .DEFAULT_GOAL := help
 
@@ -93,12 +95,14 @@ treecheck: clean ## Fail on an artefact, an untracked non-source file, a fuzz co
 	@out=$$(git status --porcelain=v1 --ignored --untracked-files=all | sed -n 's/^\(??\|!!\) //p' | \
 		awk -v cmds="$$(ls cmd 2>/dev/null)" 'BEGIN { n = split(cmds, c, " "); for (i = 1; i <= n; i++) cmd[c[i]] = 1 }; \
 		{ n = split($$0, p, "/"); b = p[n] }; \
-		b ~ /\.(out|prof|pprof|test|exe|tmp|bak|orig|rej)$$|~$$|^coverage.*\.html$$/ || (b in cmd) { print; next }; \
+		b ~ /$(ARTEFACT)/ || (b in cmd) { print; next }; \
 		$$0 == ".env" || $$0 ~ /^\.(idea|vscode)\// || $$0 ~ /(^|\/)testdata\// { next }; \
 		b ~ /\.(go|md|yml|yaml|json)$$/ { next }; \
 		b ~ /^(go\.mod|go\.sum|LICENSE|Makefile|Dockerfile|\.gitignore|\.gitattributes|\.dockerignore)$$/ { next }; \
 		b ~ /^\.env\.example$$/ { next }; { print }') && [ -z "$$out" ] || \
 		{ echo "treecheck: artefacts or untracked files of no source kind:"; echo "$$out"; exit 1; }
+	@out=$$(git ls-files | awk '/$(ARTEFACT)/') && [ -z "$$out" ] || \
+		{ echo "treecheck: committed artefacts:"; echo "$$out"; exit 1; }
 	@out=$$(find . -path ./.git -prune -o -type d -empty -print) && [ -z "$$out" ] || \
 		{ echo "treecheck: empty directories:"; echo "$$out"; exit 1; }
 	@out=$$(git ls-files --eol --cached --others --exclude-standard | awk '$$2 != "w/" && \
