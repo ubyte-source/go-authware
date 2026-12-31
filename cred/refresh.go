@@ -90,27 +90,27 @@ func (s *refreshToken) exchange(ctx context.Context) (*Token, error) {
 	}
 	form := maps.Clone(s.form)
 	form.Set(oauthwire.ParamRefreshToken, s.current.Reveal())
-	resp, err := s.endpoint.post(ctx, form)
-	if err != nil {
-		return nil, fmt.Errorf(errRefresh, err)
-	}
-	return s.accept(ctx, &resp)
-}
-
-// accept saves the rotation that resp carries, when there is one, and returns
-// the access token of resp.
-func (s *refreshToken) accept(ctx context.Context, resp *oauthwire.TokenResponse) (*Token, error) {
-	if next := secret.New(resp.RefreshToken); !next.IsZero() && !next.Equal(s.current) {
-		s.current, s.unsaved = next, true
-	}
-	if err := s.save(ctx); err != nil {
+	resp, failure := s.endpoint.post(ctx, form)
+	if err := s.rotate(ctx, resp.RefreshToken); err != nil {
 		return nil, err
 	}
-	tok, err := tokenFromResponse(resp)
+	if failure != nil {
+		return nil, fmt.Errorf(errRefresh, failure)
+	}
+	tok, err := tokenFromResponse(&resp)
 	if err != nil {
 		return nil, fmt.Errorf(errRefresh, err)
 	}
 	return tok, nil
+}
+
+// rotate saves the refresh token of an answer, also of one refused for another member,
+// when it has one other than the token presented.
+func (s *refreshToken) rotate(ctx context.Context, answered string) error {
+	if next := secret.New(answered); !next.IsZero() && !next.Equal(s.current) {
+		s.current, s.unsaved = next, true
+	}
+	return s.save(ctx)
 }
 
 // save stores a rotation the store has not saved yet; a failure wraps

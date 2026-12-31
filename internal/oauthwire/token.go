@@ -1,6 +1,7 @@
 package oauthwire
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -68,19 +69,25 @@ type TokenResponse struct {
 
 // ParseTokenResponse decodes body, a UTF-8 JSON object nested at most 32 deep with
 // unique names and an access_token, into copies, else fails with invalid; extra, unless
-// nil, gets each other member, maybe before a failure, and its error returns as is.
+// nil, gets each other member, maybe despite a failure, and its error returns as is.
 func ParseTokenResponse(body string, invalid error, extra func(name, value string) error) (TokenResponse, error) {
 	var r TokenResponse
+	var fault error
 	err := jsonobj.Iterate(body, invalid, func(name, value string) error {
-		return r.set(name, value, invalid, extra)
+		fault = cmp.Or(fault, r.set(name, value, invalid, extra))
+		return nil
 	})
-	if err != nil {
+	switch {
+	case err != nil:
 		return TokenResponse{}, err
+	case fault != nil:
+	case r.AccessToken == "":
+		fault = fmt.Errorf("%w: missing access_token", invalid)
+	default:
+		return r, nil
 	}
-	if r.AccessToken == "" {
-		return TokenResponse{}, fmt.Errorf("%w: missing access_token", invalid)
-	}
-	return r, nil
+	// The server may refuse the refresh token presented from now on.
+	return TokenResponse{RefreshToken: r.RefreshToken}, fault
 }
 
 // set records one member of a token response, a fault wrapping invalid, or

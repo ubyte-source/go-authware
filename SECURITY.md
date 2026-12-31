@@ -171,10 +171,13 @@ cloud metadata services. It defends against:
   timestamp and nonce under HMAC-SHA256, checks the MAC before recording
   the nonce and the window again after it, so a replay whose body outlasts
   the nonce's record is refused, and its memory store fails closed when
-  full instead of evicting live nonces.
+  full instead of evicting live nonces. The window and the store follow the
+  wall clock: one set back admits again a request whose nonce the store has
+  dropped, so let the time service slew it.
 - **Refresh token rotation.** `cred.NewRefreshToken` serializes exchanges
-  and saves a rotated refresh token before returning the access token or
-  presenting it; while the store fails to save it, exchanges return no token.
+  and saves a rotated refresh token before returning the access token,
+  refusing the answer for another member or presenting it; while the store
+  fails to save it, exchanges return no token.
 - **Login sessions.** `cred.NewLogin` opens one session for each tenant and
   never moves it to another, refuses an answer whose `TenantEcho` names
   another tenant, and keeps no cookie jar, so no login presents the session

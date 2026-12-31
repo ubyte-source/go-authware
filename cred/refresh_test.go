@@ -346,16 +346,24 @@ func TestRefreshTokenTokenCallerCancel(t *testing.T) {
 	})
 }
 
+// TestRefreshTokenTokenInvalidAccess refuses an answer for one member, before or after
+// the rotated refresh token, which is saved all the same.
 func TestRefreshTokenTokenInvalidAccess(t *testing.T) {
-	st := &fakeStore{initial: firstRT, saved: make(chan string, 1)}
-	rec := newRecording(t, answer(http.StatusOK, `{"access_token":"a\u0001b","refresh_token":"`+rotatedRT+`"}`))
-	tok, err := newRefresh(t, nil, rec.srv.URL, st).Token(t.Context())
-	if tok != nil || !errors.Is(err, ErrInvalidTokenResponse) || !strings.HasPrefix(err.Error(),
-		"cred: refresh token: ") {
-		t.Fatalf("Token() = %v, %v, want ErrInvalidTokenResponse named after the grant", tok, err)
-	}
-	if saved := drained(st.saved); !slices.Equal(saved, []string{rotatedRT}) {
-		t.Fatalf("saved %v, want the rotation kept despite the bad access token", saved)
+	const rotation = `"refresh_token":"` + rotatedRT + `"`
+	for _, body := range []string{
+		`{"access_token":"a\u0001b",` + rotation + `}`, `{"expires_in":0,` + rotation + `,"access_token":"at"}`,
+		`{` + rotation + `,"access_token":"at","token_type":1}`, `{` + rotation + `}`,
+	} {
+		st := &fakeStore{initial: firstRT, saved: make(chan string, 1)}
+		rec := newRecording(t, answer(http.StatusOK, body))
+		tok, err := newRefresh(t, nil, rec.srv.URL, st).Token(t.Context())
+		if tok != nil || !errors.Is(err, ErrInvalidTokenResponse) || !strings.HasPrefix(err.Error(),
+			"cred: refresh token: ") {
+			t.Fatalf("Token() of %s = %v, %v, want ErrInvalidTokenResponse named after the grant", body, tok, err)
+		}
+		if saved := drained(st.saved); !slices.Equal(saved, []string{rotatedRT}) {
+			t.Fatalf("saved %v of %s, want the rotation kept", saved, body)
+		}
 	}
 }
 
