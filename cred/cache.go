@@ -94,10 +94,10 @@ func (e *entry) live(now time.Time) bool {
 	return e != nil && e.tok != nil && (e.tok.Expires.IsZero() || e.fetched.Within(e.lifetime, now))
 }
 
-// left returns how long after now the token of e expires, 0 when it already has or e
-// has none; one that never expires has no use for it, as it is never due for refresh.
+// left returns how long after now the token of e expires, 0 without one; it is negative
+// for a token that has expired or never does, and the second is never due for refresh.
 func (e *entry) left(now time.Time) time.Duration {
-	if !e.live(now) {
+	if e == nil || e.tok == nil {
 		return 0
 	}
 	return e.tok.Expires.Sub(now)

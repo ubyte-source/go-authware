@@ -142,26 +142,31 @@ func TestDigesterDigestRejects(t *testing.T) {
 	}
 	one := func(err error) *trackedBody { return &trackedBody{Reader: strings.NewReader("1"), err: err} }
 	broken := io.NopCloser(io.MultiReader(strings.NewReader("1"), iotest.ErrReader(errSigner)))
-	short := outbound(t, one(nil))
-	short.ContentLength = 2
-	for want, tc := range map[string]struct {
+	declaring := func(size int64, payload io.Reader) *http.Request {
+		r := outbound(t, payload)
+		r.ContentLength = size
+		return r
+	}
+	for _, tc := range []struct {
 		r     *http.Request
 		cause error
+		want  string
 	}{
-		"test: body too large":                                 {outbound(t, over(nil)), errTooLarge},
-		"test: body too large\nclose body: test: close failed": {copying(over(errClose), nil), errTooLarge},
-		"copy body: test: body copy failed":                    {copying(nil, errCopy), errCopy},
-		"read body: test: signed by ...":                       {copying(broken, nil), errSigner},
-		"close body: test: close failed":                       {outbound(t, one(errClose)), errClose},
-		"read body: unexpected EOF":                            {short, io.ErrUnexpectedEOF},
+		{outbound(t, over(nil)), errTooLarge, "test: body too large"},
+		{declaring(testLimit+1, over(nil)), errTooLarge, "test: body too large"},
+		{copying(over(errClose), nil), errTooLarge, "test: body too large\nclose body: test: close failed"},
+		{copying(nil, errCopy), errCopy, "copy body: test: body copy failed"},
+		{copying(broken, nil), errSigner, "read body: test: signed by ..."},
+		{outbound(t, one(errClose)), errClose, "close body: test: close failed"},
+		{declaring(2, one(nil)), io.ErrUnexpectedEOF, "read body: unexpected EOF"},
 	} {
 		body := tc.r.Body
 		got, err := d.Digest(tc.r, testLimit, errTooLarge)
-		if got != [sha256.Size]byte{} || !errors.Is(err, tc.cause) || err.Error() != want {
-			t.Errorf("Digest = %x, %v, want %s, wrapping the cause", got, err, want)
+		if got != [sha256.Size]byte{} || !errors.Is(err, tc.cause) || err.Error() != tc.want {
+			t.Errorf("Digest = %x, %v, want %s, wrapping the cause", got, err, tc.want)
 		}
 		if consumed := tc.r.GetBody == nil; consumed && tc.r.Body != http.NoBody || !consumed && tc.r.Body != body {
-			t.Errorf("%s: body after Digest = %v, want http.NoBody once read and closed, else untouched", want,
+			t.Errorf("%s: body after Digest = %v, want http.NoBody once read and closed, else untouched", tc.want,
 				tc.r.Body)
 		}
 	}

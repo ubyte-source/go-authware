@@ -193,8 +193,9 @@ func TestCallFailsWithItsGoroutine(t *testing.T) {
 		runtime.Goexit()
 		return sharedValue, nil
 	}, func(err error) { reported <- err })
-	if got := <-reported; v != 0 || !errors.Is(err, errEnded) || !errors.Is(got, errEnded) {
-		t.Fatalf("Call = %d, %v with %v reported, want errEnded twice", v, err, got)
+	if got := <-reported; v != 0 || !errors.Is(err, errEnded) || !errors.Is(got, errEnded) ||
+		err.Error() != "shared call ended without a result" {
+		t.Fatalf("Call = %d, %v with %v reported, want errEnded twice, saying so", v, err, got)
 	}
 }
 
