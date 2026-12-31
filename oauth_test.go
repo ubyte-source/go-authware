@@ -165,6 +165,7 @@ func TestCheckOrigin(t *testing.T) {
 		"https://example.com:65535":    nil,
 		"http://localhost:8080":        nil,
 		"http://localhost:443":         nil,
+		"https://[::1]":                nil,
 		"https://[::1]:1":              nil,
 		"http://public.example":        ErrInsecureURL,
 		"https://user@example.com":     ErrInsecureURL,

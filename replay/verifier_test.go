@@ -492,29 +492,37 @@ func TestReadEnvelope(t *testing.T) {
 		edit    func(h http.Header)
 		wantErr error
 	}{
-		"no timestamp":     {func(h http.Header) { h.Del(HeaderTimestamp) }, ErrMissingHeaders},
-		"no nonce":         {func(h http.Header) { h.Del(HeaderNonce) }, ErrMissingHeaders},
-		"no signature":     {func(h http.Header) { h.Del(HeaderSignature) }, ErrMissingHeaders},
-		"empty list":       {func(h http.Header) { h[HeaderNonce] = []string{} }, ErrMissingHeaders},
-		"two timestamps":   {func(h http.Header) { h.Add(HeaderTimestamp, ts) }, ErrMalformedHeaders},
-		"two nonces":       {func(h http.Header) { h.Add(HeaderNonce, nonce) }, ErrMalformedHeaders},
-		"two signatures":   {func(h http.Header) { h.Add(HeaderSignature, sig) }, ErrMalformedHeaders},
-		"empty timestamp":  {func(h http.Header) { h.Set(HeaderTimestamp, "") }, ErrMalformedHeaders},
-		"upper nonce":      {func(h http.Header) { h.Set(HeaderNonce, strings.ToUpper(nonce)) }, ErrMalformedHeaders},
-		"short nonce":      {func(h http.Header) { h.Set(HeaderNonce, nonce[2:]) }, ErrMalformedHeaders},
-		"long nonce":       {func(h http.Header) { h.Set(HeaderNonce, nonce+"00") }, ErrMalformedHeaders},
-		"non-hex nonce":    {func(h http.Header) { h.Set(HeaderNonce, "g"+nonce[1:]) }, ErrMalformedHeaders},
-		"colon nonce":      {func(h http.Header) { h.Set(HeaderNonce, ":"+nonce[1:]) }, ErrMalformedHeaders},
-		"backquote nonce":  {func(h http.Header) { h.Set(HeaderNonce, "`"+nonce[1:]) }, ErrMalformedHeaders},
-		"upper signature":  {func(h http.Header) { h.Set(HeaderSignature, strings.ToUpper(sig)) }, ErrMalformedHeaders},
-		"short signature":  {func(h http.Header) { h.Set(HeaderSignature, sig[1:]) }, ErrMalformedHeaders},
-		"non-hex sig tail": {func(h http.Header) { h.Set(HeaderSignature, sig[:63]+"/") }, ErrMalformedHeaders},
+		"no timestamp":    {func(h http.Header) { h.Del(HeaderTimestamp) }, ErrMissingHeaders},
+		"no nonce":        {func(h http.Header) { h.Del(HeaderNonce) }, ErrMissingHeaders},
+		"no signature":    {func(h http.Header) { h.Del(HeaderSignature) }, ErrMissingHeaders},
+		"empty list":      {func(h http.Header) { h[HeaderNonce] = []string{} }, ErrMissingHeaders},
+		"two timestamps":  {func(h http.Header) { h.Add(HeaderTimestamp, ts) }, ErrMalformedHeaders},
+		"two nonces":      {func(h http.Header) { h.Add(HeaderNonce, nonce) }, ErrMalformedHeaders},
+		"two signatures":  {func(h http.Header) { h.Add(HeaderSignature, sig) }, ErrMalformedHeaders},
+		"empty timestamp": {func(h http.Header) { h.Set(HeaderTimestamp, "") }, ErrMalformedHeaders},
+		"short nonce":     {func(h http.Header) { h.Set(HeaderNonce, nonce[2:]) }, ErrMalformedHeaders},
+		"long nonce":      {func(h http.Header) { h.Set(HeaderNonce, nonce+"00") }, ErrMalformedHeaders},
+		"short signature": {func(h http.Header) { h.Set(HeaderSignature, sig[1:]) }, ErrMalformedHeaders},
 	}
 	for name, tc := range cases {
 		h := valid()
 		tc.edit(h)
 		if _, err := readEnvelope(h); !errors.Is(err, tc.wantErr) {
 			t.Errorf("%s: err = %v, want %v", name, err, tc.wantErr)
+		}
+	}
+	for c := range 1 << 8 {
+		b := string([]byte{byte(c)})
+		var wantErr error
+		if !strings.Contains("0123456789abcdef", b) {
+			wantErr = ErrMalformedHeaders
+		}
+		for header, value := range map[string]string{HeaderNonce: b + nonce[1:], HeaderSignature: sig[1:] + b} {
+			h := valid()
+			h.Set(header, value)
+			if _, err := readEnvelope(h); !errors.Is(err, wantErr) {
+				t.Errorf("%s %q: err = %v, want %v", header, value, err, wantErr)
+			}
 		}
 	}
 }
