@@ -571,11 +571,12 @@ src, err := cred.NewClientCredentials(&cred.ClientCredentialsConfig{
   token, after the 401 body is drained (at most 4 KiB) so the connection is
   reused; otherwise the 401 is returned.
 - `NewRefreshToken` never runs two exchanges at once, and a rotated refresh
-  token is saved before the access token is returned. When `Save` fails, the
-  exchange returns no token and an error wrapping `ErrRotationNotSaved` and
-  the store error; the rotated token stays in memory and the next exchange
-  saves it again before presenting it. While `Load` returns the zero Value,
-  each exchange fails with `ErrNoRefreshToken` and reads the store again.
+  token is saved before the access token is returned, or the answer refused
+  for another of its members. When `Save` fails, the exchange returns no
+  token and an error wrapping `ErrRotationNotSaved` and the store error; the
+  rotated token stays in memory and the next exchange saves it again before
+  presenting it. While `Load` returns the zero Value, each exchange fails
+  with `ErrNoRefreshToken` and reads the store again.
 
 An API that answers a login with a session, in cookies, headers or JSON
 members, needs a `NewLogin` signer. Its config says what the login sends and

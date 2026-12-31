@@ -156,29 +156,30 @@ func referenceExpiresIn(raw json.RawMessage) (time.Duration, bool) {
 	return max(time.Duration(ns), time.Nanosecond), true
 }
 
-// referenceTokenResponse decodes the members of the valid JSON object body
-// with encoding/json, false when one of them does not have its type.
+// referenceTokenResponse decodes the members of the valid JSON object body with
+// encoding/json; false, with the refresh token alone, when one does not have its type
+// or there is no access token.
 func referenceTokenResponse(body string) (TokenResponse, bool) {
 	var members map[string]json.RawMessage
 	if json.Unmarshal([]byte(body), &members) != nil {
 		return TokenResponse{}, false
 	}
-	var r TokenResponse
+	r, valid := TokenResponse{}, true
 	for name, dst := range map[string]*string{
 		"access_token": &r.AccessToken, "token_type": &r.TokenType, "refresh_token": &r.RefreshToken,
 	} {
-		if raw, ok := members[name]; ok && string(raw) != jsonNull && json.Unmarshal(raw, dst) != nil {
-			return TokenResponse{}, false
+		if raw, ok := members[name]; ok && json.Unmarshal(raw, dst) != nil {
+			valid = false
 		}
 	}
 	if raw, ok := members["expires_in"]; ok && string(raw) != jsonNull {
-		d, valid := referenceExpiresIn(raw)
-		if !valid {
-			return TokenResponse{}, false
-		}
-		r.ExpiresIn = d
+		d, positive := referenceExpiresIn(raw)
+		r.ExpiresIn, valid = d, valid && positive
 	}
-	return r, r.AccessToken != ""
+	if !valid || r.AccessToken == "" {
+		return TokenResponse{RefreshToken: r.RefreshToken}, false
+	}
+	return r, true
 }
 
 func FuzzParseTokenResponse(f *testing.F) {
@@ -233,7 +234,7 @@ func checkParseTokenResponse(t *testing.T, body string) {
 		want, ok = referenceTokenResponse(body)
 	}
 	if err != nil {
-		if !errors.Is(err, errInvalid) || got != (TokenResponse{}) || ok {
+		if !errors.Is(err, errInvalid) || got != want || ok {
 			t.Fatalf("ParseTokenResponse(%q) = %+v, %v; want %+v", body, got, err, want)
 		}
 		return
