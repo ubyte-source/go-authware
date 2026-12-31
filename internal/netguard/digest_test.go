@@ -6,7 +6,6 @@ import (
 	"errors"
 	"hash"
 	"io"
-	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -23,9 +22,9 @@ func digest(body string) [sha256.Size]byte { return sha256.Sum256([]byte(body)) 
 // largeRepeats makes a 10 KB body of a digit run.
 const largeRepeats = 1000
 
-// TestDigesterDigestBuffers reads a body without GetBody, whatever size it declares,
-// into one that can be sent again and declares its own, http.NoBody for an empty one;
-// before a Trailer it stays a body that declares what it did.
+// TestDigesterDigestBuffers reads a body without GetBody, which declares no size or no
+// more than its own, into one that can be sent again and declares its own, http.NoBody
+// for an empty one; before a Trailer it stays a body that declares what it did.
 func TestDigesterDigestBuffers(t *testing.T) {
 	t.Parallel()
 	var d Digester
@@ -36,7 +35,7 @@ func TestDigesterDigestBuffers(t *testing.T) {
 		declared, want int64
 	}{
 		{nil, atLimit, atLimit, 0, testLimit}, {nil, atLimit, atLimit, 1, testLimit},
-		{nil, atLimit, atLimit, math.MaxInt64, testLimit}, {http.Header{}, "", noBody, -1, 0},
+		{nil, atLimit, atLimit, testLimit, testLimit}, {http.Header{}, "", noBody, -1, 0},
 		{trailer, atLimit, atLimit, -1, -1}, {trailer, "", "", 0, 0},
 	} {
 		original := &trackedBody{Reader: strings.NewReader(tc.body)}
@@ -143,6 +142,8 @@ func TestDigesterDigestRejects(t *testing.T) {
 	}
 	one := func(err error) *trackedBody { return &trackedBody{Reader: strings.NewReader("1"), err: err} }
 	broken := io.NopCloser(io.MultiReader(strings.NewReader("1"), iotest.ErrReader(errSigner)))
+	short := outbound(t, one(nil))
+	short.ContentLength = 2
 	for want, tc := range map[string]struct {
 		r     *http.Request
 		cause error
@@ -152,6 +153,7 @@ func TestDigesterDigestRejects(t *testing.T) {
 		"copy body: test: body copy failed":                    {copying(nil, errCopy), errCopy},
 		"read body: test: signed by ...":                       {copying(broken, nil), errSigner},
 		"close body: test: close failed":                       {outbound(t, one(errClose)), errClose},
+		"read body: unexpected EOF":                            {short, io.ErrUnexpectedEOF},
 	} {
 		body := tc.r.Body
 		got, err := d.Digest(tc.r, testLimit, errTooLarge)

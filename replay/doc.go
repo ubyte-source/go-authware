@@ -11,5 +11,5 @@
 // nor has a server request to verify, RequestURI set, whose ContentLength is 0. Sign
 // hashes a GetBody copy of a body, or swaps a body without GetBody for a copy, setting
 // GetBody and, without a Trailer, ContentLength, or for http.NoBody when that read
-// fails; Verify restores a body it reads in full.
+// fails or ends before the ContentLength; Verify restores a body it reads in full.
 package replay
