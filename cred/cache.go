@@ -29,8 +29,8 @@ var errRefreshBackoff = errors.New(errPrefix + "token refresh backing off after 
 // cacheConfig holds the settings of a CachedSource.
 type cacheConfig struct {
 	// resume returns the instant from which another refresh may follow one that failed
-	// with err at now.
-	resume func(err error, now time.Time) time.Time
+	// with err at now, when the cached token expires left after now, 0 without one.
+	resume func(err error, now time.Time, left time.Duration) time.Time
 	// report logs err, the failure of a refresh.
 	report  func(ctx context.Context, err error)
 	skew    time.Duration
@@ -52,7 +52,7 @@ func WithSkew(d time.Duration) CacheOption {
 	return cacheOption(func(c *cacheConfig) { c.skew = d })
 }
 
-// WithTimeout bounds each refresh, which runs detached from the caller's
+// WithTimeout bounds the context of each refresh, which runs detached from the caller's
 // cancellation; zero means 10s.
 func WithTimeout(d time.Duration) CacheOption {
 	return cacheOption(func(c *cacheConfig) { c.timeout = d })
@@ -94,6 +94,15 @@ func (e *entry) live(now time.Time) bool {
 	return e != nil && e.tok != nil && (e.tok.Expires.IsZero() || e.fetched.Within(e.lifetime, now))
 }
 
+// left returns how long after now the token of e expires, 0 when it already has or e
+// has none; one that never expires has no use for it, as it is never due for refresh.
+func (e *entry) left(now time.Time) time.Duration {
+	if !e.live(now) {
+		return 0
+	}
+	return e.tok.Expires.Sub(now)
+}
+
 // CachedSource memoizes the tokens of a TokenSource until they are due for
 // refresh, sharing its own copy of each with every caller. It must not be
 // copied.
@@ -131,9 +140,9 @@ func NewCachedSource(src TokenSource, opts ...CacheOption) (*CachedSource, error
 	return &CachedSource{src: src, settings: cfg}, nil
 }
 
-// Token returns the cached token or refreshes it. After a failed refresh no
-// other starts for 30s: the cached token is served until it expires, and
-// without one Token fails at once with an error wrapping that failure.
+// Token returns the cached token or refreshes it. After a failed refresh no other
+// starts for 30s, or until the cached token, served meanwhile, expires; without one
+// Token fails at once with an error wrapping that failure.
 func (c *CachedSource) Token(ctx context.Context) (*Token, error) {
 	if e := c.cur.Load(); e != nil && e.fresh() {
 		return e.tok, nil
@@ -193,7 +202,7 @@ func (c *CachedSource) fetch(ctx context.Context) (*Token, error) {
 	now := time.Now()
 	if err != nil {
 		c.failure.Store(&err)
-		c.backoff.Hold(c.settings.resume(err, now))
+		c.backoff.Hold(c.settings.resume(err, now, c.cur.Load().left(now)))
 		return nil, err
 	}
 	c.backoff.Reset()
@@ -217,9 +226,13 @@ func (c *CachedSource) replace(seen, e *entry) bool {
 	return c.cur.CompareAndSwap(seen, e)
 }
 
-// resumeAfter returns the end of the pause that follows any failure at now.
-func resumeAfter(_ error, now time.Time) time.Time {
-	return now.Add(retry.After)
+// resumeAfter returns the end of the pause that follows any failure at now, no later
+// than the expiry of the token served meanwhile, as no call can be served past it.
+func resumeAfter(_ error, now time.Time, left time.Duration) time.Time {
+	if left <= 0 {
+		left = retry.After
+	}
+	return now.Add(min(left, retry.After))
 }
 
 // errRefreshedExpired refuses a refreshed token expired when its answer arrives.

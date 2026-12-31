@@ -119,12 +119,12 @@ func (l *tenantLogin) judge(ctx context.Context, end ending, cause error) error 
 
 // heldUntil returns the instant from which a tenant whose refresh failed with err at
 // now is tried again: the one err names, or the end of the pause of any failure.
-func heldUntil(err error, now time.Time) time.Time {
+func heldUntil(err error, now time.Time, _ time.Duration) time.Time {
 	var held *heldError
 	if errors.As(err, &held) {
 		return held.until
 	}
-	return resumeAfter(err, now)
+	return resumeAfter(err, now, 0)
 }
 
 // maxTenant bounds a tenant in bytes.

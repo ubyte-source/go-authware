@@ -120,6 +120,8 @@ func TestTokenValidate(t *testing.T) {
 		want string
 	}{
 		{&Token{Value: secret.New(testPayload), Type: spacedScheme}, `token type "Be arer" is not a valid scheme`},
+		{&Token{Value: secret.New(testPayload), Type: " " + strings.Repeat("a", 256)},
+			`token type " ` + strings.Repeat("a", 255) + `" is not a valid scheme`},
 		{&Token{Value: secret.New(testPayload), Type: "Bearer", Bare: true},
 			`token type "Bearer" is set on a bare token`},
 		{&Token{}, "token value is empty or not a valid header value"},

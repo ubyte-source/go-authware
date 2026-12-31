@@ -280,9 +280,9 @@ func TestNewCertReloader(t *testing.T) {
 	}
 }
 
-// TestCertReloaderReloadInterleaved pauses a due handshake after its load while
-// another reloads and publishes: a paused reload that reads b publishes it, and
-// one that fails serves the published pair and leaves it due as it is.
+// TestCertReloaderReloadInterleaved pauses a due handshake after its load while another
+// reloads, well or not, and the files change again: the paused one serves the pair that
+// the other published, still due when it was, and reads nothing.
 func TestCertReloaderReloadInterleaved(t *testing.T) {
 	renew := func(t *testing.T, dir, _ string) {
 		t.Helper()
@@ -292,37 +292,59 @@ func TestCertReloaderReloadInterleaved(t *testing.T) {
 		t.Helper()
 		writeFile(t, keyFile, []byte("garbage"))
 	}
-	for _, tc := range []struct {
-		other, paused         func(t *testing.T, dir, keyFile string)
-		wantOther, wantPaused string
-		wantDue               time.Duration
-	}{{renew, spoil, certB, certB, time.Hour - time.Second}, {spoil, renew, certA, certB, time.Hour}} {
+	for want, change := range map[string][2]func(t *testing.T, dir, keyFile string){
+		certB: {renew, spoil}, certA: {spoil, renew},
+	} {
 		synctest.Test(t, func(t *testing.T) {
-			dir := t.TempDir()
-			certFile, keyFile := writeKeyPair(t, dir, certA)
-			cert, err := loadKeyPair(certFile, keyFile)
-			if err != nil {
-				t.Fatalf("loadKeyPair = %v, want the pair", err)
-			}
-			r := &certReloader{log: slog.New(slog.DiscardHandler), certFile: certFile, keyFile: keyFile,
-				interval: time.Hour}
-			r.pair.Store(&loadedCert{cert: &cert, due: time.Now()})
+			r, dir := dueReloader(t)
 			resume := pauseAfter(r.pair.Load, func(cur *loadedCert) *tls.Certificate {
 				return r.reload(t.Context(), cur)
 			})
-			tc.other(t, dir, keyFile)
+			change[0](t, dir, r.keyFile)
 			other, err := r.clientCertificate(&tls.CertificateRequestInfo{})
+			published := r.pair.Load()
 			time.Sleep(time.Second)
-			tc.paused(t, dir, keyFile)
+			change[1](t, dir, r.keyFile)
 			paused := resume()
-			if err != nil || commonName(t, other) != tc.wantOther || commonName(t, paused) != tc.wantPaused {
-				t.Fatalf("other reload served %v, %v and the paused one %v; want %s and %s", other, err, paused,
-					tc.wantOther, tc.wantPaused)
+			if err != nil || commonName(t, other) != want || paused != other {
+				t.Fatalf("other reload served %v, %v and the paused one %v; want %s for both", other, err, paused, want)
 			}
-			if cur := r.pair.Load(); cur.cert != paused || !cur.due.Equal(time.Now().Add(tc.wantDue)) {
-				t.Fatalf("published %+v, want the pair the paused one served, due in %v", cur, tc.wantDue)
+			if cur := r.pair.Load(); cur != published || !cur.due.Equal(time.Now().Add(time.Hour-time.Second)) {
+				t.Fatalf("published %+v, want the pair of the other reload, due an hour after it", cur)
 			}
 		})
+	}
+}
+
+// dueReloader returns the reloader of a pair of certA that is due, and the folder of
+// its files.
+func dueReloader(t *testing.T) (r *certReloader, dir string) {
+	t.Helper()
+	dir = t.TempDir()
+	certFile, keyFile := writeKeyPair(t, dir, certA)
+	cert, err := loadKeyPair(certFile, keyFile)
+	if err != nil {
+		t.Fatalf("loadKeyPair = %v, want the pair", err)
+	}
+	r = newCertReloader(&ClientTLSConfig{CertFile: certFile, KeyFile: keyFile, Interval: time.Hour}, &cert)
+	r.pair.Store(&loadedCert{cert: &cert, due: time.Now()})
+	return r, dir
+}
+
+// TestCertReloaderReloadWaits holds a due handshake while another reads the files.
+func TestCertReloaderReloadWaits(t *testing.T) {
+	r, _ := dueReloader(t)
+	r.reloading.Lock()
+	served := make(chan *tls.Certificate, 1)
+	go func() { served <- r.reload(t.Context(), r.pair.Load()) }()
+	select {
+	case cert := <-served:
+		t.Fatalf("a second reload served %v beside the first, want it to wait", cert)
+	case <-time.After(50 * time.Millisecond):
+	}
+	r.reloading.Unlock()
+	if cert := <-served; commonName(t, cert) != certA {
+		t.Fatalf("the reload that waited served %v, want %s", cert, certA)
 	}
 }
 
