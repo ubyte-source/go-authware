@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ubyte-source/go-authware/v2/internal/age"
 	"github.com/ubyte-source/go-authware/v2/internal/retry"
 )
 
@@ -134,7 +135,7 @@ func TestCacheGetDuringForcedRefetch(t *testing.T) {
 			return refetched, nil
 		}
 		now := time.Now()
-		c.snap.Store(&snapshot[int32]{fetched: now.Add(time.Nanosecond - c.ttl), value: lastValue})
+		c.snap.Store(&snapshot[int32]{fetched: age.NewStamp(now.Add(time.Nanosecond - c.ttl)), value: lastValue})
 		var gap retry.Backoff
 		for range 2 {
 			go func() {
@@ -326,7 +327,7 @@ func TestCacheForcePausedFetch(t *testing.T) {
 			}
 			return calls, nil
 		}
-		c.snap.Store(&snapshot[int32]{fetched: now, value: 1})
+		c.snap.Store(&snapshot[int32]{fetched: age.NewStamp(now), value: 1})
 		var gap retry.Backoff
 		_, refused := c.force(t.Context(), now, &gap)
 		if v, err := c.force(t.Context(), now, &gap); !errors.Is(refused, tc.refusal) || !errors.Is(err, tc.want) ||

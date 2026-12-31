@@ -14,6 +14,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/ubyte-source/go-authware/v2/internal/age"
 )
 
 // tenantToken returns the token of the session of tenant, or the error of src.
@@ -437,7 +439,8 @@ func TestSeatRank(t *testing.T) {
 	check("after a login that failed to replace an open session", end, used)
 	st.cached.Invalidate(tok)
 	check("after the end of a session that no login replaced", end, 0)
-	st.cached.cur.Store(&entry{tok: &Token{Expires: end.Add(time.Second)}})
+	session := &Token{Expires: end.Add(time.Second)}
+	st.cached.cur.Store(&entry{tok: session, fetched: age.NewStamp(end), lifetime: time.Second})
 	check("before the end of the lifetime of a session", end.Add(time.Second-time.Nanosecond), used)
 	check("at the end of the lifetime of a session", end.Add(time.Second), 0)
 }

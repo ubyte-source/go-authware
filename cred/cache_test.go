@@ -603,10 +603,10 @@ func TestCachedSourceFetchShares(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fetch = %v, want a cached copy", err)
 	}
-	if e := c.cur.Load(); tok == own || tok.rendered.Reveal() != dpopHeader || e.tok != tok || !e.refreshAt.IsZero() ||
+	if e := c.cur.Load(); tok == own || tok.rendered.Reveal() != dpopHeader || e.tok != tok || !e.fresh() ||
 		!reflect.DeepEqual(own, &Token{Value: secret.New(testPayload), Type: dpop}) {
-		t.Fatalf("fetch = %p rendering %q due %v, source token %p %+v; want a cached copy rendering %q, never due, "+
-			"and the source token as it was", tok, tok.rendered.Reveal(), e.refreshAt, own, own, dpopHeader)
+		t.Fatalf("fetch = %p rendering %q, fresh %t, source token %p %+v; want a cached copy rendering %q, never due, "+
+			"and the source token as it was", tok, tok.rendered.Reveal(), e.fresh(), own, own, dpopHeader)
 	}
 }
 
