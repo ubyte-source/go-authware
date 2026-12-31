@@ -7,7 +7,8 @@ import (
 )
 
 // NonceStore records nonces until they expire. Implementations must be safe for
-// concurrent use.
+// concurrent use, and the Verifiers that share one take the same window: one with a
+// longer window admits a request whose nonce another let expire.
 type NonceStore interface {
 	// Seen reports fresh when nonce is not recorded and records it until expires,
 	// atomically per nonce.
@@ -91,9 +92,9 @@ type memoryStore struct {
 	capacity int
 }
 
-// NewMemoryStore returns an in-process [NonceStore] holding up to capacity live
-// nonces, which must be at least 1 (else ErrInvalidCapacity); full, it fails
-// closed with [ErrStoreFull]. It expires entries by time.Now.
+// NewMemoryStore returns a [NonceStore] of up to capacity live nonces, which must be at
+// least 1 (else ErrInvalidCapacity); full, it fails closed with [ErrStoreFull]. It
+// expires entries by time.Now, and a program that starts again has forgotten them.
 func NewMemoryStore(capacity int) (NonceStore, error) {
 	if capacity <= 0 {
 		return nil, ErrInvalidCapacity
@@ -110,20 +111,27 @@ func (m *memoryStore) Seen(_ context.Context, nonce string, expires time.Time) (
 	return m.add(nonce, expires, now)
 }
 
-// add drops, under the write lock, the entries expired at now and records nonce,
-// reporting whether it is fresh; a nonce already there keeps the later expiry.
+// maxDropped bounds the expired entries that one call drops, so that the first after a
+// silence holds up no other; it is more than a call adds, so they run out.
+const maxDropped = 2
+
+// add records nonce at now under the write lock, reporting whether it is fresh, as one
+// whose entry expired is; a nonce already there keeps the later expiry.
 func (m *memoryStore) add(nonce string, expires, now time.Time) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for len(m.heap.entries) > 0 && !m.heap.entries[0].expires.After(now) {
-		delete(m.byNonce, m.heap.popMin().nonce)
+	for range maxDropped {
+		if len(m.heap.entries) > 0 && !m.heap.entries[0].expires.After(now) {
+			delete(m.byNonce, m.heap.popMin().nonce)
+		}
 	}
 	if e, ok := m.byNonce[nonce]; ok {
+		fresh := !e.expires.After(now)
 		if expires.After(e.expires) {
 			e.expires = expires
 			m.heap.down(e.index)
 		}
-		return false, nil
+		return fresh, nil
 	}
 	if len(m.byNonce) >= m.capacity {
 		return false, ErrStoreFull

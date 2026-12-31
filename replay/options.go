@@ -24,8 +24,8 @@ type verifierOption func(c *verifierConfig)
 
 func (o verifierOption) applyVerifier(c *verifierConfig) { o(c) }
 
-// WithWindow sets how far a timestamp may lie from the Verifier's clock: a
-// whole number of seconds from 1s to 1h, 5m by default.
+// WithWindow sets how far a timestamp may lie from the Verifier's clock, the same for
+// all that share a [NonceStore]: whole seconds from 1s to 1h, 5m by default.
 func WithWindow(d time.Duration) VerifierOption {
 	return verifierOption(func(c *verifierConfig) { c.window = d })
 }

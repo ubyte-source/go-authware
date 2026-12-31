@@ -196,7 +196,7 @@ func limitConstants() map[string][]string {
 		"`replay` canonical input kept between calls": {"replay:maxPooledInput"},
 		"": {
 			".:maxChallengeParams", ".:minArcs", "internal/netguard:maxRoom",
-			"replay:nonceBytes",
+			"replay:nonceBytes", "replay:maxDropped",
 		},
 	}
 }
