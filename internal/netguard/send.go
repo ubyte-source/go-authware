@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
@@ -51,7 +52,7 @@ func Exchange[T any](client *http.Client, req *http.Request, read func(*http.Res
 func masked(err error, query string) error {
 	var sent *url.Error
 	if errors.As(err, &sent) {
-		sent.URL, _, _ = strings.Cut(sent.URL, "?")
+		sent.URL, _, _ = strings.Cut(sent.URL, queryMark)
 		sent.Err = unquoted(unqueried(sent.Err, query))
 	}
 	return err
@@ -75,14 +76,20 @@ func (e *reworded) Timeout() bool {
 	return errors.As(e.err, &cause) && cause.Timeout()
 }
 
-// unqueried returns err, nil too, without the query, and the "?" before it, where the
-// client or the answer names the URL.
+// queryMark opens the query of a URL.
+const queryMark = "?"
+
+// sentQuery matches the "?" of a URL in a text and its query, up to a space or a quote.
+var sentQuery = regexp.MustCompile(`\?[^\s"]+`)
+
+// unqueried returns err, nil too, with no query after the "?" where the client or the
+// answer names the URL: not query, nor the one sent, to which a client can add a key.
 func unqueried(err error, query string) error {
-	if err == nil || query == "" {
-		return err
+	if err == nil {
+		return nil
 	}
 	text := err.Error()
-	clean := strings.ReplaceAll(text, "?"+query, "")
+	clean := sentQuery.ReplaceAllLiteralString(strings.ReplaceAll(text, queryMark+query, queryMark), queryMark)
 	if clean == text {
 		return err
 	}

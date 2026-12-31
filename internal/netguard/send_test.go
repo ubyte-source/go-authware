@@ -47,7 +47,9 @@ func expecting(t *testing.T, req *http.Request, answer *http.Response) *http.Cli
 func TestExchange(t *testing.T) {
 	t.Parallel()
 	const query, secretEnd = `scope="a"&key=s3cr3t`, "s3cr3t"
-	named := func(err error) error { return fmt.Errorf("resume of https://example.com/?%s: %w", query, err) }
+	named := func(err error) error {
+		return fmt.Errorf("resume of https://example.com/?%s&added=%s: %w", query, secretEnd, err)
+	}
 	for name, tc := range map[string]struct {
 		body, read, closing error
 		got                 string
@@ -115,8 +117,9 @@ func TestExchangeTransportFailure(t *testing.T) {
 		{nested(context.DeadlineExceeded), "Get ...: context deadline exceeded", true},
 		{nested(&tls.CertificateVerificationError{Err: errSigner}),
 			`Get ...: tls: failed to verify certificate: test: signed by "a"`, false},
-		{fmt.Errorf("{https://example.com/?%s} gives up on /?%[1]s: %w", query, context.DeadlineExceeded),
-			"{https://example.com/} gives up on /: context deadline exceeded", true},
+		{fmt.Errorf("https://example.com/?%s gives up on /?%[1]s&key=s3cr3t for /?key=s3cr3t in time: %w", query,
+			context.DeadlineExceeded),
+			"https://example.com/? gives up on /? for /? in time: context deadline exceeded", true},
 	} {
 		own := tc.err.Error()
 		r := outbound(t, nil)
@@ -175,16 +178,22 @@ func TestExchangeBrokenAnswer(t *testing.T) {
 	}
 }
 
-// TestUnqueried returns an error whose text holds no query as it is.
+// TestUnqueried takes out the query asked for, with a space in it too, and any other up
+// to a space or a quote, and returns an error whose text holds none as it is.
 func TestUnqueried(t *testing.T) {
 	t.Parallel()
-	for query, err := range map[string]error{
-		"": fmt.Errorf("why? %w", errSend), "a=1": fmt.Errorf("a=1: %w", errSend),
+	for _, tc := range []struct{ query, text, want string }{
+		{"", "why? ", "why? "},
+		{"a=1", "a=1: ", "a=1: "},
+		{"a=1", "lost /t?a=1&key=s3cr3t twice: ", "lost /t? twice: "},
+		{"a 1", "lost /t?a 1 twice: ", "lost /t? twice: "},
+		{"", "lost \"/t?key=s3cr3t?x\" at /?\xff: ", "lost \"/t?\" at /? "},
 	} {
-		got := unqueried(err, query)
+		err := fmt.Errorf("%s%w", tc.text, errSend)
+		got, want := unqueried(err, tc.query), tc.want+errSend.Error()
 		var other *reworded
-		if got.Error() != err.Error() || errors.As(got, &other) {
-			t.Errorf("unqueried(%v, %q) = %v, want the error as it is", err, query, got)
+		if got.Error() != want || !errors.Is(got, errSend) || errors.As(got, &other) == (tc.want == tc.text) {
+			t.Errorf("unqueried(%v, %q) = %v, want %s, wrapping the error when its text changes", err, tc.query, got, want)
 		}
 	}
 }
