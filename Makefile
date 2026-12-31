@@ -47,8 +47,9 @@ fmt: ## Format the code with the formatters of .golangci.yml
 deadcode: ## Fail on any function deadcode -test finds unreachable
 	@out=$$($(DEADCODE) -test ./...) && [ -z "$$out" ] || { echo "$$out"; exit 1; }
 
-test: ## Run the tests
+test: ## Run the tests of the default and the 32-bit build, allocation counts included
 	$(GO) test -count=1 -shuffle=on ./...
+	GOARCH=386 $(GO) test -count=1 -shuffle=on ./...
 
 race: ## Run the tests with the race detector and write coverage.out
 	CGO_ENABLED=1 $(GO) test -race -count=1 -shuffle=on -coverprofile=coverage.out -covermode=atomic ./...
