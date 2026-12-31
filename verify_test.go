@@ -92,12 +92,12 @@ func TestRSAKeyVerify(t *testing.T) {
 	priv := testRSAKey()
 	k := &rsaKey{rsaPub: &priv.PublicKey}
 	sum := sha256.Sum256([]byte(testInput))
-	opts := &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthAuto}
-	maxSalt, err := rsa.SignPSS(rand.Reader, priv, crypto.SHA256, sum[:], opts)
+	opts := &rsa.PSSOptions{SaltLength: sha256.Size + 1}
+	longSalt, err := rsa.SignPSS(rand.Reader, priv, crypto.SHA256, sum[:], opts)
 	if err != nil {
 		t.Fatalf("SignPSS = %v, want a signature", err)
 	}
-	if k.verify(mustAlgorithm(t, algPS256), []byte(testInput), maxSalt, verifyRoom()) {
+	if k.verify(mustAlgorithm(t, algPS256), []byte(testInput), longSalt, verifyRoom()) {
 		t.Error("verify(PSS with a salt longer than the hash) = true, want false")
 	}
 }

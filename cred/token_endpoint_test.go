@@ -174,7 +174,7 @@ func TestOAuth2ErrorTransient(t *testing.T) {
 // TestTokenFromResponseType writes a bearer type in any case as Bearer, and keeps any
 // other as it came.
 func TestTokenFromResponseType(t *testing.T) {
-	for _, tc := range [][2]string{{"bearer", "Bearer"}, {"BEARER", "Bearer"}, {"dpop", "dpop"}, {"", ""}} {
+	for _, tc := range [][2]string{{"bearer", "Bearer"}, {"BEARER", "Bearer"}, {"bearers", "bearers"}, {"", ""}} {
 		tok, err := tokenFromResponse(&oauthwire.TokenResponse{AccessToken: wantAccess, TokenType: tc[0]})
 		if err != nil || tok.Type != tc[1] {
 			t.Errorf("token of type %q = %+v, %v, want the type %q", tc[0], tok, err, tc[1])

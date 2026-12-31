@@ -18,6 +18,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -160,8 +162,8 @@ func TestLoadClientTLSErrors(t *testing.T) {
 }
 
 // TestLoadClientTLSReload serves the pair it loaded for one interval, and the pair of
-// the files, new or the same, from the first handshake after each, to several at once,
-// whatever becomes of the settings it was given.
+// the files, new or the same, read once for several handshakes at once, from the first
+// after each, whatever becomes of the settings it was given.
 func TestLoadClientTLSReload(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const interval = time.Hour + time.Nanosecond
@@ -175,27 +177,37 @@ func TestLoadClientTLSReload(t *testing.T) {
 			t.Fatalf("LoadClientTLS = %+v, %v, want the roots and TLS 1.2 without a static pair", cfg, err)
 		}
 		*settings = ClientTLSConfig{}
-		for i, tc := range []struct {
+		rounds := []struct {
 			written, want string
 			wait          time.Duration
 		}{
 			{certB, certA, interval - time.Nanosecond}, {certB, certB, time.Nanosecond},
 			{"c", certB, interval - time.Nanosecond}, {"c", "c", time.Nanosecond}, {"", "c", interval},
-		} {
+		}
+		for i, tc := range append(rounds, slices.Repeat(rounds[len(rounds)-1:], 16)...) {
 			if tc.written != "" {
 				writeKeyPair(t, dir, tc.written)
 			}
 			time.Sleep(tc.wait)
-			atOnce(func() {
-				cert, err := cfg.GetClientCertificate(&tls.CertificateRequestInfo{})
-				if err != nil || commonName(t, cert) != tc.want {
-					t.Errorf("handshake %d served %v, %v, want %s", i, cert, err, tc.want)
-				}
-			})
+			shareReading(t, cfg, tc.want)
 			synctest.Wait()
 			if logs.Len() != 0 {
 				t.Fatalf("handshake %d logged %q, want nothing", i, logs.String())
 			}
+		}
+	})
+}
+
+// shareReading makes several handshakes at once with cfg, which all get one reading of
+// the pair named want.
+func shareReading(t *testing.T, cfg *tls.Config, want string) {
+	t.Helper()
+	var first atomic.Pointer[tls.Certificate]
+	atOnce(func() {
+		cert, err := cfg.GetClientCertificate(&tls.CertificateRequestInfo{})
+		first.CompareAndSwap(nil, cert)
+		if err != nil || commonName(t, cert) != want || cert != first.Load() {
+			t.Errorf("handshakes at once served %v, %v, want %s, the same for all", cert, err, want)
 		}
 	})
 }
@@ -331,18 +343,26 @@ func dueReloader(t *testing.T) (r *certReloader, dir string) {
 	return r, dir
 }
 
-// TestCertReloaderReloadWaits holds a due handshake while another reads the files.
+// TestCertReloaderReloadWaits holds a due handshake while another reads the files, and
+// finds the instant of the next reload with the pair that it then publishes.
 func TestCertReloaderReloadWaits(t *testing.T) {
 	r, _ := dueReloader(t)
+	due := r.pair.Load()
 	r.reloading.Lock()
 	served := make(chan *tls.Certificate, 1)
-	go func() { served <- r.reload(t.Context(), r.pair.Load()) }()
+	go func() { served <- r.reload(t.Context(), due) }()
 	select {
 	case cert := <-served:
 		t.Fatalf("a second reload served %v beside the first, want it to wait", cert)
 	case <-time.After(50 * time.Millisecond):
 	}
 	r.reloading.Unlock()
+	for r.pair.Load() == due {
+		runtime.Gosched()
+	}
+	if left := time.Until(r.pair.Load().due); left <= 0 {
+		t.Fatalf("the pair is due %v after it is published, want an hour", left)
+	}
 	if cert := <-served; commonName(t, cert) != certA {
 		t.Fatalf("the reload that waited served %v, want %s", cert, certA)
 	}

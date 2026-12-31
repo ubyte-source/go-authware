@@ -80,14 +80,14 @@ func TestParseTokenResponseRejects(t *testing.T) {
 	}
 }
 
-// TestParseTokenResponseCopies names the member that is no string, and copies the
-// others, so that no token holds the answer it came in.
+// TestParseTokenResponseCopies names the first member that is no string, and copies
+// those of a good answer, so that no token holds the answer it came in.
 func TestParseTokenResponseCopies(t *testing.T) {
 	t.Parallel()
 	const want = "test: invalid token response: token_type is not a string"
-	if _, err := ParseTokenResponse(`{"access_token":"at","token_type":1}`, errInvalid, nil); err == nil ||
+	if _, err := ParseTokenResponse(`{"token_type":1,"access_token":2}`, errInvalid, nil); err == nil ||
 		err.Error() != want {
-		t.Fatalf("ParseTokenResponse with a number as token_type = %v, want %q", err, want)
+		t.Fatalf("ParseTokenResponse with two numbers = %v, want %q", err, want)
 	}
 	body := `{"access_token":"at","token_type":"Bearer","refresh_token":"rt"}`
 	got, err := ParseTokenResponse(body, errInvalid, nil)

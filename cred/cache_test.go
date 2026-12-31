@@ -18,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ubyte-source/go-authware/v2/internal/age"
 	"github.com/ubyte-source/go-authware/v2/secret"
 )
 
@@ -542,7 +543,7 @@ func TestCachedSourceDrop(t *testing.T) {
 
 // TestCachedSourceFetchKeepsAConcurrentDrop drops the token due for refresh while its
 // refresh runs: the new token is cached with the pause of that drop, so an Invalidate
-// within 30s keeps it, and a refresh that fails leaves no token to serve.
+// within 30s keeps it, and a refresh that fails pauses for 30s with no token to serve.
 func TestCachedSourceFetchKeepsAConcurrentDrop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var c *CachedSource
@@ -574,11 +575,27 @@ func TestCachedSourceFetchKeepsAConcurrentDrop(t *testing.T) {
 			t.Fatalf("Token after an Invalidate within the pause = %s after %d calls, want %s after 2", got,
 				calls.Load(), seq2)
 		}
-		time.Sleep(time.Hour - pause)
+		time.Sleep(time.Hour - time.Second)
 		if tok, err := c.Token(t.Context()); tok != nil || !errors.Is(err, errSource) {
 			t.Fatalf("Token after a drop during a refresh that fails = %v, %v, want errSource", tok, err)
 		}
+		time.Sleep(pause - time.Nanosecond)
+		checkBackingOff(t, c, errSource)
 	})
+}
+
+// TestCachedSourceTokenClockSetBack serves no token whose fetch lies more than its
+// lifetime ahead: a clock set back cannot tell its age.
+func TestCachedSourceTokenClockSetBack(t *testing.T) {
+	c, src := newCache(t, time.Hour)
+	mustToken(t, c)
+	ahead := *c.cur.Load()
+	ahead.fetched = age.NewStamp(time.Now().Add(time.Hour + time.Minute))
+	c.cur.Store(&ahead)
+	src.fail(errSource)
+	if tok, err := c.Token(t.Context()); tok != nil || !errors.Is(err, errSource) {
+		t.Fatalf("Token of a clock set back = %v, %v, want no token and errSource", tok, err)
+	}
 }
 
 func TestCachedSourceFetch(t *testing.T) {

@@ -106,7 +106,7 @@ func (r *certReloader) reload(ctx context.Context, loaded *loadedCert) *tls.Cert
 			next = loaded.cert
 		}
 		r.pair.Store(&loadedCert{cert: next, due: time.Now().Add(r.interval)})
-		return next, err
+		return &pair, err
 	}, func(err error) { r.report(ctx, err) })
 	if err != nil {
 		return loaded.cert
