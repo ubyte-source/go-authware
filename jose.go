@@ -225,7 +225,7 @@ func (h *joseHeader) setAlg(value string) error {
 	}
 	alg, known := lookupAlgorithm(name)
 	if !known {
-		return fmt.Errorf("%w: %q", errUnsupportedAlg, name)
+		return fmt.Errorf("%w: %.256q", errUnsupportedAlg, name)
 	}
 	h.alg = alg
 	return nil
@@ -253,7 +253,7 @@ func (h *joseHeader) setType(value string) error {
 	case strings.EqualFold(typ, "at+jwt"), strings.EqualFold(typ, "application/at+jwt"):
 		h.accessType = true
 	default:
-		return fmt.Errorf("%w: %q", errTokenType, typ)
+		return fmt.Errorf("%w: %.256q", errTokenType, typ)
 	}
 	return nil
 }

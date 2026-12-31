@@ -69,7 +69,7 @@ const (
 type jwk struct {
 	kid     string
 	algName string
-	key     verificationKey
+	key     publicKey
 }
 
 // jwkSet holds the usable keys of a JWKS in document order, indexed by kid.
@@ -78,19 +78,19 @@ type jwkSet struct {
 	byKid map[string][]*jwk
 }
 
-// match returns the one key that verifies alg: among the keys named kid when
-// kid is set, else among all keys. A JWK alg, when present, must equal alg.
+// match returns the one key, which s may list again, that verifies alg: among the keys
+// named kid when kid is set, else among all. A JWK alg, when present, must equal alg.
 func (s *jwkSet) match(kid string, alg algorithm) (verificationKey, error) {
 	candidates := s.keys
 	if kid != "" {
 		candidates = s.byKid[kid]
 	}
-	var found verificationKey
+	var found publicKey
 	for _, k := range candidates {
 		if !k.key.fits(alg) || (k.algName != "" && k.algName != alg.name) {
 			continue
 		}
-		if found != nil {
+		if found != nil && !found.public().Equal(k.key.public()) {
 			return nil, errAmbiguousKey
 		}
 		found = k.key
@@ -183,14 +183,17 @@ func parseJWK(data string) (*jwk, error) {
 		return nil, err
 	}
 	if a, known := lookupAlgorithm(m.algName); m.algName != "" && (!known || !key.fits(a)) {
-		return nil, fmt.Errorf("%w: alg %q does not fit the key", errUnusableKey, m.algName)
+		return nil, fmt.Errorf("%w: alg %.256q does not fit the key", errUnusableKey, m.algName)
 	}
 	return &jwk{kid: strings.Clone(m.kid), algName: strings.Clone(m.algName), key: key}, nil
 }
 
-// set records one JWK member, refusing a use other than sig and key_ops
-// without verify; members that verification does not read are ignored.
+// set records one JWK member, refusing a use other than sig and key_ops without
+// verify; a null one, and those that verification does not read, are ignored.
 func (m *jwkMembers) set(name, value string) error {
+	if jsonfast.KindOf(value) == jsonfast.KindNull {
+		return nil
+	}
 	switch name {
 	case memberKeyOps:
 		return checkOps(value)
@@ -236,7 +239,7 @@ func (m *jwkMembers) field(name string) *string {
 // checkUse requires use to be the string sig.
 func checkUse(value string) error {
 	if !jsonfast.EqualString(value, useSig) {
-		return fmt.Errorf("%w: use %s", errUnusableKey, value)
+		return fmt.Errorf("%w: use %.256s", errUnusableKey, value)
 	}
 	return nil
 }
@@ -258,7 +261,7 @@ func checkOps(value string) error {
 }
 
 // key decodes the key material of the JWK kty.
-func (m *jwkMembers) key() (verificationKey, error) {
+func (m *jwkMembers) key() (publicKey, error) {
 	switch keyKind(m.kty) {
 	case kindRSA:
 		return parseRSAKey(m.n, m.e)
@@ -267,13 +270,13 @@ func (m *jwkMembers) key() (verificationKey, error) {
 	case kindOKP:
 		return parseEdKey(m.crv, m.x)
 	default:
-		return nil, fmt.Errorf("%w: kty %q", errUnusableKey, m.kty)
+		return nil, fmt.Errorf("%w: kty %.256q", errUnusableKey, m.kty)
 	}
 }
 
 // parseRSAKey accepts a modulus of 2048 to 8192 bits and an odd exponent
 // from 3 to 2^31-1; the error names an exponent past 31 bits by its length.
-func parseRSAKey(n, e string) (verificationKey, error) {
+func parseRSAKey(n, e string) (publicKey, error) {
 	nb, err := keyParam(n, errParamN)
 	if err != nil {
 		return nil, err
@@ -298,7 +301,7 @@ func parseRSAKey(n, e string) (verificationKey, error) {
 // parseECKey accepts a point on P-256, P-384 or P-521 with full-length
 // coordinates: the parser fixes the point length, so equal lengths make both
 // coordinates full.
-func parseECKey(crv, x, y string) (verificationKey, error) {
+func parseECKey(crv, x, y string) (publicKey, error) {
 	var curve elliptic.Curve
 	switch crv {
 	case crvP256:
@@ -308,7 +311,7 @@ func parseECKey(crv, x, y string) (verificationKey, error) {
 	case crvP521:
 		curve = elliptic.P521()
 	default:
-		return nil, fmt.Errorf("%w: crv %q", errUnusableKey, crv)
+		return nil, fmt.Errorf("%w: crv %.256q", errUnusableKey, crv)
 	}
 	xb, err := keyParam(x, errParamX)
 	if err != nil {
@@ -329,9 +332,9 @@ func parseECKey(crv, x, y string) (verificationKey, error) {
 }
 
 // parseEdKey accepts a 32-byte Ed25519 public key.
-func parseEdKey(crv, x string) (verificationKey, error) {
+func parseEdKey(crv, x string) (publicKey, error) {
 	if crv != crvEd25519 {
-		return nil, fmt.Errorf("%w: crv %q", errUnusableKey, crv)
+		return nil, fmt.Errorf("%w: crv %.256q", errUnusableKey, crv)
 	}
 	xb, err := keyParam(x, errParamX)
 	if err != nil {

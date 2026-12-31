@@ -40,8 +40,8 @@ func (s credentialScheme) render(realm string, others ...*authError) {
 	}
 }
 
-// authorizationCredential returns the credential of the single Authorization
-// header whose scheme, an ASCII token compared case-insensitively, is s.
+// authorizationCredential returns the credential that follows, after one space or more,
+// the scheme s, compared case-insensitively, of the single Authorization header.
 func authorizationCredential(r *http.Request, s credentialScheme) (string, *authError) {
 	values := r.Header[headerAuthorization]
 	if len(values) > 1 {
@@ -54,6 +54,7 @@ func authorizationCredential(r *http.Request, s credentialScheme) (string, *auth
 	if !found || !syntax.IsToken(name) || !strings.EqualFold(name, s.name) {
 		return "", s.missing
 	}
+	credential = strings.TrimLeft(credential, " ")
 	if credential == "" || strings.ContainsAny(credential, " \t") {
 		return "", s.malformed
 	}

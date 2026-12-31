@@ -75,7 +75,7 @@ func TestIssuerDiscover(t *testing.T) {
 
 // TestIssuerDiscoverRejects refuses, at both locations, a document over the size limit,
 // one that names its issuer twice, one of no issuer or of one near the one asked, and
-// one with endpoints on another origin, whose first it names.
+// one with endpoints on another origin, whose first it names; it quotes 256 characters.
 func TestIssuerDiscoverRejects(t *testing.T) {
 	docs := map[string]string{
 		sizedDoc(testIssuerURL, metadataLimit+1): "body too large",
@@ -89,6 +89,9 @@ func TestIssuerDiscoverRejects(t *testing.T) {
 	for _, iss := range append(near(testIssuerURL), "") {
 		docs[metadataDoc(iss, testIssuerURL)] = fmt.Sprintf("discovered issuer differs: %q", iss)
 	}
+	long := other + "/" + strings.Repeat("x", quotedChars)
+	docs[metadataDoc(long, testIssuerURL)] = `discovered issuer differs: "` + long[:quotedChars] + `"`
+	docs[metadataDoc(testIssuerURL, long)] = refused + long[:quotedChars]
 	for doc, want := range docs {
 		md, err := discoverWith(t, &http.Client{Transport: answerWith(http.StatusOK, doc)}, testIssuerURL)
 		if want = "discovery failed: " + want + "\n" + want; md != nil || err == nil || err.Error() != want {

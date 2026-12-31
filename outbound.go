@@ -9,7 +9,7 @@ import (
 
 // CheckOutboundURL parses raw and returns it when it is an absolute https URL, or an
 // http URL to a loopback host, put in lower case, with a host and no userinfo. The
-// error wraps ErrInsecureURL and never echoes raw, which may hold credentials.
+// error wraps ErrInsecureURL and names no more of raw than its scheme and host.
 func CheckOutboundURL(raw string) (*url.URL, error) {
 	u, err := netguard.Check(raw, ErrInsecureURL)
 	if err != nil {

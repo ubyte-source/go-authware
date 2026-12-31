@@ -13,11 +13,12 @@ var tokenPattern = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
 // FuzzAuthorizationCredential checks one or two Authorization values against
 // a reference: two are invalid, and one holds a credential after a token that
-// is the scheme in any ASCII case, a space, then no space or tab.
+// is the scheme in any ASCII case and one space or more, then no space or tab.
 func FuzzAuthorizationCredential(f *testing.F) {
 	for _, seed := range []string{
-		"ApiKey abc", "aPiKeY abc", "Basic abc", schemeAPIKey, "ApiKey ", "ApiKey a b", "ApiKey a\tb", "ApiKey  abc",
+		"ApiKey abc", "aPiKeY abc", "Basic abc", schemeAPIKey, "ApiKey ", "ApiKey a b", "ApiKey a\tb", "ApiKey   abc",
 		" ApiKey abc", "Api\u212aey abc", "ApiKey\tabc", "ApiKe abc", "ApiKeyX abc", "piKey abc", "ApiKey abc ", "Ap",
+		"ApiKey  ", "ApiKey \tabc",
 	} {
 		f.Add(seed, "", false)
 	}
@@ -47,6 +48,7 @@ func referenceCredential(values []string) (credential, refusal string) {
 		return "", "authware: invalid credentials: repeated Authorization header"
 	}
 	scheme, credential, found := strings.Cut(values[0], " ")
+	credential = strings.TrimLeft(credential, " ")
 	switch {
 	case !found || !tokenPattern.MatchString(scheme) || !strings.EqualFold(scheme, schemeAPIKey):
 		return "", "authware: missing credentials: no ApiKey credentials"

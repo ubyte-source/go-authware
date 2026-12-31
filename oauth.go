@@ -53,14 +53,14 @@ type OAuthConfig struct {
 	// HMACSecret (AUTH_OAUTH_HMAC_SECRET) verifies HS* tokens instead of a
 	// JWKS; at least 32 bytes, and 48 or 64 to verify HS384 or HS512.
 	HMACSecret secret.Value
-	// ClockSkew (AUTH_OAUTH_CLOCK_SKEW) is tolerated on exp, nbf and iat;
-	// default 30s.
+	// ClockSkew (AUTH_OAUTH_CLOCK_SKEW) is tolerated on exp, nbf and iat; zero means
+	// 30s, and 1ns is the least.
 	ClockSkew time.Duration
 	// KeysCacheTTL (AUTH_OAUTH_KEYS_CACHE_TTL) is the lifetime of fetched
-	// keys and issuer metadata; default 5m.
+	// keys and issuer metadata; zero means 5m.
 	KeysCacheTTL time.Duration
 	// FetchTimeout (AUTH_OAUTH_FETCH_TIMEOUT) bounds JWKS, discovery and
-	// facade fetches; default 10s.
+	// facade fetches; zero means 10s.
 	FetchTimeout time.Duration
 	// PublicURL (AUTH_OAUTH_PUBLIC_URL) is the external origin; it wins over
 	// the request.

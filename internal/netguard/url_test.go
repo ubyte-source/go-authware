@@ -39,6 +39,9 @@ func TestSameOrigin(t *testing.T) {
 		{"http://localhost/x", "http://localhost:443/x", false},
 		{"http://localhost:8080/x", "http://127.0.0.1:8080/x", false},
 		{"https://" + longLabel + "1.example/x", "https://" + longLabel + "2.example/x", false},
+		{"https://\u03bf\u03b4\u03bf\u03c2.example/x", "https://\u03bf\u03b4\u03bf\u03c2.example/y", true},
+		{"https://\u03bf\u03b4\u03bf\u03c2.example/x", "https://\u03bf\u03b4\u03bf\u03c3.example/x", false},
+		{"https://k.example/x", "https://\u212a.example/x", false},
 	}
 	for _, tc := range tests {
 		a, errA := url.Parse(tc.a)

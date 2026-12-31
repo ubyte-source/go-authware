@@ -155,8 +155,8 @@ func (s nameSet) maskURL(u *url.URL) string {
 	return c.Redacted() + "#" + s.maskQuery(u.EscapedFragment())
 }
 
-// maskQuery returns the raw query with the value of every parameter that
-// maskedParam names as ***, keeping the rest as it is spelled.
+// maskQuery returns raw, a query or a fragment, with the value of every parameter that
+// maskedParam names, after a "?" too, as ***, keeping the rest as it is spelled.
 func (s nameSet) maskQuery(raw string) string {
 	var b strings.Builder
 	b.Grow(len(raw))
@@ -169,6 +169,7 @@ func (s nameSet) maskQuery(raw string) string {
 		if !valued {
 			continue
 		}
+		name = name[strings.LastIndexByte(name, '?')+1:]
 		if key, err := url.QueryUnescape(name); err == nil && s.maskedParam(key) {
 			value = redactedValue
 		}

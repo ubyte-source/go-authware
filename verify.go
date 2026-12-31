@@ -82,11 +82,27 @@ func (k *hmacKey) key(context.Context, string, algorithm, time.Time) (verificati
 	return k, nil
 }
 
+// stdKey is what every public key of the standard library implements.
+type stdKey interface {
+	// Equal reports whether other is the same key.
+	Equal(other crypto.PublicKey) bool
+}
+
+// publicKey is a verificationKey that a JWK holds.
+type publicKey interface {
+	verificationKey
+
+	// public returns the key of the standard library that verify uses.
+	public() stdKey
+}
+
 type rsaKey struct {
 	rsaPub *rsa.PublicKey
 }
 
 func (*rsaKey) fits(alg algorithm) bool { return alg.kind == kindRSA }
+
+func (k *rsaKey) public() stdKey { return k.rsaPub }
 
 // verify checks PKCS #1 v1.5, or PSS with a salt as long as the hash.
 func (k *rsaKey) verify(alg algorithm, input, sig, scratch []byte) bool {
@@ -106,6 +122,8 @@ func (k *ecKey) fits(alg algorithm) bool {
 	return alg.kind == kindEC && alg.curve == k.ecPub.Params().Name
 }
 
+func (k *ecKey) public() stdKey { return k.ecPub }
+
 // verify checks a fixed-length R||S signature.
 func (k *ecKey) verify(alg algorithm, input, sig, scratch []byte) bool {
 	if len(sig) != 2*alg.size {
@@ -120,6 +138,8 @@ type edKey struct {
 }
 
 func (*edKey) fits(alg algorithm) bool { return alg.kind == kindOKP }
+
+func (k *edKey) public() stdKey { return k.edPub }
 
 func (k *edKey) verify(_ algorithm, input, sig, _ []byte) bool {
 	return ed25519.Verify(k.edPub, input, sig)

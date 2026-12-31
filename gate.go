@@ -177,8 +177,8 @@ func (g *Gate) CheckHandler() http.Handler {
 }
 
 // Mount registers on mux, not nil, in ModeOAuth any facade routes and the metadata of
-// each path an endpoint path pattern matches, sub-paths included, the bare path naming
-// the first; it panics, as ServeMux.Handle does, if a pattern is invalid or conflicts.
+// each path an endpoint pattern matches, sub-paths too, the bare path naming the first,
+// a plain path; it panics, as ServeMux.Handle does, on a bad or conflicting pattern.
 func (g *Gate) Mount(mux *http.ServeMux, endpoints ...string) {
 	oauth, ok := g.auth.(*oauthAuthenticator)
 	if !ok {
