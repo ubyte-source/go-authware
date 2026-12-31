@@ -139,7 +139,10 @@ request waits for the record of a failed fetch, so its handler may
 authenticate requests with the same gate, but not call its facade, whose
 requests wait for theirs. A record may follow the answer to its request: the
 log must still take it then, the request whose context values it carries may
-be over, and a program that ends right after a failure may lose it.
+be over, and a program that ends right after a failure may lose it. The
+transport of `Config.HTTPClient` and the handler of that log also run in
+goroutines of the gate, where no server recovers a panic: one there ends the
+program.
 
 ### Authorization
 
@@ -184,12 +187,13 @@ accepted only when all of these hold:
 - `iss` equals `Issuer` byte for byte; `aud`, a string or an array of
   strings, is required and contains `Audience`.
 - `exp` is required and the token is expired once now is past
-  `exp + ClockSkew` (default 30s); `nbf` and `iat` may not lie beyond
-  now plus the skew. Time claims are JSON numbers from 0 to 2^53, read
-  as the nearest float64.
+  `exp + ClockSkew` (default 30s, also for zero, so `1ns` is the
+  least); `nbf` and `iat` may not lie beyond now plus the skew. Time
+  claims are JSON numbers from 0 to 2^53, read as the nearest float64.
 - `sub`, `client_id` or `azp` holds a non-empty string: the first that does
   names the subject and is a header value, with no control byte but an
-  inner tab and no space or tab at either end.
+  inner tab and no space or tab at either end. One before it, when present,
+  is an empty string.
 - ID tokens are refused by their marks: `at_hash`, `c_hash`, or `nonce`
   without any of `scope`, `scp` or `roles`. An ID token without a mark
   carries the ID of its client as `aud` and neither `scope` nor `scp`, so
@@ -200,34 +204,40 @@ accepted only when all of these hold:
   Every `RequiredScopes` entry is among them; otherwise 403
   `insufficient_scope`.
 
-**Keys.** A JWKS keeps its usable keys and skips the others: unknown
-`kty` or curve, RSA outside 2048 to 8192 bits or with an even exponent or
-one outside 3 to 2^31-1, EC coordinates off the curve or not full length,
-`use` other than `sig`, `key_ops` without `verify`, or a JWK `alg` that
-does not fit the key. A set without a usable key is an error. A token `kid`
-selects among the keys with that `kid`; without `kid` exactly one
-compatible key must exist. A JWK `alg`, when present, must equal the token
-`alg`.
+**Keys.** A JWKS keeps its usable keys and skips the others: unknown `kty`
+or curve, RSA outside 2048 to 8192 bits or with an even exponent or one
+outside 3 to 2^31-1, EC coordinates off the curve or not full length, an
+Ed25519 key that is not 32 bytes, of which nothing else is checked, `use`
+other than `sig`, `key_ops` without `verify`, a JWK `alg` that does not fit
+the key, or a `kty`, `kid`, `alg`, `crv`, `n`, `e`, `x` or `y`, whatever
+the `kty`, that is not a string. A member that is null counts as absent. A
+set without a usable key, an empty one included, is a failed fetch. A token
+`kid` selects among the keys with that `kid`, and a token without one among
+all: exactly one key must be compatible, however often the set lists it. A
+JWK `alg`, when present, must equal the token `alg`.
 
-**Cache.** Keys live for `KeysCacheTTL` (default 5m). The issuer metadata
-is cached the same way and shared by the keys and the facade, so a key
-refresh discovers again only once the metadata is older than
-`KeysCacheTTL`. Concurrent refreshes share one fetch, bounded by
-`FetchTimeout` (default 10s) and detached from the caller's cancellation.
-A token whose key is missing forces one refresh, at most every 30s, which
-the tokens missing a key wait for while it runs; such a token gets 503 with
-`Retry-After` when that refresh fails and while a failed fetch backs off.
-While fetching fails, the last good set is served until 24h after it was
-fetched, so a `KeysCacheTTL` of 24h or more serves nothing stale, and no
-new fetch starts for 30s after a failure; with no usable set the request
-gets 503 with `Retry-After`.
+**Cache.** Keys live for `KeysCacheTTL` (default 5m, also for zero); the
+tokens that come after it wait for the next fetch, also while a stale set
+could serve them. The issuer metadata is cached the same way and shared by
+the keys and the facade, so a key refresh discovers again only once the
+metadata is older than `KeysCacheTTL`. Concurrent refreshes share one
+fetch, bounded by `FetchTimeout` (default 10s, also for zero) and detached
+from the caller's cancellation. A token whose key is missing forces one
+refresh, at most every 30s, which the tokens missing a key wait for while
+it runs; such a token gets 503 with `Retry-After` when that refresh fails
+and while a failed fetch backs off. While fetching fails, the last good set
+is served until 24h after it was fetched, a key that the issuer withdraws
+by an empty set included, so a `KeysCacheTTL` of 24h or more serves nothing
+stale, and no new fetch starts for 30s after a failure; with no usable set
+the request gets 503 with `Retry-After`.
 
 **Discovery.** Without `JWKSURL`, the gate fetches
 `{issuer}/.well-known/openid-configuration`, then
 `{origin}/.well-known/oauth-authorization-server{path}`. The document `issuer`
 must equal `Issuer` exactly, and `jwks_uri`, `authorization_endpoint` and
-`token_endpoint` must share the scheme, host and port of the issuer. An
-identity provider that publishes its keys on another origin, such as Google
+`token_endpoint` must share the scheme, host and port of the issuer, a host
+name outside ASCII spelled the same. An identity provider that publishes its
+keys on another origin, such as Google
 (`https://www.googleapis.com/oauth2/v3/certs`), needs `JWKSURL`.
 
 Every outbound URL (issuer, JWKS, discovered endpoints) must be `https`,
@@ -244,7 +254,8 @@ duplicate members or lone surrogate escapes, nested at most 32 levels.
 
 `Gate.Mount(mux, endpoints...)` registers, in `ModeOAuth` only, `GET
 /.well-known/oauth-protected-resource` plus that path followed by each
-endpoint and its sub-paths; the bare path describes the first endpoint.
+endpoint and its sub-paths; the bare path describes the first endpoint, which
+must be a path without wildcards for that.
 
 - `resource`: `Resource.Identifier`, else origin plus the escaped request path
   after `/.well-known/oauth-protected-resource`, or for that bare path the
@@ -374,7 +385,10 @@ protocol: 200 with `X-Auth-Subject`, `X-Auth-Method` and, for an identity with s
 The subject, a header value, and the scopes, scope tokens, are sent as the identity
 holds them: a header line carries both unchanged. In `ModeOAuth` the challenge names
 the metadata of the path in `X-Original-URI`, or without that header the bare metadata
-path, which `Mount` serves for its first endpoint.
+path, which `Mount` serves for its first endpoint, on the origin of `PublicURL` or,
+without it, of the `Host` and, when `TrustForwardedProto` is set, the
+`X-Forwarded-Proto` that nginx sends. nginx takes a status other than 2xx, 401 and 403
+for an error of its own and answers 500, also for that 503.
 
 ```go
 mux.Handle("/auth/check", gate.CheckHandler())
@@ -386,6 +400,8 @@ location = /auth/check {
     proxy_pass http://gate;
     proxy_pass_request_body off;
     proxy_set_header Content-Length "";
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
     proxy_set_header X-Original-URI $request_uri;
 }
 ```
@@ -423,16 +439,17 @@ depth. `LogValuer` values are resolved first; an `http.Header`, `*http.Header`
 or `map[string][]string` is logged as a masked copy, and an `*http.Request` or
 `*http.Response` as a group of its method or status, masked URL and masked
 header. A `url.URL`, `*url.URL` or `*url.Userinfo` logs its password as
-`URL.Redacted` writes it, and a URL query or fragment or `url.Values` logs as
-`***` the value of every parameter named in the keys or carrying a credential:
-`access_token`, `refresh_token`, `id_token`, `code`, `code_verifier`,
-`client_secret`, `client_assertion`, `password` and `api_key`, in any case. In
-a logged header, the URLs of `Location`, `Content-Location` and `Referer` are
-masked the same way, and a value that is not a URL logs as `***`. Without
-keys, `NewRedactor` and `RedactHeader` use `SensitiveHeaders()`:
-`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`
-and `X-Auth-Token`. A custom `APIKey.Header` is not in that list; pass it to
-`NewRedactor` and `RedactHeader`.
+`URL.Redacted` writes it, and a URL query or fragment, a query inside the
+fragment too, or `url.Values` logs as `***` the value of every parameter named
+in the keys or carrying a credential: `access_token`, `refresh_token`,
+`id_token`, `code`, `code_verifier`, `client_secret`, `client_assertion`,
+`password` and `api_key`, in any case. In a logged header, the URLs of
+`Location`, `Content-Location` and `Referer` are masked the same way, and a
+value that is not a URL logs as `***`. Without keys, `NewRedactor` and
+`RedactHeader` use `SensitiveHeaders()`: `Authorization`,
+`Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key` and `X-Auth-Token`.
+A custom `APIKey.Header` is not in that list; pass it to `NewRedactor` and
+`RedactHeader`.
 
 ### Environment configuration
 
@@ -494,7 +511,7 @@ import "github.com/ubyte-source/go-authware/v2/cred"
 | `NewAzureMSI` | Azure managed identity |
 | `NewGCPMetadata` | GCE metadata access tokens, or ID tokens for an audience, below `BaseURL` |
 | `NewSigV4(&SigV4Config{...})` | AWS Signature Version 4 `Signer` |
-| `LoadClientTLS(&ClientTLSConfig{...})` | Client TLS config for mutual TLS; a positive `Interval` reloads the key pair, and `ErrorLog` receives every failed reload |
+| `LoadClientTLS(&ClientTLSConfig{...})` | Client TLS config for mutual TLS; a positive `Interval` reloads the key pair, and `ErrorLog` receives every failed reload; with a zero one crypto/tls presents the pair only to a server that names no CA or one of its chain, and printing the config prints the key |
 
 Every config above has a `Validate` method that reports, joined, what its
 constructor would refuse, a nil store or source aside.
@@ -557,19 +574,22 @@ src, err := cred.NewClientCredentials(&cred.ClientCredentialsConfig{
   whatever its size, read from its first 4 KiB; `Transient()` reports 5xx,
   429, `temporarily_unavailable` and `slow_down`. Success answers over 1 MiB
   or malformed, and network tokens that are not clean header credentials,
-  wrap `ErrInvalidTokenResponse`.
+  wrap `ErrInvalidTokenResponse`. A `token_type` of `bearer` in any case is
+  sent as `Bearer`.
 - Concurrent `CachedSource` refreshes share one call, detached from the
   caller's cancellation and bounded by `WithTimeout` (default 10s, also for
-  zero). A failed refresh goes to the `WithErrorLog` logger at warn level,
-  and no other refresh starts for 30s: meanwhile a cached token that has not
-  expired is still served, and without one `Token` fails at once with an
-  error wrapping that failure.
+  zero), whose end a source must heed: the refresh lasts until the source
+  returns. A failed refresh goes to the `WithErrorLog` logger at warn level,
+  and no other refresh starts for 30s, or until the cached token expires
+  when that comes first: until then that token is still served, and without
+  one `Token` fails at once with an error wrapping that failure.
 - With `AsSigner` over a `CachedSource`, the first 401 answer to a request
   invalidates the token it carried, at most once every 30s, so an upstream
   that rejects every token costs one token fetch per pause. A request whose
   body can be replayed is then retried once when the source yields another
-  token, after the 401 body is drained (at most 4 KiB) so the connection is
-  reused; otherwise the 401 is returned.
+  token, after the 401 body is drained (at most 4 KiB, however long they
+  take, within the deadline of the request) so the connection is reused;
+  otherwise the 401 is returned.
 - `NewRefreshToken` never runs two exchanges at once, and a rotated refresh
   token is saved before the access token is returned, or the answer refused
   for another of its members. When `Save` fails, the exchange returns no
@@ -732,7 +752,8 @@ v, err := p.Secret(ctx, "db_password")
   file, read once. It fails with an error wrapping `ErrInvalidFile` on a path
   that is not a regular file, a file that cannot be opened, read or closed
   (whose error it wraps too), over 1 MiB, truncated, with trailing data or
-  with a duplicate key.
+  with a duplicate key. The package builds on Windows and the Unix systems,
+  the others on every port of Go.
 - `secret.MapResolver(m, fallback)`: one provider per tenant.
 
 A missing key, or one whose value is empty, wraps `ErrNotFound`. Every
@@ -799,7 +820,9 @@ client := &http.Client{Transport: cred.NewTransport(nil, signer)}
   timestamp window, accepts a body of at most 1 MiB (and restores it),
   compares the MAC in constant time and only then records the nonce,
   checking the window again once the store finds the nonce fresh. Request
-  failures wrap `ErrRejected`.
+  failures wrap `ErrRejected`. One of them may be of a request already
+  served: net/http sends an idempotent request again, with the same nonce,
+  when the connection it reused fails.
 - `Verifier.Middleware` serves the next handler a bodiless request itself,
   and a copy of a request with a body carrying the verified body, and
   changes no field of the caller's request. It answers rejected requests
@@ -809,8 +832,11 @@ client := &http.Client{Transport: cred.NewTransport(nil, signer)}
 - `NewMemoryStore(capacity)` is an in-process store ordered by expiry that
   reads time from `time.Now`; full of live nonces it fails closed with
   `ErrStoreFull`, so size it above peak signed requests per second times
-  twice the window plus one second, the longest a nonce stays live. A fleet
-  of verifiers needs a shared `NonceStore`.
+  twice the window plus one second, the longest a nonce stays live; each
+  takes about 150 bytes. A program that starts again has forgotten its
+  nonces, and a request captured before passes once more until its window
+  ends. A fleet of verifiers needs a shared `NonceStore` and one window: a
+  longer one admits a request whose nonce another let expire.
 
 ## Benchmarks
 
