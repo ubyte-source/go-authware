@@ -1,15 +1,16 @@
 package authware
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -37,20 +38,6 @@ func upstreamAuthorize(tb testing.TB, w *httptest.ResponseRecorder) (endpoint st
 	return loc.Scheme + "://" + loc.Host + loc.Path, loc.Query()
 }
 
-// TestFacadeServeAuthorizePassesTheContext discovers the upstream endpoints under the
-// context of the request, whose answer names the one of them that it redirects to.
-func TestFacadeServeAuthorizePassesTheContext(t *testing.T) {
-	var fetches atomic.Int32
-	cfg := facadeConfig(newFakeIDP(t))
-	cfg.HTTPClient.Transport = markCounting(&fetches, cfg.HTTPClient.Transport)
-	r := newReq(t, http.MethodGet, testMCPOrigin+pathAuthorize+"?"+claudeAuthorizeQuery().Encode(), http.NoBody)
-	w := serveStale(testFacade(t, cfg).serveAuthorize, r.WithContext(marked(t)), headerLocation)
-	if endpoint, _ := upstreamAuthorize(t, w); endpoint != testIDPAuthorize || fetches.Load() != 1 {
-		t.Fatalf("authorize redirects to %s after %d marked fetches, want %s after 1", endpoint, fetches.Load(),
-			testIDPAuthorize)
-	}
-}
-
 // TestFacadeServeAuthorizeKeepsEndpointQuery relays the parameters of the authorization
 // endpoint in place of those the client sends under their names, and none that another
 // client sent before.
@@ -67,7 +54,8 @@ func TestFacadeServeAuthorizeKeepsEndpointQuery(t *testing.T) {
 		if state == "" {
 			q.Del("state")
 		}
-		endpoint, got := upstreamAuthorize(t, requestAuthorize(t, fac, q.Encode()))
+		r := newReq(t, http.MethodGet, pathAuthorize+"?"+q.Encode(), http.NoBody)
+		endpoint, got := upstreamAuthorize(t, serveStale(fac.serveAuthorize, r, headerCacheControl, headerLocation))
 		if endpoint != testIDPAuthorize || !slices.Equal(got["p"], []string{"b2c_1_signin", "2"}) ||
 			!slices.Equal(got["prompt"], []string{"login"}) || got.Get("state") != state {
 			t.Fatalf("authorize redirect = %s?%v, want %s with p=b2c_1_signin&p=2, prompt=login and the state %q",
@@ -128,25 +116,44 @@ func TestCheckAuthorize(t *testing.T) {
 	}
 }
 
-// TestFacadeServeAuthorizeUnavailable answers 503, never a redirect, when the issuer
-// fails and while that failure backs off, without asking it again, and redirects then.
+// TestFacadeServeAuthorizeUnavailable answers 503, never a redirect, at once to a
+// client that leaves during a discovery, and to others when it fails and while the
+// failure, warned once, backs off, the issuer not asked again; it redirects then.
 func TestFacadeServeAuthorizeUnavailable(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		const slow = time.Second
 		idp := newFakeIDP(t)
 		up := idp.doc
-		idp.doc = func() (int, string) { return http.StatusInternalServerError, "" }
-		f := testFacade(t, facadeConfig(idp))
+		ctx, leave := context.WithCancel(t.Context())
+		idp.doc = func() (int, string) {
+			leave()
+			time.Sleep(slow)
+			return http.StatusInternalServerError, ""
+		}
+		var logs logCapture
+		cfg := facadeConfig(idp)
+		cfg.ErrorLog = slog.New(&logs)
+		f, query := testFacade(t, cfg), claudeAuthorizeQuery().Encode()
+		left := newReq(t, http.MethodGet, pathAuthorize+"?"+query, http.NoBody).WithContext(ctx)
+		start := time.Now()
+		if w := serve(http.HandlerFunc(f.serveAuthorize), left); !unavailableAnswer(t, w) || time.Since(start) != 0 {
+			t.Fatalf("authorize of a client that left = %d %s after %v, want the 503 to retry in 30s at once", w.Code,
+				w.Body, time.Since(start))
+		}
 		for range 2 {
-			w := requestAuthorize(t, f, claudeAuthorizeQuery().Encode())
-			if !unavailableAnswer(t, w) || w.Header().Get(headerLocation) != "" || idp.discoveries.Load() != 1 {
-				t.Fatalf("authorize = %d %v %s after %d discoveries; want the 503 to retry in 30s, no Location, "+
-					"after 1", w.Code, w.Header(), w.Body, idp.discoveries.Load())
+			w := requestAuthorize(t, f, query)
+			if !unavailableAnswer(t, w) || w.Header().Get(headerLocation) != "" || idp.discoveries.Load() != 1 ||
+				time.Since(start) != slow {
+				t.Fatalf("authorize = %d %v %s after %d discoveries and %v; want the 503 to retry in 30s, no Location "+
+					"after 1 and %v", w.Code, w.Header(), w.Body, idp.discoveries.Load(), time.Since(start), slow)
 			}
 		}
 		idp.doc = up
 		time.Sleep(fetchPause)
-		if w := requestAuthorize(t, f, claudeAuthorizeQuery().Encode()); w.Code != http.StatusFound {
-			t.Fatalf("authorize once the issuer answers and the pause is over = %d %s, want 302", w.Code, w.Body)
+		if w := requestAuthorize(t, f, query); w.Code != http.StatusFound ||
+			!logs.warned("authware: metadata fetch failed", errDiscovery) {
+			t.Fatalf("authorize once the issuer answers and the pause is over = %d %s, logged %+v; want 302, the "+
+				"failure warned once", w.Code, w.Body, logs.logged())
 		}
 	})
 }
@@ -171,7 +178,9 @@ func FuzzFacadeServeAuthorize(f *testing.F) {
 		{0, responseTypeCode, pkceMethodS256, " " + codeChallenge + " ", "", ""},
 		{0, responseTypeCode, pkceMethodS256, codeChallenge, "memory https://graph.microsoft.com/.default", ""},
 		{0, responseTypeCode, pkceMethodS256, codeChallenge, "openid " + testScopePrefix + "/x urn:x", ""},
-		{0, responseTypeCode, pkceMethodS256, codeChallenge, "memory\turn:other:admin", ""},
+		{0, responseTypeCode, pkceMethodS256, codeChallenge, "memory\temail", ""},
+		{0, responseTypeCode, pkceMethodS256, codeChallenge, "email profile Email xemail emails address phone memory " +
+			testScopePrefix + "/memory email", ""},
 		{0, responseTypeCode, pkceMethodS256, codeChallenge, "", "redirect%5Furi=https://evil.example/cb"},
 		{0, responseTypeCode, pkceMethodS256, codeChallenge, "", "audience=x&claims=%7B%7D&nonce=n&prompt=login" +
 			"&x-unknown=1&client_secret=s&client_assertion=jwt&login_hint=h/"},

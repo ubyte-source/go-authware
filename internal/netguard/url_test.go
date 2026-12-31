@@ -120,8 +120,8 @@ func TestWirePath(t *testing.T) {
 	t.Parallel()
 	for _, u := range []*url.URL{
 		{Path: ""}, {Path: "/a b/./c"}, {Path: "/a/b", RawPath: "/a%2Fb"}, {Path: "/" + longLabel + "/"},
-		{Opaque: "//h"}, {Opaque: "//h/a%2Fb/../c"}, {Opaque: "///p"}, {Opaque: "/a%2Fb//"}, {Opaque: "a/./b"},
-		{Opaque: "//u@h:443/x"}, {Opaque: "//h/" + longLabel + "/"}, {Opaque: "/" + longLabel + "="},
+		{Opaque: "//h"}, {Path: "/x", Opaque: "//h/a%2Fb/../c"}, {Opaque: "///p"}, {Opaque: "/a%2Fb//"},
+		{Opaque: "a/./b"}, {Opaque: "//u@h:443/x"}, {Opaque: "//h/" + longLabel + "/"}, {Opaque: "/" + longLabel + "="},
 	} {
 		u.Scheme = SchemeHTTPS
 		want := u.EscapedPath()

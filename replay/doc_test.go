@@ -65,9 +65,6 @@ const oneByte = "x"
 // nonceSize is the number of random bytes in a nonce.
 const nonceSize = 16
 
-// lowerHex32 matches the 32 lowercase hex digits of a nonce.
-var lowerHex32 = regexp.MustCompile(`^[0-9a-f]{32}$`)
-
 // envelopeHeaders is the number of headers of a signed request.
 const envelopeHeaders = 3
 
@@ -76,9 +73,9 @@ func envelopeNames() [envelopeHeaders]string {
 	return [...]string{"X-Auth-Timestamp", "X-Auth-Nonce", "X-Auth-Signature"}
 }
 
-// testKeyRaw is the 32-byte fixture key, with a space at either end, a control and a
-// byte outside UTF-8; real keys must be random.
-const testKeyRaw = " b\x00\xffBBBBBBBBBBBBBBBBBBBBBBBBBBB "
+// testKeyRaw is the 32-byte fixture key, with a space at either end, a letter of two
+// bytes, a control and a byte outside UTF-8; real keys must be random.
+const testKeyRaw = " \u00e9\x00\xffBBBBBBBBBBBBBBBBBBBBBBBBBB "
 
 // errBoom is the error errBody returns and failing stubs carry.
 var errBoom = errors.New("test: boom")
@@ -198,4 +195,13 @@ func signedRequest(tb testing.TB, s *Signer, method, target, body string) *http.
 		tb.Fatalf("Sign = %v, want nil", err)
 	}
 	return r
+}
+
+// stall is an empty reader that calls its function before it ends: ahead of a
+// body in an io.MultiReader, it holds the body back as a slow client does.
+type stall func()
+
+func (f stall) Read([]byte) (int, error) {
+	f()
+	return 0, io.EOF
 }

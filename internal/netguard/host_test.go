@@ -85,7 +85,9 @@ func TestSentAsIs(t *testing.T) {
 			t.Errorf("SentAsIs(%q) = %t, want %t: net/http sends it as %q, written %t", host, got, want, sent, ok)
 		}
 	}
-	for _, host := range []string{"", "b\u00fccher.example", "aa\xff", " a", "[::1]:8443", "a%zz"} {
+	for _, host := range []string{
+		"", "b\u00fccher.example", "\u0161.example", "aa\xff", " a", "[::1]:8443", "a%zz", "[fe80::1%a b]",
+	} {
 		check(host)
 	}
 	for c := range math.MaxUint8 + 1 {

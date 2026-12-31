@@ -1,7 +1,6 @@
 package secret
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -45,85 +44,62 @@ func TestValueIncomparable(t *testing.T) {
 	}
 }
 
+// TestValueFormat prints no secret wherever a Value stands, and a Value as its mask or,
+// for the verbs that fmt keeps from Format, as its type or the address it holds.
 func TestValueFormat(t *testing.T) {
 	t.Parallel()
+	const kept = "%%!%c(secret.Value={[] %p})"
 	v := New(plain)
-	h := holder{Exported: v, hidden: v}
+	h, address := holder{Exported: v, hidden: v}, reflect.ValueOf(v).FieldByName("p").UnsafePointer()
+	texts := map[string]string{
+		"%T": "secret.Value", "%p": fmt.Sprintf(kept, 'p', address), "%w": fmt.Sprintf(kept, 'w', address),
+	}
 	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%X", "%d", "%10s", "%-8v"} {
+		texts[verb] = wantMask
+	}
+	for verb, want := range texts {
 		for _, arg := range []any{v, &v, h, &h, []Value{v}, map[string]Value{"k": v}} {
 			out := fmt.Sprintf(verb, arg)
 			if strings.Contains(out, plain) || strings.Contains(out, fmt.Sprintf("%x", plain)) {
-				t.Fatalf("Sprintf(%s, %T) = %s, want no secret", verb, arg, out)
+				t.Errorf("Sprintf(%s, %T) = %s, want no secret", verb, arg, out)
 			}
 		}
-		if out := fmt.Sprintf(verb, v); out != wantMask {
-			t.Fatalf("Sprintf(%s) = %q, want %q", verb, out, wantMask)
+		if out := fmt.Sprintf(verb, v); out != want {
+			t.Errorf("Sprintf(%s) = %q, want %q", verb, out, want)
 		}
 	}
 	if out := fmt.Sprintf("[%v]", Value{}); out != "[]" {
-		t.Fatalf("Sprintf([%%v], Value{}) = %q, want []", out)
+		t.Errorf("Sprintf([%%v], Value{}) = %q, want []", out)
 	}
 }
 
-// TestValueFormatUncalled formats a Value with the verbs fmt handles before it
-// calls Format: %T prints the type, and %p and %w, from a variable vet would
-// refuse as a constant, print the address the Value holds, never the secret.
-func TestValueFormatUncalled(t *testing.T) {
-	t.Parallel()
-	v := New(plain)
-	if out, want := fmt.Sprintf("%T", v), "secret.Value"; out != want {
-		t.Errorf("package comment and Value godoc: fmt prints its type for %%T; Format godoc: fmt calls it "+
-			"for every verb but %%T, %%p and %%w: Sprintf(%%T) = %q, want %q", out, want)
-	}
-	for _, verb := range []string{"%p", "%w"} {
-		prefix := "%!" + verb[1:] + "(secret.Value={[] 0x"
-		if out := fmt.Sprintf(verb, v); !strings.HasPrefix(out, prefix) || strings.Contains(out, plain) {
-			t.Errorf("Value godoc: fmt prints \"the address it holds for %%p, %%w and in an unexported field\": "+
-				"%s: got %q, want the prefix %q and no secret", verb, out, prefix)
-		}
-	}
-}
-
+// TestValueString gives the mask of a secret, however short, and nothing for the zero
+// Value, as text, as Go syntax and as the string of a log record.
 func TestValueString(t *testing.T) {
 	t.Parallel()
-	for _, text := range []string{plain, "k"} {
-		if v := New(text); v.String() != wantMask || v.GoString() != wantMask {
-			t.Fatalf("String of %q = %q and GoString = %q, want %q", text, v.String(), v.GoString(), wantMask)
+	for text, want := range map[string]string{plain: wantMask, "k": wantMask, "": ""} {
+		v := New(text)
+		logged := slog.AnyValue(v).Resolve()
+		if v.String() != want || v.GoString() != want || !logged.Equal(slog.StringValue(want)) {
+			t.Errorf("New(%q) = String %q, GoString %q and in a record %v %q, want the string %q", text, v.String(),
+				v.GoString(), logged.Kind(), logged, want)
 		}
 	}
-	if got := New("").String() + New("").GoString(); got != "" {
-		t.Fatalf("String and GoString of the zero Value = %q, want empty", got)
-	}
 }
 
-func TestValueLogValue(t *testing.T) {
-	t.Parallel()
-	v := New(plain)
-	var buf bytes.Buffer
-	for _, handler := range []slog.Handler{slog.NewTextHandler(&buf, nil), slog.NewJSONHandler(&buf, nil)} {
-		slog.New(handler).Info("boot", slog.Any("token", v))
-	}
-	out := buf.String()
-	if !strings.Contains(out, "token="+wantMask) || !strings.Contains(out, `"token":"`+wantMask+`"`) {
-		t.Fatalf("slog output = %s, want the mask in text and JSON", out)
-	}
-	if got := v.LogValue(); got.Kind() != slog.KindString || got.String() != wantMask {
-		t.Fatalf("LogValue = %v, want the string %q", got, wantMask)
-	}
-	if got := New("").LogValue().String(); got != "" {
-		t.Fatalf("LogValue of the zero Value = %q, want empty", got)
-	}
-}
-
-// TestValueMarshalTextEncodesJSON writes the mask, quoted, wherever a JSON
-// encoder meets a Value: a field, an empty Value and a pointer.
+// TestValueMarshalTextEncodesJSON writes to JSON a field and a pointer as a string, the
+// mask or an empty one, after a caller wrote into a text it got.
 func TestValueMarshalTextEncodesJSON(t *testing.T) {
 	t.Parallel()
+	token := New(plain)
+	if text, err := token.MarshalText(); err != nil || copy(text, plain) != len(wantMask) {
+		t.Fatalf("MarshalText = %q, %v, want the %d bytes of the mask", text, err, len(wantMask))
+	}
 	out, err := json.Marshal(struct {
 		Token Value  `json:"token"`
 		Empty Value  `json:"empty"`
 		Ptr   *Value `json:"ptr"`
-	}{Token: New(plain), Ptr: &Value{}})
+	}{Token: token, Ptr: &Value{}})
 	if err != nil {
 		t.Fatalf("Marshal = %v, want JSON", err)
 	}

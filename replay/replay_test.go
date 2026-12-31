@@ -40,6 +40,8 @@ func TestErrRejected(t *testing.T) {
 	}
 }
 
+// TestMACScratchPut keeps a canonical input buffer of 4 KiB and drops a larger one,
+// that of a request with a long URI which was signed or verified included.
 func TestMACScratchPut(t *testing.T) {
 	t.Parallel()
 	var k macScratch
@@ -51,17 +53,30 @@ func TestMACScratchPut(t *testing.T) {
 			t.Errorf("put(state with a %d-byte buffer) left %d bytes, want the buffer kept %t", size, cap(st.buf), kept)
 		}
 	}
+	s, v := newTestSigner(t), newTestVerifier(t)
+	// The pool gives a state back to the processor that put it: some rounds stay on one.
+	for range 16 {
+		r := signedRequest(t, s, http.MethodGet, testURL+strings.Repeat("a", pooledCap), "")
+		if err := v.Verify(t.Context(), r); err != nil {
+			t.Fatalf("Verify = %v, want nil", err)
+		}
+		if signed, verified := cap(s.mac.get().buf), cap(v.mac.get().buf); max(signed, verified) > pooledCap {
+			t.Fatalf("buffers pooled after a long URI = %d and %d bytes, want none over %d", signed, verified,
+				pooledCap)
+		}
+	}
 }
 
 // TestMACStateInputDefaults builds the input of a request without a method,
 // Host or body: it names GET, the URL host and the SHA-256 of an empty body.
 func TestMACStateInputDefaults(t *testing.T) {
 	t.Parallel()
-	r := newRequest(t, http.MethodGet, "https://URL.example/", "")
+	r := newRequest(t, http.MethodGet, "https://URL.example:80/", "")
 	r.Method, r.Host = "", ""
 	var st macState
 	empty := sha256.Sum256(nil)
-	if got, want := string(st.input(r, nil)), "GET\nurl.example\n/\n"+hex.EncodeToString(empty[:])+"\n"; got != want {
+	want := "GET\nurl.example:80\n/\n" + hex.EncodeToString(empty[:]) + "\n"
+	if got := string(st.input(r, nil)); got != want {
 		t.Fatalf("input = %q, want %q", got, want)
 	}
 	r.Method, r.Host = http.MethodDelete, "Header.example"

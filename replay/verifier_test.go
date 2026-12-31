@@ -34,8 +34,9 @@ const (
 	mib           = 1 << 20
 )
 
-// errStoreDown is a nonce store failure whose text must not reach clients.
-var errStoreDown = errors.New("dial tcp 10.0.0.5:6379: connect: connection refused")
+// errStoreDown is a nonce store failure whose text must not reach clients, and whose
+// causes, of the store's own calls, do not mean that the client gave up.
+var errStoreDown = fmt.Errorf("dial tcp 10.0.0.5:6379: %w, %w", context.Canceled, context.DeadlineExceeded)
 
 // stubStore answers Seen with fixed results and counts the calls.
 type stubStore struct {
@@ -64,8 +65,10 @@ func (s *ctxStore) Seen(ctx context.Context, nonce string, _ time.Time) (bool, e
 	return true, nil
 }
 
+// The forms of a timestamp, a nonce and a signature.
 var (
 	canonicalDecimal = regexp.MustCompile(`^(0|[1-9]\d*)$`)
+	lowerHex32       = regexp.MustCompile(`^[0-9a-f]{32}$`)
 	lowerHex64       = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
@@ -199,6 +202,14 @@ func mutateEnvelope(h http.Header, field uint8, pos uint16, flip byte, raw strin
 	}
 }
 
+// methods lists the request methods that net/http names.
+func methods() []string {
+	return []string{
+		http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete,
+		http.MethodConnect, http.MethodOptions, http.MethodTrace,
+	}
+}
+
 // tweakHex changes digit i of the hex string s to another hex digit.
 func tweakHex(s string, i int) string {
 	d := byte('0')
@@ -214,17 +225,17 @@ func TestNewVerifier(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMemoryStore = %v, want a store", err)
 	}
-	if _, err = NewVerifier(testKey(), nil); !errors.Is(err, ErrInvalidConfig) || !errors.Is(err, errNilStore) {
-		t.Fatalf("nil store: err = %v, want errNilStore under ErrInvalidConfig", err)
+	if v, err := NewVerifier(testKey(), nil); v != nil || !errors.Is(err, errNilStore) {
+		t.Fatalf("nil store: NewVerifier = %v, %v, want nil, errNilStore", v, err)
 	}
-	if _, err = NewVerifier(secret.New(testKeyRaw[1:]), store); !errors.Is(err, ErrShortKey) {
-		t.Fatalf("short key: err = %v, want ErrShortKey", err)
+	if v, err := NewVerifier(secret.New(testKeyRaw[1:]), store); v != nil || !errors.Is(err, ErrShortKey) {
+		t.Fatalf("short key: NewVerifier = %v, %v, want nil, ErrShortKey", v, err)
 	}
-	if _, err = NewVerifier(testKey(), store, WithWindow(2*time.Hour)); !errors.Is(err, ErrInvalidOption) {
-		t.Fatalf("bad window: err = %v, want ErrInvalidOption", err)
+	if v, err := NewVerifier(testKey(), store, WithWindow(2*time.Hour)); v != nil || !errors.Is(err, ErrInvalidOption) {
+		t.Fatalf("bad window: NewVerifier = %v, %v, want nil, ErrInvalidOption", v, err)
 	}
-	if v, err := NewVerifier(testKey(), store); err != nil || v.window != windowSeconds*time.Second {
-		t.Fatalf("NewVerifier = %v, %v, want a verifier of the default window", v, err)
+	if v, err := NewVerifier(testKey(), store, nil); err != nil || v.window != windowSeconds*time.Second {
+		t.Fatalf("nil option: NewVerifier = %v, %v, want a verifier of the default window", v, err)
 	}
 }
 
@@ -260,8 +271,9 @@ func TestVerifierVerifyTamper(t *testing.T) {
 		for name, tamper := range tamperCases() {
 			r := signedRequest(t, s, http.MethodPost, "https://api.example/items/x?id=1", `{"id":1}`)
 			tamper(r)
-			if err := v.Verify(t.Context(), r); !errors.Is(err, ErrInvalidSignature) {
-				t.Errorf("%s: err = %v, want ErrInvalidSignature", name, err)
+			const want = "replay: request rejected: invalid signature"
+			if err := v.Verify(t.Context(), r); !errors.Is(err, ErrInvalidSignature) || err.Error() != want {
+				t.Errorf("%s: err = %v, want %s", name, err, want)
 			}
 		}
 	})
@@ -331,7 +343,7 @@ func TestVerifierVerifyKeepsTheRequest(t *testing.T) {
 	t.Parallel()
 	s, v := newTestSigner(t), newTestVerifier(t)
 	r := newRequest(t, http.MethodGet, "https://api.example", oneByte)
-	r.Method, r.Host, r.ContentLength, r.TransferEncoding = "", "", -1, []string{"chunked"}
+	r.Method, r.Host, r.ContentLength, r.TransferEncoding = "", "API.Example", -1, []string{"chunked"}
 	r.Trailer = http.Header{"X-Sum": nil}
 	rest := func() *http.Request {
 		c := r.Clone(t.Context())
@@ -395,15 +407,6 @@ func TestVerifierVerifyRetention(t *testing.T) {
 				"request at T+2w+1s with a store of one: Verify = %v, want nil", err)
 		}
 	})
-}
-
-// stall is an empty reader that calls its function before it ends: ahead of a
-// body in an io.MultiReader, it holds the body back as a slow client does.
-type stall func()
-
-func (f stall) Read([]byte) (int, error) {
-	f()
-	return 0, io.EOF
 }
 
 // slowStore is a NonceStore that answers after a second.
@@ -492,9 +495,12 @@ func TestReadEnvelope(t *testing.T) {
 		edit    func(h http.Header)
 		wantErr error
 	}{
-		"no timestamp":    {func(h http.Header) { h.Del(HeaderTimestamp) }, ErrMissingHeaders},
-		"no nonce":        {func(h http.Header) { h.Del(HeaderNonce) }, ErrMissingHeaders},
-		"no signature":    {func(h http.Header) { h.Del(HeaderSignature) }, ErrMissingHeaders},
+		"no timestamp": {func(h http.Header) { h.Del(HeaderTimestamp) }, ErrMissingHeaders},
+		"no nonce":     {func(h http.Header) { h.Del(HeaderNonce) }, ErrMissingHeaders},
+		"no signature": {func(h http.Header) {
+			h.Add(HeaderNonce, nonce)
+			h.Del(HeaderSignature)
+		}, ErrMissingHeaders},
 		"empty list":      {func(h http.Header) { h[HeaderNonce] = []string{} }, ErrMissingHeaders},
 		"two timestamps":  {func(h http.Header) { h.Add(HeaderTimestamp, ts) }, ErrMalformedHeaders},
 		"two nonces":      {func(h http.Header) { h.Add(HeaderNonce, nonce) }, ErrMalformedHeaders},
@@ -513,15 +519,14 @@ func TestReadEnvelope(t *testing.T) {
 	}
 	for c := range 1 << 8 {
 		b := string([]byte{byte(c)})
-		var wantErr error
-		if !strings.Contains("0123456789abcdef", b) {
-			wantErr = ErrMalformedHeaders
-		}
-		for header, value := range map[string]string{HeaderNonce: b + nonce[1:], HeaderSignature: sig[1:] + b} {
+		for header, value := range map[string]string{
+			HeaderTimestamp: b + ts, HeaderNonce: b + nonce[1:], HeaderSignature: sig[1:] + b,
+		} {
 			h := valid()
 			h.Set(header, value)
-			if _, err := readEnvelope(h); !errors.Is(err, wantErr) {
-				t.Errorf("%s %q: err = %v, want %v", header, value, err, wantErr)
+			_, want := referenceEnvelope(h)
+			if _, err := readEnvelope(h); !errors.Is(err, want) {
+				t.Errorf("%s %q: err = %v, want %v", header, value, err, want)
 			}
 		}
 	}
@@ -557,15 +562,14 @@ func TestBodyDigest(t *testing.T) {
 	if restored, err := io.ReadAll(r.Body); err != nil || string(restored) != atLimit {
 		t.Fatalf("restored body of %d bytes, %v, want the %d bytes read", len(restored), err, len(atLimit))
 	}
-	over := signedRequest(t, s, http.MethodPost, testURL, oneByte)
-	over.Body = io.NopCloser(strings.NewReader(atLimit + "a"))
-	if err := v.Verify(t.Context(), over); !errors.Is(err, ErrInvalidBody) || !errors.Is(err, errBodyOverLimit) {
-		t.Fatalf("body over the limit: err = %v, want errBodyOverLimit, built once under ErrInvalidBody", err)
-	}
-	broken := signedRequest(t, s, http.MethodPost, testURL, oneByte)
-	broken.Body = errBody{}
-	if err := v.Verify(t.Context(), broken); !errors.Is(err, ErrInvalidBody) || !errors.Is(err, errBoom) {
-		t.Fatalf("unreadable body: err = %v, want ErrInvalidBody wrapping errBoom", err)
+	for body, want := range map[io.ReadCloser]error{
+		io.NopCloser(strings.NewReader(atLimit + "a")): errBodyOverLimit, errBody{}: errBoom,
+	} {
+		r.Body = body
+		if err := v.Verify(t.Context(), r); !errors.Is(err, ErrInvalidBody) || !errors.Is(err, want) || r.Body != body {
+			t.Errorf("Verify = %v and leaves the body %T, want ErrInvalidBody wrapping %v and the %T it had", err,
+				r.Body, want, body)
+		}
 	}
 }
 
@@ -595,29 +599,29 @@ func TestVerifierMiddleware(t *testing.T) {
 		edit(r)
 		return r
 	}
-	full := newTestStore(t, 1)
-	if _, err := full.Seen(t.Context(), "taken", time.Now().Add(time.Hour)); err != nil {
-		t.Fatalf("Seen = %v, want nil", err)
-	}
-	leaky := &stubStore{err: errStoreDown}
 	memory := func() NonceStore { return newTestStore(t, storeCapacity) }
-	cases := []struct {
+	type row struct {
 		name   string
 		store  NonceStore
 		req    *http.Request
 		status int
-	}{
+	}
+	bare := methods()
+	missing := make([]row, len(bare))
+	for i, method := range bare {
+		missing[i] = row{"missing", memory(), newRequest(t, method, testURL, ""), http.StatusUnauthorized}
+	}
+	cases := slices.Concat(missing, []row{
 		{"valid", memory(), sign(func(r *http.Request) { r.ContentLength = -1 }), http.StatusOK},
-		{"missing", memory(), newRequest(t, http.MethodGet, testURL, ""), http.StatusUnauthorized},
 		{"malformed", memory(), sign(func(r *http.Request) { r.Header.Set(HeaderNonce, "x") }),
 			http.StatusUnauthorized},
 		{"skew", memory(), sign(func(r *http.Request) { r.Header.Set(HeaderTimestamp, "1") }), http.StatusUnauthorized},
 		{"body", memory(), sign(func(r *http.Request) { r.Body = errBody{} }), http.StatusUnauthorized},
 		{"signature", memory(), sign(func(r *http.Request) { r.Method = http.MethodPut }), http.StatusUnauthorized},
 		{"replayed", &stubStore{}, sign(func(*http.Request) {}), http.StatusUnauthorized},
-		{"full", full, sign(func(*http.Request) {}), http.StatusServiceUnavailable},
-		{"store", leaky, sign(func(*http.Request) {}), http.StatusServiceUnavailable},
-	}
+		{"full", &stubStore{err: ErrStoreFull}, sign(func(*http.Request) {}), http.StatusServiceUnavailable},
+		{"store", &stubStore{err: errStoreDown}, sign(func(*http.Request) {}), http.StatusServiceUnavailable},
+	})
 	answers := map[int]struct{ body, challenge, retry string }{
 		http.StatusOK:                 {"ok", "", ""},
 		http.StatusUnauthorized:       {"unauthorized\n", "X-Auth-Signature", ""},
@@ -767,19 +771,20 @@ func ExampleNewVerifier() {
 	// Output: 401 X-Auth-Signature unauthorized
 }
 
-// signUnderLimit signs r, whose body holds size bytes, and reports false
-// when Sign refuses a body over 1 MiB as it must.
-func signUnderLimit(t *testing.T, s *Signer, r *http.Request, size int) bool {
+// signUnderLimit signs r, which has the body given, as the reference does, and reports
+// false when Sign refuses a body over 1 MiB as it must.
+func signUnderLimit(t *testing.T, r *http.Request, body []byte) bool {
 	t.Helper()
-	err := s.Sign(t.Context(), r)
-	if size > mib {
+	err := newTestSigner(t).Sign(t.Context(), r)
+	if len(body) > mib {
 		if !errors.Is(err, errBodyTooLarge) {
-			t.Fatalf("Sign of %d bytes = %v, want errBodyTooLarge", size, err)
+			t.Fatalf("Sign of %d bytes = %v, want errBodyTooLarge", len(body), err)
 		}
 		return false
 	}
-	if err != nil {
-		t.Fatalf("Sign = %v, want nil", err)
+	want := referenceSignature(r, body, strconv.Itoa(testUnix), r.Header.Get(HeaderNonce))
+	if got := r.Header.Get(HeaderSignature); err != nil || got != want {
+		t.Fatalf("Sign = %v and the signature %s, want nil and %s as the reference", err, got, want)
 	}
 	return true
 }
@@ -832,7 +837,7 @@ func FuzzVerifierVerify(f *testing.F) {
 				Method: method, Host: host, URL: &url.URL{Path: path, RawQuery: query},
 				Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(body)),
 			}
-			if !signUnderLimit(t, newTestSigner(t), r, len(body)) {
+			if !signUnderLimit(t, r, body) {
 				r.Header.Set(HeaderNonce, overLimitNonce)
 			}
 			resign(r, body, testUnix+int64(skew))
@@ -840,13 +845,15 @@ func FuzzVerifierVerify(f *testing.F) {
 			want := referenceVerify(time.Now(), r, body)
 			v := newTestVerifier(t)
 			got := v.Verify(t.Context(), r)
-			if (want == nil && got != nil) || (want != nil && !errors.Is(got, want)) {
+			if !errors.Is(got, want) {
 				t.Fatalf("Verify = %v, want %v as the reference", got, want)
 			}
-			if got == nil {
-				if err := v.Verify(t.Context(), r); !errors.Is(err, ErrNonceReplayed) {
-					t.Fatalf("second Verify = %v, want ErrNonceReplayed", err)
-				}
+			if again := v.Verify(t.Context(), r); got == nil && !errors.Is(again, ErrNonceReplayed) {
+				t.Fatalf("second Verify = %v, want ErrNonceReplayed", again)
+			}
+			left, err := io.ReadAll(r.Body)
+			if !errors.Is(got, ErrInvalidBody) && (err != nil || !bytes.Equal(left, body)) {
+				t.Fatalf("body after Verify = %q, %v, want %q", left, err, body)
 			}
 		})
 	})
@@ -869,8 +876,8 @@ func addVerifierSeeds(f *testing.F) {
 	f.Add(http.MethodPut, "h", "/p", "", bytes.Repeat([]byte("b"), mib+1),
 		int32(0), uint8(0), uint16(0), byte(0), "")
 	for field := range uint8(requestMutations) {
-		f.Add(http.MethodGet, "api.example", "/p", "q", []byte("b"), int32(seedSkew), field, uint16(seedPos),
-			byte(caseBit), "+1700000007")
+		f.Add(methods()[int(field)%len(methods())], "api.example", "/p", "q", []byte("b"), int32(seedSkew), field,
+			uint16(seedPos), byte(caseBit), "+1700000007")
 	}
 	for _, raw := range []string{
 		"01700000000", "-1", "9223372036854775808", strings.Repeat("A", 2*nonceSize), strings.Repeat("0", sigHexDigits),
@@ -958,25 +965,28 @@ func rewindable(r *http.Request, data []byte) func() {
 // reader and closer that restore them; a bodiless request takes none.
 const verifyBodyAllocs = 3
 
-// TestVerifierVerifyAllocs verifies signed requests with the MAC state from the
-// pool, with and without a body, the bodiless server request included.
+// TestVerifierVerifyAllocs verifies signed requests, with and without a body, the
+// bodiless server request and a forged one included, with the MAC state from the pool.
 func TestVerifierVerifyAllocs(t *testing.T) {
 	s, v := freshPair(t)
-	body := body4KiB()
+	body, forged := body4KiB(), signedRequest(t, s, http.MethodGet, testURL, "")
 	withBody := signedRequest(t, s, http.MethodPost, testURL, body)
+	forged.Method = http.MethodDelete
 	for _, tc := range []struct {
 		r      *http.Request
 		rewind func()
 		allocs float64
+		want   error
 	}{
-		{signedRequest(t, s, http.MethodGet, testURL, ""), func() {}, 0},
-		{bodilessServerRequest(t, s), func() {}, 0},
-		{withBody, rewindable(withBody, []byte(body)), verifyBodyAllocs},
+		{signedRequest(t, s, http.MethodGet, testURL, ""), func() {}, 0, nil},
+		{bodilessServerRequest(t, s), func() {}, 0, nil},
+		{forged, func() {}, 0, ErrInvalidSignature},
+		{withBody, rewindable(withBody, []byte(body)), verifyBodyAllocs, nil},
 	} {
 		assertAllocs(t, tc.allocs, func() {
 			tc.rewind()
-			if err := v.Verify(t.Context(), tc.r); err != nil {
-				t.Fatalf("Verify(%s request) = %v, want nil", tc.r.Method, err)
+			if err := v.Verify(t.Context(), tc.r); !errors.Is(err, tc.want) {
+				t.Fatalf("Verify(%s request) = %v, want %v", tc.r.Method, err, tc.want)
 			}
 		})
 	}

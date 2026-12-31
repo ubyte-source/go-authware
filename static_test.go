@@ -46,7 +46,7 @@ func TestStaticAuthenticatorAPIKey(t *testing.T) {
 		want   error
 		text   string
 	}{
-		{"header", http.Header{testKeyHeader: {testKey}}, nil, ""},
+		{"header", http.Header{testKeyHeader: {testKey}, headerAuthorization: {"Basic a", "Basic b"}}, nil, ""},
 		{"authorization", http.Header{headerAuthorization: {"ApiKey " + testKey}}, nil, ""},
 		{"absent", http.Header{}, ErrMissingCredentials, "no credentials"},
 		{"bearer scheme", http.Header{headerAuthorization: {"Bearer " + testKey}}, ErrMissingCredentials,
@@ -84,18 +84,25 @@ func TestStaticAuthenticatorAPIKey(t *testing.T) {
 	}
 }
 
-// TestStaticAuthenticatorRealm challenges in its realm with every refusal.
+// TestStaticAuthenticatorRealm challenges in its realm with every refusal, built once:
+// Bearer describes the credentials it refuses.
 func TestStaticAuthenticatorRealm(t *testing.T) {
 	const realm = testRealm + "="
+	const plain, described = `Bearer realm="` + realm + `"`, `, error="invalid_token", error_description=`
 	bearer, apiKey := newBearerAuthenticator(BearerConfig{}, realm), newAPIKeyAuthenticator(APIKeyConfig{}, realm)
-	for scheme, refusals := range map[string][]*authError{
-		"Bearer": {bearer.scheme.absent, bearer.scheme.malformed, bearer.invalid},
-		"ApiKey": {apiKey.scheme.absent, apiKey.scheme.malformed, apiKey.invalid, apiKey.repeated},
-	} {
-		for _, e := range refusals {
-			if want := scheme + ` realm="` + realm + `"`; !strings.HasPrefix(e.rendered, want) {
-				t.Errorf("challenge of %q = %q, want %s", e.msg, e.rendered, want)
-			}
+	want := map[*authError]string{
+		bearer.scheme.absent: plain, bearer.scheme.missing: plain,
+		bearer.scheme.malformed: plain + described + `"malformed Bearer credentials"`,
+		bearer.scheme.repeated:  plain + described + `"repeated Authorization header"`,
+		bearer.invalid:          plain + described + `"invalid bearer token"`,
+	}
+	s := apiKey.scheme
+	for _, e := range []*authError{s.absent, s.missing, s.malformed, s.repeated, apiKey.invalid, apiKey.repeated} {
+		want[e] = `ApiKey realm="` + realm + `"`
+	}
+	for e, text := range want {
+		if e.rendered != text {
+			t.Errorf("challenge of %q = %q, want %s", e.msg, e.rendered, text)
 		}
 	}
 }

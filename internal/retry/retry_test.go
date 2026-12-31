@@ -1,7 +1,7 @@
 package retry
 
 import (
-	"strings"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -47,16 +47,34 @@ func TestBackoffHold(t *testing.T) {
 	}
 }
 
-// TestBackoffKeepsTheMonotonicReading holds and claims a pause whose end keeps the
-// monotonic reading of the instant it comes from.
+// stepped returns now as read after a step of the wall clock, which leaves alone the
+// monotonic reading, the second word of a time.Time.
+func stepped(now time.Time, step time.Duration) time.Time {
+	words := func(t *time.Time) reflect.Value {
+		return reflect.NewAt(reflect.TypeFor[[2]int64](), reflect.ValueOf(t).UnsafePointer()).Elem()
+	}
+	set := now.Add(step)
+	words(&set).Index(1).Set(words(&now).Index(1))
+	return set
+}
+
+// TestBackoffKeepsTheMonotonicReading holds and claims a pause whose end stays where it
+// is when the wall clock steps back or ahead.
 func TestBackoffKeepsTheMonotonicReading(t *testing.T) {
 	t.Parallel()
-	var b Backoff
-	for name, start := range map[string]func(time.Time){"Hold": b.Hold, "Claim": b.Claim} {
-		b.Reset()
-		start(time.Now())
-		if end := b.until.Load().String(); !strings.Contains(end, " m=") {
-			t.Errorf("%s ends the pause at %s, want an instant with a monotonic reading", name, end)
+	now := time.Now()
+	for name, start := range map[string]func(*Backoff){
+		"Hold":  func(b *Backoff) { b.Hold(now.Add(pause)) },
+		"Claim": func(b *Backoff) { b.Claim(now) },
+	} {
+		var b Backoff
+		start(&b)
+		for _, step := range []time.Duration{-day, day} {
+			last, end := stepped(now.Add(pause-time.Nanosecond), step), stepped(now.Add(pause), step)
+			if !b.Waiting(last) || b.Ended(last) || b.Waiting(end) || !b.Ended(end) {
+				t.Errorf("after %s and a step of %v, the pause to %v waits at %v or is over later than %v", name, step,
+					now.Add(pause), last, end)
+			}
 		}
 	}
 }

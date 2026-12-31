@@ -132,14 +132,19 @@ func TestClientCredentialsTokenErrors(t *testing.T) {
 				"the grant", body, err)
 		}
 	}
-	for _, body := range []string{
-		`{"token_type":"Bearer"}`, `{"access_token":" at"}`,
-		`{"access_token":"at","token_type":"` + spacedScheme + `"}`, okToken + "{}",
+	const refused = "cred: client credentials: invalid token response"
+	for body, want := range map[string]string{
+		`{"token_type":"Bearer"}`:    refused + ": missing access_token",
+		`{"access_token":" s3cr3t"}`: refused + ": token value is empty or not a valid header value",
+		`{"access_token":"s3cr3t","token_type":"` + spacedScheme + `"}`: refused + `: token type "` + spacedScheme +
+			`" is not a valid scheme`,
+		`{"access_token":"s3cr3t","expires_in":-1}`: refused + ": expires_in is not a positive number",
+		okToken + "{}": refused,
 	} {
 		rec := newRecording(t, answer(http.StatusOK, body))
 		_, err := clientCredentialsFor(t, rec.srv.URL, nil).Token(t.Context())
-		if !errors.Is(err, ErrInvalidTokenResponse) || !strings.HasPrefix(err.Error(), "cred: client credentials: ") {
-			t.Errorf("%s: Token = %v, want ErrInvalidTokenResponse named after the grant", body, err)
+		if !errors.Is(err, ErrInvalidTokenResponse) || err.Error() != want {
+			t.Errorf("%s: Token = %v, want %s, without the token", body, err, want)
 		}
 	}
 }

@@ -6,28 +6,35 @@ import (
 	"time"
 )
 
+// TestDefaultTimeout bounds every source by its Timeout, 10s when that is zero, in a
+// copy of its HTTPClient that refuses redirects.
 func TestDefaultTimeout(t *testing.T) {
 	for timeout, want := range map[time.Duration]time.Duration{0: wantTimeout, customTimeout: customTimeout} {
-		for _, src := range timedSources(t, timeout) {
-			if c := sourceClient(t, src); c.Timeout != want || !guarded(c) {
-				t.Errorf("%T with Timeout %v: timeout %v, refusing redirects %t, want %v and true", src, timeout,
-					c.Timeout, guarded(c), want)
+		base := &http.Client{Timeout: time.Minute}
+		for _, src := range timedSources(t, base, timeout) {
+			if c := sourceClient(t, src); c.Timeout != want || !guarded(c) || base.Timeout != time.Minute {
+				t.Errorf("%T with Timeout %v: timeout %v, refusing redirects %t, HTTPClient left with %v; want %v, "+
+					"true and 1m", src, timeout, c.Timeout, guarded(c), base.Timeout, want)
 			}
 		}
 	}
 }
 
-// timedSources builds every token source that takes a Timeout with timeout.
-func timedSources(t *testing.T, timeout time.Duration) []TokenSource {
+// timedSources builds every token source that takes a Timeout with base and timeout.
+func timedSources(t *testing.T, base *http.Client, timeout time.Duration) []TokenSource {
 	t.Helper()
 	builds := []func() (TokenSource, error){
 		func() (TokenSource, error) {
 			return NewClientCredentials(&ClientCredentialsConfig{ClientConfig: ClientConfig{
-				TokenURL: idpEndpoint, ClientID: "c", Timeout: timeout,
+				HTTPClient: base, TokenURL: idpEndpoint, ClientID: "c", Timeout: timeout,
 			}})
 		},
-		func() (TokenSource, error) { return NewAzureMSI(&AzureMSIConfig{Resource: "r", Timeout: timeout}) },
-		func() (TokenSource, error) { return NewGCPMetadata(&GCPMetadataConfig{Timeout: timeout}) },
+		func() (TokenSource, error) {
+			return NewAzureMSI(&AzureMSIConfig{HTTPClient: base, Resource: "r", Timeout: timeout})
+		},
+		func() (TokenSource, error) {
+			return NewGCPMetadata(&GCPMetadataConfig{HTTPClient: base, Timeout: timeout})
+		},
 	}
 	sources := make([]TokenSource, 0, len(builds))
 	for _, build := range builds {

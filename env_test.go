@@ -84,6 +84,7 @@ func fullEnv() map[string]string {
 	return env
 }
 
+// TestConfigFromEnv reads every variable into its field, and infers no mode from them.
 func TestConfigFromEnv(t *testing.T) {
 	clearAuthEnv(t)
 	for k, v := range fullEnv() {
@@ -121,6 +122,11 @@ func TestConfigFromEnv(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("ConfigFromEnv = %+v, want %+v", got, want)
 	}
+	t.Setenv("AUTH_MODE", "")
+	want.Mode = ""
+	if got, err = ConfigFromEnv(""); err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("ConfigFromEnv without a mode = %+v, %v, want no mode inferred: %+v", got, err, want)
+	}
 }
 
 func TestConfigFromEnvEmpty(t *testing.T) {
@@ -156,10 +162,13 @@ func TestConfigFromEnvRejects(t *testing.T) {
 	}
 }
 
+// TestConfigFromEnvPrefix reads the variables that the prefix precedes, and none of the
+// others, though every one is set.
 func TestConfigFromEnvPrefix(t *testing.T) {
 	const prefix = oddText + "/"
-	clearAuthEnv(t)
-	t.Setenv("AUTH_MODE", "oauth")
+	for name, value := range fullEnv() {
+		t.Setenv(name, value)
+	}
 	t.Setenv(prefix+"AUTH_MODE", "bearer")
 	t.Setenv(prefix+"AUTH_BEARER_TOKEN", testLongSecret)
 	t.Setenv(prefix+"AUTH_OAUTH_CLOCK_SKEW", "soon")
@@ -170,11 +179,10 @@ func TestConfigFromEnvPrefix(t *testing.T) {
 	}
 	t.Setenv(prefix+"AUTH_OAUTH_CLOCK_SKEW", "")
 	cfg, err = ConfigFromEnv(prefix)
-	if err != nil {
-		t.Fatalf(wantEnvConfig, err)
-	}
-	if cfg.Mode != ModeBearer || cfg.Bearer.Token.Reveal() != testLongSecret {
-		t.Fatalf("prefixed config = %+v, want mode bearer with the prefixed token", cfg)
+	want := &Config{Mode: ModeBearer, Bearer: BearerConfig{Token: secret.New(testLongSecret)},
+		MTLS: MTLSConfig{AllowedSPKIPins: [][]byte{}}}
+	if err != nil || !reflect.DeepEqual(cfg, want) {
+		t.Fatalf("ConfigFromEnv = %+v, %v, want mode bearer with the prefixed token alone: %+v", cfg, err, want)
 	}
 }
 
@@ -188,26 +196,6 @@ func TestEnvNames(t *testing.T) {
 	}
 	if got := EnvNames(prefix); !slices.Equal(got, prefixed) {
 		t.Fatalf("EnvNames(%q) = %q, want %q", prefix, got, prefixed)
-	}
-}
-
-// TestEnvNamesRead sets each variable EnvNames lists alone and requires the
-// Config ConfigFromEnv reads to change.
-func TestEnvNamesRead(t *testing.T) {
-	clearAuthEnv(t)
-	blank, err := ConfigFromEnv("")
-	if err != nil {
-		t.Fatalf(wantEnvConfig, err)
-	}
-	values := fullEnv()
-	for _, name := range EnvNames("") {
-		clearAuthEnv(t)
-		t.Setenv(name, values[name])
-		if got, err := ConfigFromEnv(""); err != nil || reflect.DeepEqual(got, blank) ||
-			got.Mode != "" && name != "AUTH_MODE" {
-			t.Errorf("%s=%s: ConfigFromEnv = %+v, %v; want the variable read and no mode inferred", name, values[name],
-				got, err)
-		}
 	}
 }
 

@@ -21,10 +21,8 @@ import (
 )
 
 const (
-	keyDB      = "db"
-	valDB      = " line 1\nline 2\n"
-	valAlpha   = "alpha"
-	valDefault = "default"
+	keyDB = "db"
+	valDB = " line 1\nline 2\n"
 )
 
 // A tenant of the resolver test, the shift of the 1 MiB file limit, the key of a
@@ -57,7 +55,7 @@ func mustSecret(t *testing.T, p Provider, key string) string {
 
 func TestStatic(t *testing.T) {
 	t.Parallel()
-	src := map[string]string{keyDB: valDB, oddText + `"/`: oddText + "=", oddText + "=": oddText + "/"}
+	src := map[string]string{keyDB: valDB, oddText + `"/`: oddText + "=", oddText + "=": oddText + "/", "": " "}
 	p, stored := Static(src), maps.Clone(src)
 	src[keyDB] = "mutated"
 	for key, want := range stored {
@@ -146,8 +144,8 @@ func TestFileCleansPath(t *testing.T) {
 	}
 }
 
-// TestFileRefusesSpecialFiles refuses a directory, a device, a named pipe and a
-// socket; the open of a pipe without a writer blocks nothing.
+// TestFileRefusesSpecialFiles refuses a directory, which an empty path names too, a
+// device, a named pipe, whose open waits for no writer, and a socket.
 func TestFileRefusesSpecialFiles(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -161,9 +159,9 @@ func TestFileRefusesSpecialFiles(t *testing.T) {
 	for _, tc := range []struct {
 		path  string
 		cause error // the failure of the open, kept beside the refusal; nil when it opens
-	}{{dir, nil}, {os.DevNull, nil}, {fifo, nil}, {sock, syscall.ENXIO}} {
+	}{{"", nil}, {dir, nil}, {os.DevNull, nil}, {fifo, nil}, {sock, syscall.ENXIO}} {
 		p, err := File(tc.path)
-		want := `secret: invalid file "` + tc.path + `": not a regular file`
+		want := `secret: invalid file "` + filepath.Clean(tc.path) + `": not a regular file`
 		if tc.cause != nil {
 			want += ": open " + tc.path + ": " + tc.cause.Error()
 		}
@@ -322,6 +320,7 @@ func FuzzDecodeFile(f *testing.F) {
 		``, ` `, `null`, `42`, `"db"`, `["db"]`, `{"db":`, `{"db":"x`, `{"db":"x"`, `{"db":"x",`, `{"db":"x",}`,
 		`{"db":"x" "a":"y"}`, `{"db":"x"}{}`, `{"db":"x"}}`, `{"db":"x"} t`, `{"db":["x"]}`, `{"db":"\x"}`,
 		"{\"db\":\"\t\"}", "{\"\t\":\"x\"}", `{"db":"a","d\u0062":"b"}`, `{"db":true}`, "\ufeff{\"db\":\"x\"}",
+		"{\"db\":\"x\"}\u00a0", "{\"db\":\"x\"}\v",
 	} {
 		f.Add(s)
 	}
@@ -345,42 +344,35 @@ func checkDecodeFile(t *testing.T, data string) {
 	}
 }
 
-// TestMapResolver resolves the tenants of a copy of its map, all at once.
+// TestMapResolver picks from a copy of its map, which it leaves whole, the very
+// Provider of each tenant or else the fallback, all at once.
 func TestMapResolver(t *testing.T) {
 	t.Parallel()
-	src := map[string]Provider{
-		tenantA: Static(map[string]string{keyDB: valAlpha}),
-		oddText: Static(map[string]string{keyDB: "beta"}),
-		"":      Static(map[string]string{keyDB: "none"}),
-		"nil":   nil,
+	const fallback = envProvider("FALLBACK_")
+	src := map[string]Provider{tenantA: Env("A_"), oddText: Env("ODD_"), "": Env("NONE_"), "nil": nil}
+	want := maps.Clone(src)
+	resolver, strict := MapResolver(src, fallback), MapResolver(src, nil)
+	if !maps.Equal(src, want) {
+		t.Errorf("map after MapResolver = %v, want %v", src, want)
 	}
-	env := Env("SECRET_TEST_")
-	if r := MapResolver(src, env); r.For("zzz") != env || mustSecret(t, r.For(tenantA), keyDB) != valAlpha ||
-		MapResolver(nil, env).For("zzz") != env {
-		t.Errorf("For(zzz) = %v, want the fallback %v, and that alone for a tenant without a provider", r.For("zzz"),
-			env)
+	clear(src)
+	for _, tenant := range append(near(tenantA), "nil") {
+		want[tenant] = fallback
+		if v, err := strict.For(tenant).Secret(t.Context(), keyDB); !errors.Is(err, ErrNotFound) {
+			t.Errorf("For(%q) without a fallback = %q, %v, want ErrNotFound", tenant, v.Reveal(), err)
+		}
 	}
-	withFallback := MapResolver(src, Static(map[string]string{keyDB: valDefault}))
-	strict := MapResolver(src, nil)
-	delete(src, tenantA)
 	var wg sync.WaitGroup
-	for tenant, want := range map[string]string{
-		tenantA: valAlpha, oddText: "beta", "": "none", "zzz": valDefault, "nil": valDefault,
-	} {
+	for tenant, p := range want {
 		wg.Go(func() {
-			if v, err := withFallback.For(tenant).Secret(t.Context(), keyDB); err != nil || v.Reveal() != want {
-				t.Errorf("For(%q) = %q, %v, want %q", tenant, v.Reveal(), err, want)
+			if got := resolver.For(tenant); got != p {
+				t.Errorf("For(%q) = %v, want %v", tenant, got, p)
 			}
 		})
 	}
 	wg.Wait()
-	if got := mustSecret(t, strict.For(tenantA), keyDB); got != valAlpha {
-		t.Fatalf("strict For(a) = %q, want %q", got, valAlpha)
-	}
-	for _, tenant := range append(near(tenantA), "nil") {
-		if v, err := strict.For(tenant).Secret(t.Context(), keyDB); !errors.Is(err, ErrNotFound) {
-			t.Errorf("strict For(%q) = %q, %v, want ErrNotFound", tenant, v.Reveal(), err)
-		}
+	if got := MapResolver(nil, fallback).For(tenantA); got != fallback {
+		t.Errorf("For(%q) of no map = %v, want %v", tenantA, got, fallback)
 	}
 }
 
@@ -398,7 +390,7 @@ func ExampleStatic() {
 
 func ExampleMapResolver() {
 	ctx, name := context.Background(), keyPassword
-	alphaSecrets, defaults := map[string]string{name: valAlpha}, map[string]string{name: "default"}
+	alphaSecrets, defaults := map[string]string{name: "alpha"}, map[string]string{name: "default"}
 	r := MapResolver(map[string]Provider{
 		"alpha": Static(alphaSecrets),
 		"beta":  Env("BETA_"),

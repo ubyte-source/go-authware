@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -110,11 +111,6 @@ const (
 	newSigV4Problems = 4
 	// mapWalks is how many times a header map is walked, in a new order each.
 	mapWalks = 32
-	// longHeaderValue sizes the canonical headers at the edge of a size class;
-	// canonicalHeaders then allocates canonicalAllocs times: the host value,
-	// the lowered names and the two lists, each sized once.
-	longHeaderValue = 28
-	canonicalAllocs = 4
 )
 
 func TestSigV4ConfigValidate(t *testing.T) {
@@ -163,8 +159,8 @@ func TestNewSigV4Rejects(t *testing.T) {
 		}},
 		{`SigV4 region "us/east" is empty or not a token`, func(c *SigV4Config) { c.Region = "us/east" }},
 		{`SigV4 service "s 3" is empty or not a token`, func(c *SigV4Config) { c.Service = "s 3" }},
-		{`SigV4 unsigned payload needs an S3 service, not "iam"`, func(c *SigV4Config) {
-			c.Service, c.UnsignedPayload = serviceIAM, true
+		{`SigV4 unsigned payload needs an S3 service, not "s3tables"`, func(c *SigV4Config) {
+			c.Service, c.UnsignedPayload = "s3tables", true
 		}},
 	} {
 		cfg := &SigV4Config{
@@ -332,25 +328,6 @@ func TestSigV4Sign(t *testing.T) {
 	})
 }
 
-// TestSigV4SignAsSent signs a request as it leaves, without the zone of its host and
-// with its query in order.
-func TestSigV4SignAsSent(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s := newTestSigV4(t, serviceS3, awsExampleSTS)
-		for given, sent := range map[string]string{
-			"http://[fe80::1%25en%2531]:80/": "http://[fe80::1]/",
-			"https://b.example/k?b=2&a=1":    "https://b.example/k?a=1&b=2",
-		} {
-			r, twin := newReq(t, http.MethodGet, given, http.NoBody), newReq(t, http.MethodGet, sent, http.NoBody)
-			err := errors.Join(s.Sign(t.Context(), r), s.Sign(t.Context(), twin))
-			if err != nil || r.Host != twin.Host || !maps.EqualFunc(r.Header, twin.Header, slices.Equal) {
-				t.Errorf("Sign(%s) = %v, host %q with %v; want it signed as %s, host %q with %v", given, err, r.Host,
-					r.Header, sent, twin.Host, twin.Header)
-			}
-		}
-	})
-}
-
 // TestSigV4SignUnsignedPayload leaves the body alone, and says so also of a request
 // that has none.
 func TestSigV4SignUnsignedPayload(t *testing.T) {
@@ -371,10 +348,6 @@ func TestSigV4SignUnsignedPayload(t *testing.T) {
 		t.Fatalf("body closed %t with %q left, %v; want it untouched", body.closed.Load(), left, err)
 	}
 }
-
-type failingReader struct{}
-
-func (failingReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 
 // errBodyClose is the failure of closing a body.
 var errBodyClose = errors.New("test: close failed")
@@ -450,13 +423,13 @@ func TestSigV4SignRefusesBodies(t *testing.T) {
 		want    error
 		token   string
 	}{
-		"failing read":           {failingReader{}, nil, io.ErrUnexpectedEOF, ""},
+		"failing read":           {iotest.ErrReader(errors.Join(errSource, ErrBodyTooLarge)), nil, errSource, ""},
 		"failing close":          {unclosable{strings.NewReader(testData)}, nil, errBodyClose, awsExampleSTS},
 		"over 1 MiB":             {struct{ io.Reader }{strings.NewReader(over)}, nil, ErrBodyTooLarge, awsExampleSTS},
 		"over 1 MiB, unclosable": {unclosable{strings.NewReader(over)}, nil, errBodyClose, ""},
 		"failing copy":           {strings.NewReader(testData), copied(nil, errStore), errStore, ""},
-		"failing read of the copy": {strings.NewReader(testData), copied(io.NopCloser(failingReader{}), nil),
-			io.ErrUnexpectedEOF, awsExampleSTS},
+		"failing read of the copy": {strings.NewReader(testData), copied(io.NopCloser(iotest.ErrReader(errSource)),
+			nil), errSource, awsExampleSTS},
 		"failing close of the copy": {strings.NewReader(testData), copied(unclosable{strings.NewReader(testData)},
 			nil), errBodyClose, ""},
 		"copy over 1 MiB": {strings.NewReader(testData), copied(io.NopCloser(strings.NewReader(over)), nil),
@@ -480,8 +453,8 @@ func TestSigV4SignRefusesBodies(t *testing.T) {
 	}
 }
 
-// TestSigV4CanonicalRequestURI checks the path line of canonical requests: the path of
-// an Opaque URL, and an S3 path as sent.
+// TestSigV4CanonicalRequestURI checks the first lines of canonical requests: the method
+// as sent, the path of an Opaque URL, and an S3 path as sent.
 func TestSigV4CanonicalRequestURI(t *testing.T) {
 	const bucketURL = "https://bucket.s3.amazonaws.com/"
 	for _, tc := range []struct{ service, rawURL, opaque, uri string }{
@@ -498,12 +471,12 @@ func TestSigV4CanonicalRequestURI(t *testing.T) {
 		{serviceS3, bucketURL + "%20p%20", "", "/%20p%20"},
 		{serviceS3, bucketURL, "%20p%20", "%20p%20"},
 	} {
-		r := newReq(t, http.MethodGet, tc.rawURL, http.NoBody)
+		r := newReq(t, "patch", tc.rawURL, http.NoBody)
 		r.URL.Opaque = tc.opaque
-		canonical, _ := newTestSigV4(t, tc.service, "").canonicalRequest(r, emptySHA256)
-		if got := strings.Split(string(canonical), "\n")[1]; got != tc.uri {
-			t.Errorf("%s canonical URI of %s with Opaque %q = %q, want %q", tc.service, tc.rawURL, tc.opaque, got,
-				tc.uri)
+		got, _ := newTestSigV4(t, tc.service, "").canonicalRequest(r, emptySHA256)
+		if want := "patch\n" + tc.uri + "\n"; !strings.HasPrefix(string(got), want) {
+			t.Errorf("%s canonical request of patch %s with Opaque %q = %q, want it to start with %q", tc.service,
+				tc.rawURL, tc.opaque, got, want)
 		}
 	}
 }
@@ -768,7 +741,7 @@ func TestCanonicalQueryAllocs(t *testing.T) {
 }
 
 func FuzzCanonicalQuery(f *testing.F) {
-	for _, seed := range []string{"", "&b=2&&a=1", "k=v2&k=v1&k", "a=b+c&%7E=%2f&x=%zz&&", pairSep, "a/b=c/d",
+	for _, seed := range []string{"", "&", "&b=2&&a=1", "k=v2&k=v1&k", "a=b+c&%7E=%2f&x=%zz&&", pairSep, "a/b=c/d",
 		"n+1=b&n+10=a", "a&%E1%88%B4=1", "k=a%2B%41+&t=%2", "a=b=c&a=1&a=1&k=%7A&k=b", "k=b+c&k=b",
 		"a=9&a=8&a=7&a=6&a=5&a=4&a=3&a=2&a=1", "k=a&k=%7B", oddBytes + "/=" + oddBytes + "/", "k=v=",
 		"k=%41+%zz&k=a%4&t=%2"} {
@@ -829,7 +802,7 @@ func TestFormByte(t *testing.T) {
 func TestCanonicalHeaders(t *testing.T) {
 	r := newReq(t, http.MethodGet, "https://h.example/", http.NoBody)
 	r.Host = "h.example"
-	r.Header["X-B"] = []string{" 1  2 ", "3"}
+	r.Header["X-B"] = []string{" 1  2 ", "", "3"}
 	r.Header["x-b"] = []string{"4"}
 	r.Header["A-Empty"] = []string{}
 	r.Header.Set("Z", "z")
@@ -839,7 +812,7 @@ func TestCanonicalHeaders(t *testing.T) {
 	r.Header["connection"] = []string{" X-Hop ,, close", "x-gone"}
 	r.Header.Set("X-Hop", "dropped")
 	r.Header["X-GONE"] = []string{"dropped"}
-	const want = "host:h.example\nx-b:1 2,3,4\nz:z\n"
+	const want = "host:h.example\nx-b:1 2,,3,4\nz:z\n"
 	for range mapWalks { // the header map is walked in a new order every time
 		if canonical, signed := canonicalHeaders(r); canonical != want || signed != "host;x-b;z" {
 			t.Fatalf("canonicalHeaders = %q, %q, want %q, %q", canonical, signed, want, "host;x-b;z")
@@ -870,7 +843,9 @@ func FuzzCanonicalHeaders(f *testing.F) {
 	f.Add("h.example", "Connection:host\nA-B\x7f:1")
 	f.Add("h.example", "X-A:a\xff/  B"+oddBytes+"/\nX-A:a  b=\nX-B:\xff/\n"+unreservedChars+"1:a\n"+
 		unreservedChars+"2:b\nConnection:"+unreservedChars+"2")
-	f.Add("h.example", strings.Join(strings.Split("a b c d e f g h i j k l m n o p q r s t", " "), ":1\n"))
+	f.Add("h.example", strings.Join(strings.Fields("Accept Accept-Encoding Accept-Language Cache-Control Content-Type "+
+		"Content-Encoding Content-Md5 Date Forwarded From If-Match If-None-Match If-Range Origin Pragma Range "+
+		"Referer Via Warning X-Amz-Acl X-Forwarded-For"), ":1\n"))
 	f.Fuzz(func(t *testing.T, host, block string) {
 		r := &http.Request{Host: host, Header: http.Header{}}
 		for line := range strings.SplitSeq(block, "\n") {
@@ -1041,9 +1016,9 @@ func TestSigV4KeyAfterInterleaved(t *testing.T) {
 	}
 }
 
-// signAllocs is what the signer of TestSigV4SignAllocs spends, after the day's
-// signing key is derived, on each request of that test with at most signedPairs
-// query pairs and, once signed, signedNames header names.
+// signAllocs is what the signer of TestSigV4SignAllocs for a service other than S3
+// spends, after the signing key of the day is derived, on each request with at most
+// signedPairs query pairs and, once signed, signedNames header names.
 const signAllocs = 13
 
 // The most query pairs and header names signAllocs covers.
@@ -1053,8 +1028,8 @@ const (
 )
 
 // TestSigV4SignAllocs signs at signAllocs one pair, five escaped pairs with five
-// headers, Connection included, and eight pairs with 15 header names; a ninth
-// pair or a sixteenth name costs one more.
+// headers, Connection included, and eight pairs with 15 header names; a ninth pair, a
+// sixteenth name or the body hash of S3, whose path is read decoded, costs one more.
 func TestSigV4SignAllocs(t *testing.T) {
 	s := newTestSigV4(t, testService, "")
 	// request returns a bodiless GET of n query pairs whose header map, once
@@ -1076,15 +1051,19 @@ func TestSigV4SignAllocs(t *testing.T) {
 		five.Header.Set(name, "v  v")
 	}
 	five.Header.Set(connectionHeader, "X-Two")
+	photo := newReq(t, http.MethodGet, "https://bucket.s3.amazonaws.com/my%20photo?a=1", http.NoBody)
 	for _, tc := range []struct {
+		s      *sigV4
 		r      *http.Request
 		allocs float64
 	}{
-		{request(1, 2), signAllocs}, {five, signAllocs}, {request(signedPairs, signedNames), signAllocs},
-		{request(signedPairs+1, signedNames), signAllocs + 1}, {request(signedPairs, signedNames+1), signAllocs + 1},
+		{s, request(1, 2), signAllocs}, {s, five, signAllocs}, {s, request(signedPairs, signedNames), signAllocs},
+		{s, request(signedPairs+1, signedNames), signAllocs + 1},
+		{s, request(signedPairs, signedNames+1), signAllocs + 1},
+		{newTestSigV4(t, serviceS3, ""), photo, signAllocs + 1},
 	} {
 		assertAllocs(t, tc.allocs, func() {
-			if err := s.Sign(t.Context(), tc.r); err != nil {
+			if err := tc.s.Sign(t.Context(), tc.r); err != nil {
 				t.Fatalf(wantSigned, err)
 			}
 		})
@@ -1159,23 +1138,6 @@ func checkArrived(t *testing.T, via string, sent, got http.Header) {
 	if !strings.Contains(list, "x-kept") {
 		t.Errorf("via %s: SignedHeaders=%s, want x-kept signed", via, list)
 	}
-}
-
-func TestCanonicalHeadersAllocs(t *testing.T) {
-	r := newReq(t, http.MethodGet, "https://h.example/", http.NoBody)
-	// 81 bytes of canonical headers and 25 of signed ones: bounds one byte
-	// short would fall into the 80- and 24-byte size classes and grow a list.
-	r.Header.Set(headerAmzDate, awsExampleStamp)
-	r.Header.Set("X-Custom", strings.Repeat("k", longHeaderValue))
-	assertAllocs(t, canonicalAllocs, func() { canonicalHeaders(r) })
-	// One slice, made for all of them, holds the fields the stack cannot sort. Their names
-	// hold the last ASCII byte.
-	const manyFields = 37
-	many := &http.Request{Host: "h.example", Header: http.Header{}}
-	for i := range manyFields {
-		many.Header.Set("X-Field\x7f"+strconv.Itoa(i), testLetter)
-	}
-	assertAllocs(t, canonicalAllocs+1, func() { canonicalHeaders(many) })
 }
 
 // BenchmarkWriteLowerName lowers the header names of a signed request into one

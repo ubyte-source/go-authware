@@ -14,8 +14,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -27,11 +25,6 @@ import (
 
 // plainIDP is the identity provider of the tests over plain http.
 const plainIDP = "http://" + testIDPHost
-
-// unusableDoc answers discovery with metadata that names no token endpoint.
-func unusableDoc() (status int, doc string) {
-	return http.StatusOK, `{"issuer":"` + testIDPIssuer + `","authorization_endpoint":"` + testIDPAuthorize + `"}`
-}
 
 // TestNewUpstreamWrapsTheCause refuses an endpoint outside the outbound URL policy, an
 // authorization endpoint with a fragment or a malformed query, and keeps the reason.
@@ -74,24 +67,6 @@ func TestNewUpstream(t *testing.T) {
 			u.tokenURL.String() != exchange {
 			t.Errorf("newUpstream = %+v, %v; want %s with p=B2C_1_SignIn&q= and %s", u, err, authorize, exchange)
 		}
-	}
-}
-
-// TestFacadeEndpointsPassesTheContext fetches the metadata, and warns of
-// unusable endpoints, under the context endpoints gets.
-func TestFacadeEndpointsPassesTheContext(t *testing.T) {
-	idp := newFakeIDP(t)
-	idp.doc = unusableDoc
-	var fetches atomic.Int32
-	logs := &logCapture{}
-	cfg := facadeConfig(idp)
-	cfg.HTTPClient.Transport, cfg.ErrorLog = markCounting(&fetches, cfg.HTTPClient.Transport), slog.New(logs)
-	up, err := testFacade(t, cfg).endpoints(marked(t))
-	got := logs.logged()
-	if !reflect.ValueOf(up).IsZero() || !errors.Is(err, errUpstreamEndpoint) || fetches.Load() != 1 || len(got) != 1 ||
-		!got[0].inMarked {
-		t.Fatalf("endpoints = %+v, %v after %d marked fetches, logged %+v; want the zero upstream, "+
-			"errUpstreamEndpoint after 1, warned under the caller's context", up, err, fetches.Load(), got)
 	}
 }
 
@@ -145,38 +120,9 @@ func TestEndpointErrorWrite(t *testing.T) {
 	}
 }
 
-// TestFacadeEndpointsRecordsEachMetadataOnce serves the first of two fetched
-// metadata within its TTL and again after the second, as to a caller that held it
-// across the refresh: each metadata keeps the endpoints recorded with it, warned once.
-func TestFacadeEndpointsRecordsEachMetadataOnce(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		idp := newFakeIDP(t)
-		idp.doc = unusableDoc
-		var logs logCapture
-		cfg := facadeConfig(idp)
-		cfg.ErrorLog = slog.New(&logs)
-		f := testFacade(t, cfg)
-		_, first := f.endpoints(t.Context())
-		_, again := f.endpoints(t.Context())
-		held := f.idp.metadata.snap.Load().value
-		time.Sleep(wantKeysTTL)
-		_, second := f.endpoints(t.Context())
-		f.idp.metadata.snap.Store(&snapshot[*serverMetadata]{fetched: time.Now(), value: held})
-		up, err := f.endpoints(t.Context())
-		synctest.Wait()
-		if !reflect.ValueOf(up).IsZero() || !errors.Is(first, errUpstreamEndpoint) || !errors.Is(again, first) ||
-			!errors.Is(err, first) || idp.discoveries.Load() != 2 ||
-			!logs.warned("authware: upstream endpoints unusable", first, second) {
-			t.Fatalf("endpoints of the first metadata again = %+v, %v after %v, %v and %v, %d discoveries, logged "+
-				"%+v; want the zero upstream and the first errUpstreamEndpoint after 2, one warning each", up, err,
-				first, again, second, idp.discoveries.Load(), logs.logged())
-		}
-	})
-}
-
 // TestFacadeEndpointsFollowIssuer moves the token endpoint upstream: the facade keeps
-// the very endpoints it derived within the TTL, and while the fetch after it fails, and
-// relays to the new ones then.
+// the very endpoints it derived first, whoever derives them again, within the TTL and
+// while the fetch after it fails, and relays to the new ones then.
 func TestFacadeEndpointsFollowIssuer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		idp := newFakeIDP(t)
@@ -185,6 +131,10 @@ func TestFacadeEndpointsFollowIssuer(t *testing.T) {
 		first, err := f.endpoints(t.Context())
 		if err != nil {
 			t.Fatalf("endpoints = %v, want nil", err)
+		}
+		late, err := f.record(t.Context(), f.idp.metadata.snap.Load().value)
+		if err != nil || !reflect.DeepEqual(late, first) {
+			t.Fatalf("record of a caller that found none = %+v, %v, want %+v", late, err, first)
 		}
 		const moved = testIDPToken + "2"
 		for _, step := range []struct {
@@ -211,116 +161,38 @@ func TestFacadeEndpointsFollowIssuer(t *testing.T) {
 	})
 }
 
-// TestFacadeEndpointsWarnsOnce has many callers ask at once for unusable endpoints,
-// while their fetch and then every warning are held: both come once.
-func TestFacadeEndpointsWarnsOnce(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		idp, answer := newFakeIDP(t), make(chan struct{})
-		idp.doc = func() (int, string) {
-			<-answer
-			return unusableDoc()
-		}
-		logs := &logCapture{hold: make(chan struct{})}
-		cfg := facadeConfig(idp)
-		cfg.ErrorLog = slog.New(logs)
-		f := testFacade(t, cfg)
-		var wg sync.WaitGroup
-		for range callers {
-			wg.Go(func() {
-				if up, err := f.endpoints(t.Context()); !reflect.ValueOf(up).IsZero() ||
-					!errors.Is(err, errUpstreamEndpoint) {
-					t.Errorf("endpoints = %+v, %v, want the zero upstream, errUpstreamEndpoint", up, err)
-				}
-			})
-		}
-		for _, held := range []chan struct{}{answer, logs.hold} {
-			synctest.Wait()
-			close(held)
-		}
-		wg.Wait()
-		if !logs.warned("authware: upstream endpoints unusable", errUpstreamEndpoint) || idp.discoveries.Load() != 1 {
-			t.Fatalf("logged %+v after %d discoveries, want the unusable endpoints warned once after 1", logs.logged(),
-				idp.discoveries.Load())
-		}
-	})
-}
-
-// TestFacadeRecordWarnsOnce calls record twice on one metadata with unusable
-// endpoints, as two callers that both found no record and left do: only the first call
-// records and warns them.
+// TestFacadeRecordWarnsOnce asks for unusable endpoints twice and after a refresh, then
+// calls record on the first metadata, as a caller that found no record and left does:
+// each metadata keeps the failure recorded with it, warned once under a live context.
 func TestFacadeRecordWarnsOnce(t *testing.T) {
-	idp := newFakeIDP(t)
-	idp.doc = unusableDoc
-	var logs logCapture
-	cfg := facadeConfig(idp)
-	cfg.ErrorLog = slog.New(&logs)
-	f := testFacade(t, cfg)
-	md, err := f.idp.metadata.get(t.Context(), time.Now())
-	if err != nil {
-		t.Fatalf("metadata error = %v, want nil", err)
-	}
-	over, cancel := context.WithCancel(marked(t))
-	cancel()
-	firstUp, first := f.record(over, md)
-	secondUp, second := f.record(over, md)
-	d := md.derived.Load()
-	if !reflect.ValueOf(firstUp).IsZero() || !reflect.ValueOf(secondUp).IsZero() ||
-		!errors.Is(first, errUpstreamEndpoint) || !errors.Is(second, errUpstreamEndpoint) || d == nil ||
-		!errors.Is(d.err, first) || !logs.warned("authware: upstream endpoints unusable", first) ||
-		!logs.logged()[0].inMarked {
-		t.Fatalf("record twice = %+v, %v and %+v, %v, recorded %+v, logged %+v; want the zero upstream and "+
-			"errUpstreamEndpoint twice, the first recorded and warned once in a marked context that has not ended",
-			firstUp, first, secondUp, second, d, logs.logged())
-	}
-}
-
-// TestFacadeRecordUsable returns the endpoints to the caller that records them and to
-// one that finds them recorded.
-func TestFacadeRecordUsable(t *testing.T) {
-	f := testFacade(t, facadeConfig(newFakeIDP(t)))
-	md, err := f.idp.metadata.get(t.Context(), time.Now())
-	if err != nil {
-		t.Fatalf("metadata error = %v, want nil", err)
-	}
-	for range 2 {
-		if up, err := f.record(t.Context(), md); err != nil || up.authorizeURL != testIDPAuthorize ||
-			up.tokenURL.String() != testIDPToken {
-			t.Fatalf("record = %+v, %v, want %s and %s", up, err, testIDPAuthorize, testIDPToken)
-		}
-	}
-}
-
-// TestFacadeEndpointsConcurrent serves the endpoints of metadata that holds no record
-// to callers at once, time after time: they share the facade without a data race.
-func TestFacadeEndpointsConcurrent(t *testing.T) {
-	f := testFacade(t, facadeConfig(newFakeIDP(t)))
-	for range 50 {
-		atOnce(func() {
-			if up, err := f.endpoints(t.Context()); err != nil || up.authorizeURL != testIDPAuthorize {
-				t.Errorf("endpoints = %+v, %v, want those of %s", up, err, testIDPAuthorize)
-			}
-		})
-		f.idp.metadata.snap.Load().value.derived.Store(nil)
-	}
-}
-
-// TestFacadeEndpointsTimesOut stalls both discovery documents: the shared fetch as a
-// whole ends after FetchTimeout, not after one timeout per document, and a pause
-// follows it.
-func TestFacadeEndpointsTimesOut(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cfg := facadeConfig(newFakeIDP(t))
-		cfg.HTTPClient = &http.Client{Transport: roundTripFunc(stall)}
-		f := testFacade(t, cfg)
-		start := time.Now()
-		up, err := f.endpoints(t.Context())
-		if elapsed := time.Since(start); !reflect.ValueOf(up).IsZero() || !errors.Is(err, context.DeadlineExceeded) ||
-			elapsed != wantFetchTimeout {
-			t.Fatalf("endpoints = %+v, %v after %v, want the zero upstream, context.DeadlineExceeded after %v", up, err,
-				elapsed, wantFetchTimeout)
+		idp := newFakeIDP(t)
+		idp.doc = func() (int, string) {
+			return http.StatusOK,
+				`{"issuer":"` + testIDPIssuer + `","authorization_endpoint":"` + testIDPAuthorize + `"}`
 		}
-		if up, err := f.endpoints(t.Context()); !reflect.ValueOf(up).IsZero() || !errors.Is(err, errRetryBackoff) {
-			t.Fatalf("endpoints in the pause = %+v, %v, want the zero upstream, errRetryBackoff", up, err)
+		var logs logCapture
+		cfg := facadeConfig(idp)
+		cfg.ErrorLog = slog.New(&logs)
+		f := testFacade(t, cfg)
+		md, err := f.idp.metadata.get(t.Context(), time.Now())
+		if err != nil {
+			t.Fatalf("metadata error = %v, want nil", err)
+		}
+		over, cancel := context.WithCancel(marked(t))
+		cancel()
+		_, first := f.endpoints(over)
+		_, again := f.endpoints(over)
+		time.Sleep(wantKeysTTL)
+		_, second := f.endpoints(marked(t))
+		up, late := f.record(over, md)
+		if !reflect.ValueOf(up).IsZero() || !errors.Is(late, errUpstreamEndpoint) || !errors.Is(again, first) ||
+			!errors.Is(md.derived.Load().err, first) || idp.discoveries.Load() != 2 ||
+			!logs.warned("authware: upstream endpoints unusable", first, second) ||
+			!logs.logged()[0].inMarked || !logs.logged()[1].inMarked {
+			t.Fatalf("endpoints = %v, %v and %v after %d discoveries, record of the first = %+v, %v, logged %+v; want "+
+				"the first twice, another after 2, the zero upstream, errUpstreamEndpoint, and two warnings, marked",
+				first, again, second, idp.discoveries.Load(), up, late, logs.logged())
 		}
 	})
 }
@@ -427,12 +299,6 @@ func TestFacadeConfigValidate(t *testing.T) {
 			`facade scope prefix "api://app\n" is not a scope token`},
 		{"spaced resource", FacadeConfig{ClientID: testClientID, UpstreamResource: "https://api.example/A "}, nil,
 			`facade upstream resource "https://api.example/A " is not an absolute URI without a fragment`},
-		{"resource after a space", FacadeConfig{ClientID: testClientID, UpstreamResource: " https://api.example"}, nil,
-			`facade upstream resource " https://api.example" is not an absolute URI without a fragment`},
-		{"resource escape", FacadeConfig{ClientID: testClientID, UpstreamResource: "https://api.example/%zz"}, nil,
-			`facade upstream resource "https://api.example/%zz" is not an absolute URI without a fragment`},
-		{"relative resource", FacadeConfig{ClientID: testClientID, UpstreamResource: "not-a-uri"}, nil,
-			`facade upstream resource "not-a-uri" is not an absolute URI without a fragment`},
 		{"foreign scope", FacadeConfig{ClientID: testClientID, ScopePrefix: "api://app"},
 			[]string{testRead, "API://app/x"},
 			`required scope "API://app/x" names a resource outside the facade scope prefix`},

@@ -1,6 +1,7 @@
 package cred
 
 import (
+	"crypto/rand"
 	"errors"
 	"log/slog"
 	"math"
@@ -105,37 +106,6 @@ func TestSessionsTokenLog(t *testing.T) {
 	})
 }
 
-// TestSessionsTokenShared opens one session for the concurrent requests of a tenant,
-// and lets the requests of an open one pass while another tenant logs in.
-func TestSessionsTokenShared(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		srv := &loginServer{}
-		s := loginSigner(t, loginConfig(slowly(srv, time.Second)))
-		if _, err := sessionOf(t, s, "alpha"); err != nil {
-			t.Fatalf("session of alpha = %v, want nil", err)
-		}
-		start := time.Now()
-		const callers = 16
-		var wg sync.WaitGroup
-		for range callers {
-			wg.Go(func() {
-				if got, err := sessionOf(t, s, "beta"); err != nil || got != "sid=beta-2" {
-					t.Errorf("session of beta = %q, %v, want sid=beta-2", got, err)
-				}
-			})
-		}
-		synctest.Wait()
-		if got, err := sessionOf(t, s, "alpha"); err != nil || got != "sid=alpha-1" || time.Since(start) != 0 {
-			t.Fatalf("session of alpha during the login of beta = %q, %v after %v, want sid=alpha-1 at once", got, err,
-				time.Since(start))
-		}
-		wg.Wait()
-		if got := srv.seen(); got != "alpha beta" {
-			t.Fatalf("logins = %q, want one for each tenant", got)
-		}
-	})
-}
-
 // TestSessionsTokenRefusedTenant logs in again to a tenant that the server refuses
 // alone after the documented waits and not before, and starts over once it has opened.
 func TestSessionsTokenRefusedTenant(t *testing.T) {
@@ -188,15 +158,18 @@ func TestSessionsTokenStrays(t *testing.T) {
 }
 
 // TestSessionsTokenQueued gives up a login that waits for its turn longer than one may
-// last, without a wait of its tenant after it, and bounds the whole flight.
+// last, without a wait of its tenant after it, and bounds the whole flight. An open
+// session serves at once all the while.
 func TestSessionsTokenQueued(t *testing.T) {
 	for timeout, want := range map[time.Duration]time.Duration{0: wantTimeout, customTimeout: customTimeout} {
 		synctest.Test(t, func(t *testing.T) {
 			cfg := loginConfig(&loginServer{})
 			cfg.Timeout = timeout
 			src := mustSessions(t, cfg)
+			mustOpen(t, src, "beta")
 			src.account.turn <- struct{}{}
 			start := time.Now()
+			mustOpen(t, src, "beta")
 			if _, err := tenantToken(t, src, "alpha"); !errors.Is(err, ErrTooManyLogins) || time.Since(start) != want {
 				t.Fatalf("token of alpha behind a login that hangs = %v after %v, want ErrTooManyLogins after %v", err,
 					time.Since(start), want)
@@ -212,24 +185,25 @@ func TestSessionsTokenQueued(t *testing.T) {
 }
 
 // TestSessionsTokenOneAtATime starts the login of a tenant once another's has ended,
-// and with it the login that tells whether the server refuses that tenant alone.
+// and with it the login that tells whether the server refuses that tenant alone. One
+// that queued before the refusals of two others waits after them all the same.
 func TestSessionsTokenOneAtATime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		refusing := &loginServer{status: failingOnly(http.StatusUnauthorized, "typo")}
+		refusing := &loginServer{status: answering(http.StatusUnauthorized)}
 		src := mustSessions(t, loginConfig(slowly(refusing, time.Second)))
 		start := time.Now()
 		var wg sync.WaitGroup
-		for _, tenant := range []string{"typo", "alpha"} {
+		for _, tenant := range []string{"alpha", "beta", "gamma"} {
 			wg.Go(func() {
-				if _, err := tenantToken(t, src, tenant); errors.Is(err, ErrInvalidTenant) != (tenant == "typo") {
-					t.Errorf("token of %s = %v, want typo alone refused", tenant, err)
+				if _, err := tenantToken(t, src, tenant); outcome(err) != "401" {
+					t.Errorf("token of %s = %v, want the 401", tenant, err)
 				}
 			})
 			synctest.Wait()
 		}
 		wg.Wait()
-		if took := time.Since(start); refusing.seen() != "typo - alpha" || took != 3*time.Second {
-			t.Fatalf("logins %q of one second each took %v, want typo, its check and alpha within 3s", refusing.seen(),
+		if took := time.Since(start); refusing.seen() != "alpha - beta" || took != 3*time.Second {
+			t.Fatalf("logins %q of one second each took %v, want alpha, its check and beta within 3s", refusing.seen(),
 				took)
 		}
 	})
@@ -318,21 +292,16 @@ func TestSessionsInvalidate(t *testing.T) {
 	if again := mustOpen(t, src, "kept"); again != kept {
 		t.Fatalf("token of kept after those of others were rejected = %p, want %p", again, kept)
 	}
-	atOnce(func() { src.source("kept") })
-}
-
-// TestSessionsInvalidateConcurrent seats a tenant once two Invalidate calls have gone
-// through the seats: only the lock of these orders the three for the race detector, as
-// a sleep does not.
-func TestSessionsInvalidateConcurrent(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		src := mustSessions(t, loginConfig(&loginServer{}))
-		alpha := mustOpen(t, src, "alpha")
-		go src.Invalidate(alpha)
-		time.Sleep(time.Nanosecond)
-		go src.Invalidate(alpha)
-		time.Sleep(time.Nanosecond)
-		mustOpen(t, src, "beta")
+	// Only the lock of the seats orders these calls for the race detector.
+	atOnce(func() {
+		for range racers {
+			src.source("kept")
+		}
+		src.source(rand.Text())
+	})
+	atOnce(func() {
+		src.source(rand.Text())
+		src.Invalidate(kept)
 	})
 }
 

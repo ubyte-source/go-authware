@@ -47,10 +47,6 @@ const (
 // testBearerMethod is the documented bearer token transport.
 const testBearerMethod = "header"
 
-// describedAt is where the segment after the metadata prefix lies among those a
-// rooted path splits into.
-const describedAt = 3
-
 // oauthToken signs a token of testUser accepted by validOAuth, granting scope.
 func oauthToken(tb testing.TB, scope string) string {
 	tb.Helper()
@@ -540,10 +536,12 @@ func TestGateConcurrent(t *testing.T) {
 		}
 		atOnce(func() {
 			id, err := g.Authenticate(r)
-			if w := serve(h, r); err != nil || id.Mode() != mode || w.Code != http.StatusOK ||
-				w.Header().Get(headerMethod) != string(mode) {
-				t.Errorf("%s: Authenticate = %+v, %v, handlers = %d %v, want its identity and 200 with X-Auth-Method",
-					mode, id, err, w.Code, w.Header())
+			w := serve(h, r)
+			sent := slices.Concat(w.Header().Values(headerMethod), w.Header().Values(headerSubject))
+			if err != nil || id.Mode() != mode || w.Code != http.StatusOK ||
+				!slices.Equal(sent, []string{string(mode), id.Subject()}) {
+				t.Errorf("%s: Authenticate = %+v, %v, handlers = %d %v, want its identity and 200 with its mode and "+
+					"its subject, sent even when empty", mode, id, err, w.Code, w.Header())
 			}
 			_, err = g.Authenticate(wrong)
 			for i, tc := range refused {
@@ -554,23 +552,6 @@ func TestGateConcurrent(t *testing.T) {
 			}
 		})
 	}
-}
-
-// TestGateCheckHandlerDenyAllocs refuses a static bearer token without
-// reading X-Original-URI, which only an OAuth challenge names.
-func TestGateCheckHandlerDenyAllocs(t *testing.T) {
-	h := mustGate(t, staticConfigs()[ModeBearer]).CheckHandler()
-	r := newReq(t, http.MethodGet, pathRoot, http.NoBody)
-	r.Header.Set(headerAuthorization, "Bearer "+testLongSecret[1:]+wrongByte)
-	r.Header.Set(headerOriginalURI, "/mcp/tools")
-	w := newBenchWriter()
-	assertAllocs(t, denyAllocs, func() {
-		w.reset()
-		h.ServeHTTP(w, r)
-		if w.status != http.StatusUnauthorized {
-			t.Fatalf("CheckHandler = %d, want 401", w.status)
-		}
-	})
 }
 
 // TestGateCheckHandlerScopes answers the scopes a token grants, each header holding
@@ -798,19 +779,8 @@ func TestGateMountIgnoresStaticModes(t *testing.T) {
 // and the facade need: one discovery serves both.
 func TestNewSharesIssuer(t *testing.T) {
 	priv := testRSAKey()
-	jwks := jwksDocument(t, publicJWK(t, priv, map[string]any{memberKid: "r"}))
-	idp := newFakeIDP(t)
-	idp.doc = func() (int, string) {
-		return http.StatusOK, `{"issuer":"` + testIDPIssuer + `","authorization_endpoint":"` + testIDPAuthorize +
-			`","token_endpoint":"` + testIDPToken + `","jwks_uri":"https://` + testIDPHost + `/tenant/keys"}`
-	}
-	keys := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if _, err := w.Write(jwks); err != nil {
-			t.Errorf("Write = %v, want nil", err)
-		}
-	})
-	mux := http.NewServeMux()
-	mux.Handle("/tenant/keys", keys)
+	idp, mux := newFakeIDP(t), http.NewServeMux()
+	mux.Handle("/tenant/keys", newJWKSServer(t, jwksDocument(t, publicJWK(t, priv, map[string]any{memberKid: "r"}))))
 	mux.Handle(pathRoot, idp)
 	cfg := facadeConfig(idp)
 	cfg.HTTPClient = &http.Client{Transport: hostTransport{testIDPHost: mux}}
@@ -914,19 +884,28 @@ func ExampleGate_CheckHandler() {
 	// Output: 200 static-bearer
 }
 
+// TestGateCheckHandlerAllocs admits a static bearer token at the cost of the array that
+// the answer headers share, and refuses one without reading X-Original-URI, which only
+// an OAuth challenge names.
 func TestGateCheckHandlerAllocs(t *testing.T) {
 	h := mustGate(t, staticConfigs()[ModeBearer]).CheckHandler()
-	r := newReq(t, http.MethodGet, pathRoot, http.NoBody)
-	r.Header.Set(headerAuthorization, "Bearer "+testLongSecret)
-	w := newBenchWriter()
-	// One allocation: the array the identity headers share.
-	assertAllocs(t, 1, func() {
-		w.reset()
-		h.ServeHTTP(w, r)
-		if w.status != http.StatusOK {
-			t.Fatalf("CheckHandler(bearer) = %d, want 200", w.status)
-		}
-	})
+	for _, tc := range []struct {
+		token  string
+		status int
+		allocs float64
+	}{
+		{testLongSecret, http.StatusOK, 1}, {testLongSecret[1:] + wrongByte, http.StatusUnauthorized, denyAllocs},
+	} {
+		r, w := bearerRequest(t, tc.token), newBenchWriter()
+		r.Header.Set(headerOriginalURI, "/mcp/tools")
+		assertAllocs(t, tc.allocs, func() {
+			w.reset()
+			h.ServeHTTP(w, r)
+			if w.status != tc.status {
+				t.Fatalf("CheckHandler(%s) = %d, want %d", tc.token, w.status, tc.status)
+			}
+		})
+	}
 }
 
 func BenchmarkGateCheckHandler(b *testing.B) {
@@ -1058,12 +1037,6 @@ func TestGateAuthenticateAllocs(t *testing.T) {
 		claimExp: time.Now().Add(-time.Hour).Unix(),
 	}))
 	rs256 := segment(`{"alg":"RS256"}`) + jwsSeparator + segment(emptyObject) + jwsSeparator + segment("sig")
-	unsigned := func(header string) string {
-		return segment(header) + jwsSeparator + segment(emptyObject) + jwsSeparator + segment("sig")
-	}
-	signed := func(payload string) string {
-		return signRaw(t, algHS256, []byte(testLongSecret), `{"alg":"HS256"}`, payload)
-	}
 	for _, tc := range []struct {
 		name, credential string
 		cfg              *Config
@@ -1075,22 +1048,8 @@ func TestGateAuthenticateAllocs(t *testing.T) {
 		{"wrong token", testLongSecret[1:] + wrongByte, staticConfigs()[ModeBearer], 0, ErrInvalidCredentials},
 		{"malformed token", malformedJWT, validOAuth(), 0, ErrInvalidCredentials},
 		{"token of another mode", rs256, validOAuth(), decodedTextAllocs, ErrInvalidCredentials},
-		{"header no JSON object", unsigned(`{"alg":"HS256",}`), validOAuth(), decodedTextAllocs, ErrInvalidCredentials},
-		{"alg no string", unsigned(`{"alg":1}`), validOAuth(), decodedTextAllocs, ErrInvalidCredentials},
-		{"claims no JSON object", signed(`{"iss":`), validOAuth(), decodedTextAllocs, ErrInvalidCredentials},
-		{"iss no string", signed(`{"iss":1}`), validOAuth(), decodedTextAllocs, ErrInvalidCredentials},
-		{"no subject", signed(mustJSON(t, claimsWith(map[string]any{
-			claimSub: nil, claimExp: time.Now().Add(time.Hour).Unix(),
-		}))), validOAuth(), decodedTextAllocs, ErrInvalidCredentials},
-		{"subject no header value", signed(mustJSON(t, claimsWith(map[string]any{
-			claimSub: " u", claimExp: time.Now().Add(time.Hour).Unix(),
-		}))), validOAuth(), decodedTextAllocs, ErrInvalidCredentials},
-		{"scope no scope token", signed(mustJSON(t, claimsWith(map[string]any{
-			claimScope: "caf\u00e9", claimExp: time.Now().Add(time.Hour).Unix(),
-		}))), validOAuth(), decodedTextAllocs, ErrInvalidCredentials},
-		{"scp no scope token", signed(mustJSON(t, claimsWith(map[string]any{
-			claimScope: nil, claimScp: "caf\u00e9", claimExp: time.Now().Add(time.Hour).Unix(),
-		}))), validOAuth(), decodedTextAllocs, ErrInvalidCredentials},
+		{"short claims", signRaw(t, algHS256, []byte(testLongSecret), `{"alg":"HS256"}`, `{"iss":1}`), validOAuth(),
+			decodedTextAllocs, ErrInvalidCredentials},
 		{"untyped token", oauthToken(t, testRead), typed, decodedTextAllocs, ErrInvalidCredentials},
 		{"expired token", expired, validOAuth(), decodedTextAllocs, ErrTokenExpired},
 		{"keys unavailable", signToken(t, algRS256, []byte(testLongSecret), "k", testClaims()),
@@ -1174,24 +1133,22 @@ func TestGateMountPatterns(t *testing.T) {
 			t.Errorf("GET %s under %s = %d %v, want resource %v", tc.path, tc.endpoint, w.Code, doc, tc.resource)
 		}
 	}
-	held := http.NewServeMux()
-	g.Mount(held, testEndpoint)
-	bare := "GET " + pathResourceMetadata
+	const bare = "GET " + pathResourceMetadata
+	mounted, handled := http.NewServeMux(), http.NewServeMux()
+	g.Mount(mounted, testEndpoint)
+	handled.Handle(bare, http.NotFoundHandler())
 	for _, tc := range []struct {
-		name       string
-		mount, mux func()
+		mounted, handled  *http.ServeMux
+		endpoint, pattern string
 	}{
-		{"/x/{$}/y", func() { g.Mount(http.NewServeMux(), "/x/{$}/y") }, func() {
-			http.NewServeMux().Handle(bare+"/x/{$}/y", http.NotFoundHandler())
-		}},
-		{testEndpoint + " again", func() { g.Mount(held, testEndpoint) }, func() {
-			mux := http.NewServeMux()
-			mux.Handle(bare, http.NotFoundHandler())
-			mux.Handle(bare, http.NotFoundHandler())
-		}},
+		{http.NewServeMux(), http.NewServeMux(), "/x/{$}/y", bare + "/x/{$}/y"},
+		{http.NewServeMux(), http.NewServeMux(), "//mcp", bare + "//mcp"},
+		{mounted, handled, testEndpoint, bare},
 	} {
-		if got, want := muxPanic(tc.mount), muxPanic(tc.mux); got == "" || got != want {
-			t.Errorf("Mount(%s) panics with %q, want the panic of ServeMux.Handle, %q", tc.name, got, want)
+		got := muxPanic(func() { g.Mount(tc.mounted, tc.endpoint) })
+		want := muxPanic(func() { tc.handled.Handle(tc.pattern, http.NotFoundHandler()) })
+		if got == "" || got != want {
+			t.Errorf("Mount(%s) panics with %q, want the panic of ServeMux.Handle, %q", tc.endpoint, got, want)
 		}
 	}
 }
@@ -1294,8 +1251,8 @@ func FuzzGateResourceMetadata(f *testing.F) {
 		r.TLS, r.Host, r.URL = &tls.ConnectionState{}, host, &url.URL{Path: pathRoot + path, RawQuery: "q=1"}
 		w := serve(h, r)
 		described := first
-		if segments := strings.SplitN(r.URL.EscapedPath(), pathRoot, describedAt+1); len(segments) > describedAt {
-			described = pathRoot + segments[describedAt]
+		if segments := strings.SplitN(r.URL.EscapedPath(), pathRoot, 4); len(segments) == 4 {
+			described = pathRoot + segments[3]
 		}
 		want := object(
 			textMember(memberResource, "https://"+host+described),

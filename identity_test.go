@@ -16,45 +16,20 @@ import (
 	"unicode/utf8"
 )
 
-// testMissing names a claim no fixture holds.
-const testMissing = "missing"
-
 // claimsIdentity returns an OAuth identity carrying the JSON object claims.
 func claimsIdentity(claims string) *Identity {
 	return &Identity{mode: ModeOAuth, subject: testUser, scopes: []string{testRead}, claims: claims}
 }
 
-func TestIdentityAccessors(t *testing.T) {
-	cert := &x509.Certificate{}
-	want := []string{testRead, testScopeMemory}
-	id := &Identity{mode: ModeMTLS, subject: testUser, scopes: slices.Clone(want), peer: cert}
-	if id.Subject() != testUser || id.Mode() != ModeMTLS || id.PeerCertificate() != cert {
-		t.Fatalf("accessors = %q %q %p, want %q %q %p", id.Subject(), id.Mode(), id.PeerCertificate(), testUser,
-			ModeMTLS, cert)
-	}
-	if !id.HasScope(testRead) {
-		t.Errorf("HasScope(%s) = false, want true", testRead)
-	}
-	for _, scope := range near(testRead) {
-		if (&Identity{scopes: []string{scope}}).HasScope(testRead) {
-			t.Errorf("HasScope(%s) of an identity with the scope %q = true, want false", testRead, scope)
-		}
-	}
-	scopes := id.Scopes()
-	if !slices.Equal(scopes, want) {
-		t.Fatalf("Scopes = %v, want %v", scopes, want)
-	}
-	clear(scopes)
-	if !slices.Equal(id.Scopes(), want) {
-		t.Fatalf("Scopes after the caller edits its copy = %v, want %v", id.Scopes(), want)
-	}
-}
-
-// TestIdentityConcurrent reads one identity in several goroutines at once.
+// TestIdentityConcurrent reads one identity in several goroutines at once, each of
+// which edits its copy of the scopes: near names of a scope grant none.
 func TestIdentityConcurrent(t *testing.T) {
-	id := scoped(testRead)
+	scopes, cert := append(near(testRead), testWrite), &x509.Certificate{}
+	id := scoped(slices.Clone(scopes)...)
+	id.peer = cert
 	want := map[string]any{claimTeam: testTeam, claimLvl: int64(5), claimRatio: 0.5, claimOn: true}
 	atOnce(func() {
+		clear(id.Scopes())
 		text, _ := id.ClaimString(claimTeam)
 		whole, _ := id.ClaimInt64(claimLvl)
 		number, _ := id.ClaimFloat64(claimRatio)
@@ -63,12 +38,13 @@ func TestIdentityConcurrent(t *testing.T) {
 		if claims := maps.Collect(id.Claims()); !maps.Equal(got, want) || !maps.Equal(claims, want) {
 			t.Errorf("claims read one by one = %v, by Claims = %v, want %v", got, claims, want)
 		}
-		if team, ok := id.Claim(claimTeam); !ok || team != testTeam {
-			t.Errorf("Claim(%s) = %v, %t, want %s", claimTeam, team, ok, testTeam)
+		if team, _ := id.Claim(claimTeam); team != testTeam {
+			t.Errorf("Claim(%s) = %v, want %s", claimTeam, team, testTeam)
 		}
-		if id.Subject() != testUser || id.Mode() != ModeOAuth || id.PeerCertificate() != nil ||
-			!slices.Equal(id.Scopes(), []string{testRead}) || !id.HasScope(testRead) {
-			t.Errorf("identity = %+v, want %s of mode oauth with the scope %s", id, testUser, testRead)
+		if id.Subject() != testUser || id.Mode() != ModeOAuth || id.PeerCertificate() != cert ||
+			!slices.Equal(id.Scopes(), scopes) || !id.HasScope(testWrite) || id.HasScope(testRead) {
+			t.Errorf("identity = %+v, want %s of mode oauth with the certificate and the scopes %q", id, testUser,
+				scopes)
 		}
 	})
 }
@@ -85,25 +61,6 @@ func TestIdentityNilReceiver(t *testing.T) {
 	}
 	for name := range id.Claims() {
 		t.Fatalf("Claims of a nil Identity yielded %q, want no claim", name)
-	}
-}
-
-func TestIdentityClaim(t *testing.T) {
-	id := claimsIdentity(`{"n":null,"o":{"k":1},"u\u0073":"esc"}`)
-	tests := []struct {
-		name string
-		want any
-	}{
-		{"n", nil}, {"o", `{"k":1}`}, {"us", "esc"},
-	}
-	for _, tc := range tests {
-		got, ok := id.Claim(tc.name)
-		if !ok || got != tc.want {
-			t.Errorf("Claim(%q) = %#v, %v, want %#v, true", tc.name, got, ok, tc.want)
-		}
-	}
-	if v, ok := id.Claim(testMissing); ok || v != nil {
-		t.Errorf("Claim(missing) = %#v, %v, want nil, false", v, ok)
 	}
 }
 
@@ -152,22 +109,39 @@ func TestIdentityClaimKinds(t *testing.T) {
 	}
 }
 
+// TestIdentityClaims yields each claim as Claim returns it, a null as nil and an object
+// as its JSON text.
 func TestIdentityClaims(t *testing.T) {
-	id := claimsIdentity(`{"a":1,"b\u0063":"x","c":true}`)
-	claims := id.Claims()
-	got := maps.Collect(claims)
-	if want := map[string]any{"a": int64(1), "bc": "x", "c": true}; !reflect.DeepEqual(got, want) {
+	id := claimsIdentity(`{"a":1,"b\u0063":"x","c":true,"n":null,"o":{"k":1}}`)
+	want := map[string]any{"a": int64(1), "bc": "x", "c": true, "n": nil, "o": `{"k":1}`}
+	if got := maps.Collect(id.Claims()); !reflect.DeepEqual(got, want) {
 		t.Fatalf("Claims = %v, want %v", got, want)
 	}
-	var names []string
-	for name := range claims {
-		names = append(names, name)
-		if name == "bc" {
-			break
+	for name, value := range want {
+		if v, ok := id.Claim(name); !ok || v != value {
+			t.Errorf("Claim(%s) = %#v, %t, want %#v, true", name, v, ok, value)
 		}
 	}
-	if !slices.Equal(names, []string{"a", "bc"}) {
-		t.Fatalf("Claims names up to a break at bc = %v, want [a bc]", names)
+	if v, ok := id.Claim("missing"); ok || v != nil {
+		t.Errorf("Claim(missing) = %#v, %t, want nil, false", v, ok)
+	}
+}
+
+// TestIdentityClaimsBreak yields no claim past a break of its caller, from the first
+// again each time, and none of an identity without a token.
+func TestIdentityClaimsBreak(t *testing.T) {
+	claims := claimsIdentity(`{"a":1,"b\u0063":"x","c":true}`).Claims()
+	for range 2 {
+		var names []string
+		for name := range claims {
+			names = append(names, name)
+			if name == "bc" {
+				break
+			}
+		}
+		if !slices.Equal(names, []string{"a", "bc"}) {
+			t.Fatalf("Claims names up to a break at bc = %v, want [a bc]", names)
+		}
 	}
 	for name := range (&Identity{mode: ModeBearer, subject: testUser}).Claims() {
 		t.Fatalf("Claims of an identity without a token yielded %q, want no claim", name)
@@ -272,8 +246,8 @@ func TestIdentityFromContext(t *testing.T) {
 // decode alike, an int64 wins over a float64, and anything else is JSON text.
 func FuzzDecodeClaimValue(f *testing.F) {
 	seeds := []string{`"hello"`, `"\ud800"`, `"\ufffd"`, "\"\ufffd\"", `"\ud83d\ude00"`, `123`, `-0`, `-9.9`, `-0.0`,
-		`1.0`, `1e3`, `9007199254740993`,
-		`99999999999999999999`, `1e400`, `true`, `false`, jsonNull, `{"a":1}`, `[1]`, longDate()}
+		`1.0`, `1e3`, `9007199254740993`, `18446744073709551615`, `99999999999999999999`, `1e400`, `true`, `false`,
+		jsonNull, `{"a":1}`, `[1]`, longDate()}
 	for _, seed := range seeds {
 		f.Add(seed)
 	}

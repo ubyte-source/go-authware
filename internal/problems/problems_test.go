@@ -16,44 +16,16 @@ var (
 	errOwn = fmt.Errorf("%w: insecure URL", errSentinel)
 )
 
-// A length bound of a problem, and the problems Unwrap returns.
-const (
-	minBytes       = 32
-	joinedProblems = 4
-)
-
-func TestListWrap(t *testing.T) {
-	t.Parallel()
-	l := New(errSentinel)
-	l.Wrap("issuer", errCause)
-	err := l.Err()
-	if want := "pkg: invalid config: issuer: cause"; !errors.Is(err, errSentinel) || !errors.Is(err, errCause) ||
-		err.Error() != want {
-		t.Fatalf("Err = %v, want %q wrapping the sentinel and the cause", err, want)
-	}
-}
-
-func TestListAdd(t *testing.T) {
-	t.Parallel()
-	l := New(errSentinel)
-	l.Add(nil)
-	if err := l.Err(); err != nil {
-		t.Fatalf("Err after Add(nil) = %v, want nil", err)
-	}
-	l.Add(errOwn)
-	if err := l.Err(); !errors.Is(err, errOwn) || !errors.Is(err, errSentinel) ||
-		err.Error() != "pkg: invalid config: insecure URL" {
-		t.Fatalf("Err = %v, want %v as it is, wrapping the sentinel", err, errOwn)
-	}
-}
+// minBytes is a length bound of a problem.
+const minBytes = 32
 
 func TestListScopes(t *testing.T) {
 	t.Parallel()
 	l := New(errSentinel)
-	l.Scopes([]string{" a", "a", "A", "a/", "a=", " a", "", "a", "a"})
-	want := "pkg: invalid config: scope \" a\" is not a scope token\n" +
-		"pkg: invalid config: scope \" a\" is not a scope token\n" +
-		"pkg: invalid config: scope \" a\" is repeated\n" +
+	l.Scopes([]string{" a%20b", "a", "A", "a/", "a=", " a%20b", "", "a", "a"})
+	want := "pkg: invalid config: scope \" a%20b\" is not a scope token\n" +
+		"pkg: invalid config: scope \" a%20b\" is not a scope token\n" +
+		"pkg: invalid config: scope \" a%20b\" is repeated\n" +
 		"pkg: invalid config: scope \"\" is not a scope token\n" +
 		"pkg: invalid config: scope \"a\" is repeated\n" +
 		"pkg: invalid config: scope \"a\" is repeated"
@@ -73,22 +45,36 @@ func TestListScopeToken(t *testing.T) {
 	}
 }
 
+// TestListErr joins the problems in the order recorded, each one wrapping the sentinel
+// and its cause.
 func TestListErr(t *testing.T) {
 	t.Parallel()
 	l := New(errSentinel)
+	l.Add(nil)
+	if err := l.Err(); err != nil {
+		t.Fatalf("Err after Add(nil) = %v, want nil", err)
+	}
 	l.Addf("no key")
 	l.Addf("%s is shorter than %d bytes", "token", minBytes)
 	l.Add(errOwn)
-	l.Wrap("fourth", errCause)
+	l.Wrap("issuer", errCause)
 	var joined interface{ Unwrap() []error }
 	if !errors.As(l.Err(), &joined) {
 		t.Fatalf("Err = %T, want the joined problems", l.Err())
 	}
-	got := joined.Unwrap()
-	if len(got) != joinedProblems || got[0].Error() != "pkg: invalid config: no key" ||
-		got[1].Error() != "pkg: invalid config: token is shorter than 32 bytes" || !errors.Is(got[2], errOwn) ||
-		!errors.Is(got[3], errCause) {
-		t.Fatalf("problems = %v, want the four in the order recorded", got)
+	got, want := joined.Unwrap(), []struct {
+		text  string
+		cause error
+	}{
+		{"pkg: invalid config: no key", errSentinel},
+		{"pkg: invalid config: token is shorter than 32 bytes", errSentinel},
+		{"pkg: invalid config: insecure URL", errOwn}, {"pkg: invalid config: issuer: cause", errCause},
+	}
+	for i, tc := range want {
+		if len(got) != len(want) || got[i].Error() != tc.text || !errors.Is(got[i], errSentinel) ||
+			!errors.Is(got[i], tc.cause) {
+			t.Fatalf("problems = %q, want %q as number %d of %d, wrapping its cause", got, tc.text, i, len(want))
+		}
 	}
 }
 

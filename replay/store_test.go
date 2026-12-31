@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"errors"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"strconv"
 	"sync"
@@ -13,49 +14,13 @@ import (
 	"time"
 )
 
+// TestNewMemoryStore refuses a capacity below 1, and makes no room for one before
+// nonces come.
 func TestNewMemoryStore(t *testing.T) {
 	t.Parallel()
-	for _, capacity := range []int{0, -1} {
-		if _, err := NewMemoryStore(capacity); !errors.Is(err, ErrInvalidCapacity) {
-			t.Errorf("capacity %d: err = %v, want ErrInvalidCapacity", capacity, err)
-		}
-	}
-	if store, err := NewMemoryStore(1); err != nil || store == nil {
-		t.Errorf("capacity 1: NewMemoryStore = %v, %v, want a store", store, err)
-	}
-}
-
-func TestMemoryStoreSeenExpiry(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		m := newTestStore(t, smallCapacity)
-		expires := time.Unix(testUnix+10, 0)
-		seen := func(want bool) {
-			t.Helper()
-			if fresh, err := m.Seen(t.Context(), testNonce, expires); err != nil || fresh != want {
-				t.Fatalf("at %v: Seen = %t, %v; want fresh %t", time.Now(), fresh, err, want)
-			}
-		}
-		seen(true)
-		time.Sleep(time.Until(expires.Add(-time.Nanosecond)))
-		seen(false)
-		time.Sleep(time.Until(expires))
-		seen(true)
-	})
-}
-
-// TestMemoryStoreSeenExactNonce tells each nonce from the ones near it, and records
-// none of them twice.
-func TestMemoryStoreSeenExactNonce(t *testing.T) {
-	t.Parallel()
-	nonces := []string{"", " ", "\t", "\n", "\r", "  ", "a", "A", " a", "a ", "\ta", "\na", "\ra",
-		"Aa", "aA", "aa", "AA"}
-	m, expires := newTestStore(t, len(nonces)), time.Now().Add(time.Hour)
-	for _, want := range []bool{true, false} {
-		for _, nonce := range nonces {
-			if fresh, err := m.Seen(t.Context(), nonce, expires); err != nil || fresh != want {
-				t.Errorf("Seen(%q) = %t, %v, want %t", nonce, fresh, err, want)
-			}
+	for capacity, want := range map[int]error{0: ErrInvalidCapacity, -1: ErrInvalidCapacity, 1: nil, math.MaxInt: nil} {
+		if store, err := NewMemoryStore(capacity); !errors.Is(err, want) || (store == nil) != (want != nil) {
+			t.Errorf("NewMemoryStore(%d) = %v, %v, want %v", capacity, store, err, want)
 		}
 	}
 }
@@ -81,7 +46,8 @@ func TestMemoryStoreAddKeepsLaterExpiry(t *testing.T) {
 }
 
 // TestMemoryStoreSeenModel compares a store that nonces fill, and then reach ever
-// slower, with a map of their expiries, and checks its heap after each.
+// slower, with a map of their expiries, some of them past, and checks its heap after
+// each. One nonce is empty, half are single bytes, and half differ past 64 bytes only.
 func TestMemoryStoreSeenModel(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -92,10 +58,11 @@ func TestMemoryStoreSeenModel(t *testing.T) {
 			if _, err := src.Read(op[:]); err != nil {
 				t.Fatalf("Read = %v, want random bytes", err)
 			}
-			time.Sleep(time.Duration(op[0]) * time.Duration(i/100) * time.Millisecond)
+			time.Sleep(time.Duration(int(op[0]) * i / (32 * stressEntries)))
 			now := time.Now()
 			maps.DeleteFunc(model, func(_ string, expires time.Time) bool { return !expires.After(now) })
-			nonce, expires := testKeyRaw+testKeyRaw+string(op[1:2]), now.Add(time.Duration(op[2])*250*time.Millisecond)
+			nonce := (testKeyRaw + testKeyRaw)[:op[1]>>7*64] + string(op[1:1+min(op[1], 1)])
+			expires := now.Add(time.Duration(op[2]%128) - 32)
 			last, known := model[nonce]
 			var want error
 			if !known && len(model) == churnCapacity {
@@ -162,56 +129,31 @@ func TestMemoryStoreSeenReplayReadLock(t *testing.T) {
 	}
 }
 
+// TestMemoryStoreSeenConcurrent hands the same nonces to 8 goroutines at once, each
+// call with a later expiry than the calls before it: every nonce is fresh once.
 func TestMemoryStoreSeenConcurrent(t *testing.T) {
 	t.Parallel()
-	m, err := NewMemoryStore(churnCapacity)
-	if err != nil {
-		t.Fatalf("NewMemoryStore = %v, want a store", err)
-	}
-	var fresh atomic.Int64
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	for range churnCapacity {
-		wg.Go(func() {
-			<-start
-			ok, err := m.Seen(t.Context(), "same", time.Now().Add(time.Minute))
-			if err != nil {
-				t.Errorf("Seen = %v, want nil", err)
-			}
-			if ok {
-				fresh.Add(1)
-			}
-		})
-	}
-	close(start)
-	wg.Wait()
-	if fresh.Load() != 1 {
-		t.Fatalf("%d goroutines saw the nonce as fresh, want 1", fresh.Load())
-	}
-}
-
-// TestMemoryStoreSeenExtendedConcurrent extends one nonce from many goroutines at once,
-// for the race detector.
-func TestMemoryStoreSeenExtendedConcurrent(t *testing.T) {
-	t.Parallel()
-	m, expires := newTestStore(t, smallCapacity), time.Now().Add(time.Hour)
-	if fresh, err := m.Seen(t.Context(), testNonce, expires); err != nil || !fresh {
-		t.Fatalf("Seen = %t, %v, want true, nil", fresh, err)
-	}
-	var last atomic.Int64
+	const nonces = 4096
+	m, expires := newTestStore(t, nonces), time.Now().Add(time.Hour)
+	var calls, fresh atomic.Int64
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
-			for range 4096 {
-				i := last.Add(1)
-				fresh, err := m.Seen(t.Context(), testNonce, expires.Add(time.Duration(i)))
-				if fresh || err != nil {
-					t.Errorf("Seen(extension %d) = %t, %v, want false, nil", i, fresh, err)
+			for i := range nonces {
+				ok, err := m.Seen(t.Context(), strconv.Itoa(i), expires.Add(time.Duration(calls.Add(1))))
+				if err != nil {
+					t.Errorf("Seen(%d) = %v, want nil", i, err)
+				}
+				if ok {
+					fresh.Add(1)
 				}
 			}
 		})
 	}
 	wg.Wait()
+	if fresh.Load() != nonces {
+		t.Fatalf("%d of the answers for %d nonces = fresh, want one for each", fresh.Load(), nonces)
+	}
 }
 
 // The capacities and sizes of the store tests, and the nonce they reuse.

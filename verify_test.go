@@ -102,20 +102,25 @@ func TestRSAKeyVerify(t *testing.T) {
 	}
 }
 
-// TestRSAKeyVerifyScratch checks that verify leaves the digest of the input
-// in the caller's room, for each hash, PKCS #1 v1.5 and PSS.
-func TestRSAKeyVerifyScratch(t *testing.T) {
-	priv := testRSAKey()
-	k, input := &rsaKey{rsaPub: &priv.PublicKey}, []byte(testInput)
-	for _, name := range []string{algRS256, algRS384, algPS512} {
-		alg, room := mustAlgorithm(t, name), verifyRoom()
-		if !k.verify(alg, input, signInput(t, name, priv, testInput), room) {
-			t.Fatalf("verify(%s) = false, want true", name)
+// TestVerifySignatureScratch checks that a verification leaves the digest or the MAC of
+// the input in the caller's room; Ed25519 needs none.
+func TestVerifySignatureScratch(t *testing.T) {
+	for _, tc := range verifyCases(t) {
+		alg, room := mustAlgorithm(t, tc.algName), verifyRoom()
+		sig := signInput(t, tc.algName, tc.signer, testInput)
+		var want []byte
+		switch alg.kind {
+		case kindOct:
+			want = sig
+		case kindRSA, kindEC:
+			h := alg.hash.New()
+			_, _ = h.Write([]byte(testInput))
+			want = h.Sum(nil)
+		case kindOKP: // leaves nothing
 		}
-		h := alg.hash.New()
-		_, _ = h.Write(input)
-		if got, sum := room[:h.Size()], h.Sum(nil); !bytes.Equal(got, sum) {
-			t.Errorf("room after verify(%s) = %x, want the digest %x", name, got, sum)
+		err := verifySignature(tc.verifier, alg, []byte(testInput), sig, room)
+		if got := room[:len(want)]; err != nil || !bytes.Equal(got, want) {
+			t.Errorf("verifySignature(%s) = %v with %x in the room, want nil with %x", tc.algName, err, got, want)
 		}
 	}
 }
@@ -146,18 +151,6 @@ func TestECKeyVerify(t *testing.T) {
 				t.Errorf("verify(%s, %s) = true, want false", name, form)
 			}
 		}
-	}
-}
-
-// TestECKeyVerifyScratch checks that verify leaves the digest of the input in the
-// caller's room.
-func TestECKeyVerifyScratch(t *testing.T) {
-	priv := mustECKey(t, elliptic.P256())
-	k, alg := &ecKey{ecPub: &priv.PublicKey}, mustAlgorithm(t, algES256)
-	room, sum := verifyRoom(), sha256.Sum256([]byte(testInput))
-	ok := k.verify(alg, []byte(testInput), signInput(t, algES256, priv, testInput), room)
-	if got := room[:sha256.Size]; !ok || !bytes.Equal(got, sum[:]) {
-		t.Errorf("verify(ES256 signature) = %t with %x in the room, want true with the digest %x", ok, got, sum)
 	}
 }
 

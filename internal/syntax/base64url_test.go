@@ -29,6 +29,18 @@ func FuzzAppendSegment(f *testing.F) {
 	})
 }
 
+// TestAppendSegmentAllocs decodes a segment into the room that dst has: nothing is
+// allocated.
+func TestAppendSegmentAllocs(t *testing.T) {
+	segment := base64.RawURLEncoding.EncodeToString([]byte(prefix))
+	dst := make([]byte, 0, len(prefix))
+	assertAllocs(t, 0, func() {
+		if got, ok := AppendSegment(dst, segment); !ok || string(got) != prefix {
+			t.Fatalf("AppendSegment = %q, %v, want %q", got, ok, prefix)
+		}
+	})
+}
+
 func BenchmarkAppendSegment(b *testing.B) {
 	claims := `{"iss":"https://idp.example.com/tenant","sub":"a1b2c3d4-e5f6-7890-abcd-ef1234567890",` +
 		`"aud":"api://orders","iat":1700000000,"nbf":1700000000,"exp":1700003600,"scope":"orders.read orders.write"}`

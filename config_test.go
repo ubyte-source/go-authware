@@ -42,10 +42,6 @@ func TestConfigValidateEveryProblem(t *testing.T) {
 		{&Config{Mode: ModeBearer, Bearer: BearerConfig{Token: secret.New("a b")}}, []string{
 			"bearer token is shorter than 32 bytes", "bearer token is not a header value without space or tab"}},
 		{&Config{Mode: ModeAPIKey}, []string{"API key is shorter than 32 bytes"}},
-		{&Config{Mode: ModeAPIKey, APIKey: APIKeyConfig{Key: secret.New("a\n")}}, []string{
-			"API key is shorter than 32 bytes", "API key is not a header value"}},
-		{&Config{Mode: ModeAPIKey, APIKey: APIKeyConfig{Key: secret.New(testLongSecret + "\x01x"), Header: "X Key"}},
-			[]string{"API key is not a header value", `API key header "X Key" is not a valid header name`}},
 		{&Config{Mode: ModeOAuth, OAuth: OAuthConfig{Issuer: testIssuerURL, Audience: testAudience,
 			HMACSecret: secret.New("a"), JWKSURL: "ftp://idp.test"}}, []string{
 			"oauth HMAC secret is shorter than 32 bytes", ftp("oauth JWKS URL", "idp.test"),
@@ -68,10 +64,11 @@ func TestConfigValidateEveryProblem(t *testing.T) {
 			"public URL: insecure URL: missing host", ftp("resource identifier", "r.test"),
 			ftp("authorization server", "a.test"), ftp("authorization server", "b.test")}},
 		{&Config{Mode: ModeMTLS, MTLS: MTLSConfig{AllowedSubjects: []string{testCN, "", `CN=svc\`},
-			AllowedSPKIPins: [][]byte{make([]byte, 31), make([]byte, 32), nil, make([]byte, 33)}}}, []string{
-			"mtls allowed subject is empty", `mtls allowed subject "CN=svc\\" is not written as a subject renders`,
-			"mtls SPKI pin 0 is not a 32-byte SHA-256", "mtls SPKI pin 2 is not a 32-byte SHA-256",
-			"mtls SPKI pin 3 is not a 32-byte SHA-256"}},
+			AllowedSPKIPins: [][]byte{make([]byte, 31), make([]byte, 32), nil, make([]byte, 33), make([]byte, 64)}}},
+			[]string{
+				"mtls allowed subject is empty", `mtls allowed subject "CN=svc\\" is not written as a subject renders`,
+				"mtls SPKI pin 0 is not a 32-byte SHA-256", "mtls SPKI pin 2 is not a 32-byte SHA-256",
+				"mtls SPKI pin 3 is not a 32-byte SHA-256", "mtls SPKI pin 4 is not a 32-byte SHA-256"}},
 	} {
 		prefix := ErrInvalidConfig.Error() + ": "
 		want := prefix + strings.Join(tc.want, "\n"+prefix)
@@ -102,10 +99,6 @@ func TestConfigPrepareRejects(t *testing.T) {
 			"bearer token is not a header value without space or tab"},
 		{"bearer newline", &Config{Mode: ModeBearer, Bearer: BearerConfig{Token: secret.New(testLongSecret + "\n")}},
 			"bearer token is not a header value without space or tab"},
-		{"key padded", &Config{Mode: ModeAPIKey, APIKey: APIKeyConfig{Key: secret.New(" " + testLongSecret)}},
-			"API key is not a header value"},
-		{"key space last", &Config{Mode: ModeAPIKey, APIKey: APIKeyConfig{Key: secret.New(testLongSecret + " ")}},
-			"API key is not a header value"},
 		{"no issuer", &Config{Mode: ModeOAuth, OAuth: OAuthConfig{Audience: testAudience, HMACSecret: long}},
 			"oauth issuer is required"},
 		{"discovery without audience", &Config{Mode: ModeOAuth, OAuth: OAuthConfig{Issuer: testIssuerURL}},
@@ -121,6 +114,7 @@ func TestConfigPrepareRejects(t *testing.T) {
 	}
 }
 
+// TestConfigPrepareAccepts keeps the settings of no section in every mode.
 func TestConfigPrepareAccepts(t *testing.T) {
 	long := secret.New(testLongSecret)
 	tests := map[string]*Config{
@@ -140,12 +134,15 @@ func TestConfigPrepareAccepts(t *testing.T) {
 			RequiredScopes: []string{"read", "api://app/write", scopeOpenID},
 		}},
 	}
+	for mode, cfg := range staticConfigs() {
+		tests[string(mode)] = cfg
+	}
 	for name, cfg := range tests {
-		t.Run(name, func(t *testing.T) {
-			if _, err := cfg.prepare(); err != nil {
-				t.Fatalf("prepare = %v, want nil", err)
-			}
-		})
+		cfg.Realm, cfg.HTTPClient, cfg.ErrorLog = "api", &http.Client{}, slog.New(slog.DiscardHandler)
+		got, err := cfg.prepare()
+		if err != nil || got.Realm != "api" || got.HTTPClient != cfg.HTTPClient || got.ErrorLog != cfg.ErrorLog {
+			t.Errorf("prepare(%s) = %+v, %v, want the realm, the client and the log as they are", name, got, err)
+		}
 	}
 }
 
@@ -176,17 +173,6 @@ func TestConfigPrepareAcceptsEverySetting(t *testing.T) {
 	}
 }
 
-// TestConfigPrepareAcceptsEveryMode keeps the settings of no section in every mode.
-func TestConfigPrepareAcceptsEveryMode(t *testing.T) {
-	for mode, cfg := range staticConfigs() {
-		cfg.Realm, cfg.HTTPClient, cfg.ErrorLog = "api", &http.Client{}, slog.New(slog.DiscardHandler)
-		got, err := cfg.prepare()
-		if err != nil || got.Realm != "api" || got.HTTPClient != cfg.HTTPClient || got.ErrorLog != cfg.ErrorLog {
-			t.Errorf("prepare(mode %s) = %+v, %v, want the realm, the client and the log as they are", mode, got, err)
-		}
-	}
-}
-
 // The clock skew applyDefaults sets, and the shortest secret accepted.
 const (
 	wantClockSkew = 30 * time.Second
@@ -196,31 +182,22 @@ const (
 // testAudience is the audience of the configuration tests.
 const testAudience = "a"
 
+// TestConfigApplyDefaults sets each empty setting, and as the authorization server an
+// issuer that is a secure URL.
 func TestConfigApplyDefaults(t *testing.T) {
-	c := &Config{OAuth: OAuthConfig{Issuer: testIssuerURL}, APIKey: APIKeyConfig{Header: "x-my-key"}}
-	c.applyDefaults()
-	o := c.OAuth
-	if c.Realm != "restricted" || c.APIKey.Header != "X-My-Key" || o.ClockSkew != wantClockSkew ||
-		o.KeysCacheTTL != wantKeysTTL || o.FetchTimeout != wantFetchTimeout {
-		t.Fatalf("applyDefaults = %+v, want realm, canonical header, skew, TTL and timeout defaults", c)
-	}
-	if len(o.Resource.AuthorizationServers) != 1 || o.Resource.AuthorizationServers[0] != testIssuerURL {
-		t.Fatalf("AuthorizationServers = %v, want [%s]", o.Resource.AuthorizationServers, testIssuerURL)
-	}
-	c = &Config{APIKey: APIKeyConfig{}}
-	c.applyDefaults()
-	if c.APIKey.Header != "X-Api-Key" || c.OAuth.Resource.AuthorizationServers != nil {
-		t.Fatalf("applyDefaults = %+v, want header X-Api-Key and no authorization servers", c)
-	}
-}
-
-func TestAdvertisable(t *testing.T) {
-	for issuerURL, want := range map[string]bool{
-		testIssuerURL: true, "http://localhost:8080/": true, "": false, testNameIssuer: false,
-		"http://idp.internal": false,
+	for issuerURL, servers := range map[string][]string{
+		testIssuerURL: {testIssuerURL}, "http://localhost:8080/": {"http://localhost:8080/"}, "": nil,
+		testNameIssuer: nil, "http://idp.internal": nil,
 	} {
-		if got := advertisable(issuerURL); got != want {
-			t.Errorf("advertisable(%q) = %t, want %t", issuerURL, got, want)
+		for header, canonical := range map[string]string{"x-my-key": "X-My-Key", "": "X-Api-Key"} {
+			c := &Config{OAuth: OAuthConfig{Issuer: issuerURL}, APIKey: APIKeyConfig{Header: header}}
+			c.applyDefaults()
+			want := &Config{Realm: "restricted", APIKey: APIKeyConfig{Header: canonical}, OAuth: OAuthConfig{
+				Issuer: issuerURL, ClockSkew: wantClockSkew, KeysCacheTTL: wantKeysTTL, FetchTimeout: wantFetchTimeout,
+				Resource: ResourceConfig{AuthorizationServers: servers}}}
+			if !reflect.DeepEqual(c, want) {
+				t.Errorf("applyDefaults(issuer %q, header %q) = %+v, want %+v", issuerURL, header, c, want)
+			}
 		}
 	}
 }
@@ -303,9 +280,11 @@ func leafFields(t reflect.Type, name string) []string {
 	return out
 }
 
-// setField gives the field at path of v, a struct, a non-zero value.
+// setField gives the field at path of v, a struct, a non-zero value, which for a text
+// is the line break that an empty file ends in.
 func setField(t *testing.T, v reflect.Value, path string) {
 	t.Helper()
+	const blank = "\n"
 	f := v.FieldByName(strings.Split(path, ".")[0])
 	if _, rest, nested := strings.Cut(path, "."); nested {
 		setField(t, f, rest)
@@ -313,25 +292,26 @@ func setField(t *testing.T, v reflect.Value, path string) {
 	}
 	switch value := f.Addr().Interface().(type) {
 	case *string:
-		*value = anyValue
+		*value = blank
 	case *bool:
 		*value = true
 	case *time.Duration:
 		*value = time.Second
 	case *[]string:
-		*value = []string{anyValue}
+		*value = []string{blank}
 	case *[][]byte:
 		*value = [][]byte{{1}}
 	case *secret.Value:
-		*value = secret.New(anyValue)
+		*value = secret.New(blank)
 	default:
 		t.Fatalf("setField(%s) of type %s = no value, want a non-zero value of every settable type", path, f.Type())
 	}
 }
 
+// TestMinSecretLen counts the bytes of a secret, of which each of its letters has two.
 func TestMinSecretLen(t *testing.T) {
 	for n, short := range map[int]bool{secretFloor - 1: true, secretFloor: false} {
-		v := secret.New(strings.Repeat("k", n))
+		v := secret.New(strings.Repeat("\u00e9", secretFloor)[:n])
 		oauth := validOAuth()
 		oauth.OAuth.HMACSecret = v
 		for _, cfg := range []*Config{

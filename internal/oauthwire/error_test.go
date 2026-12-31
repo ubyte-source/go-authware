@@ -9,43 +9,32 @@ import (
 	"unicode/utf8"
 )
 
-// Literals of the error tests: the documented 256-byte cut of an excerpt, a run
-// of padding, a description and a one-byte text.
-const (
-	excerptBytes = 256
-	padding      = 300
-	downText     = "upstream down"
-	oneByte      = "x"
-)
+// excerptBytes is the documented cut of an excerpt.
+const excerptBytes = 256
 
 // errorParts is what errorMembers returns.
 type errorParts struct {
 	code, description string
 }
 
+// TestErrorMembersTruncates keeps 256 bytes of a text past its leading space, without
+// the rune that the cut splits, a space at either end or a byte of invalid UTF-8.
 func TestErrorMembersTruncates(t *testing.T) {
 	t.Parallel()
-	x254, x256 := strings.Repeat(oneByte, excerptBytes-2), strings.Repeat(oneByte, excerptBytes)
-	cases := []struct {
+	x254, long := strings.Repeat("x", excerptBytes-2), "x"+strings.Repeat("é", excerptBytes)
+	for _, tc := range []struct {
 		body string
-		want string
+		want errorParts
 	}{
-		{x256, x256},
-		{x256 + "y", x256},
-		{x254 + " é", x254},
-		{strings.Repeat(" \u2003", padding) + downText + "\n", downText},
-		{"\xff\t upstream down \xff", downText},
-	}
-	for _, tc := range cases {
-		if _, description := errorMembers([]byte(tc.body), ""); description != tc.want {
-			t.Fatalf("errorMembers(%q) description = %q, want %q", tc.body, description, tc.want)
-		}
-	}
-	long := oneByte + strings.Repeat("é", 1<<16)
-	code, description := errorMembers([]byte(`{"error":"`+long+`","error_description":"`+long+`"}`), "")
-	for _, s := range []string{code, description} {
-		if s != long[:excerptBytes-1] {
-			t.Fatalf("JSON excerpt of %d bytes: %q, want the 255 bytes before the split rune", len(s), s)
+		{x254 + "xx", errorParts{"", x254 + "xx"}}, {x254 + "xxy", errorParts{"", x254 + "xx"}},
+		{x254 + " é", errorParts{"", x254}},
+		{strings.Repeat(" \u2003", excerptBytes) + "upstream down\n", errorParts{"", "upstream down"}},
+		{"\xff\t upstream down \xff", errorParts{"", "upstream down"}},
+		{`{"error":"` + long + `","error_description":"` + long + `"}`,
+			errorParts{long[:excerptBytes-1], long[:excerptBytes-1]}},
+	} {
+		if code, description := errorMembers([]byte(tc.body), ""); (errorParts{code, description}) != tc.want {
+			t.Errorf("errorMembers(%q) = %q, %q, want %+v", tc.body, code, description, tc.want)
 		}
 	}
 }
@@ -54,35 +43,6 @@ func TestErrorMembersTruncates(t *testing.T) {
 // frees the body.
 func TestExcerptCopies(t *testing.T) {
 	assertAllocs(t, 1, func() { excerpt("upstream unavailable for maintenance", "") })
-}
-
-// repeatedQuery is the query of a URL, an answer to it and what an error quotes of it.
-type repeatedQuery struct{ query, body, want string }
-
-func repeatedQueries() []repeatedQuery {
-	return []repeatedQuery{
-		{"key=s3cr3t", "<a href='&#x2F;in?next=%2Ft%3Fkey%3Ds3cr3t'>", "<a href='&#x2F;in"},
-		{"v=1&t=2;key=s3cr3t==", "bad key=s3cr3t%3D%3D, v=1, key=?", "bad"},
-		{"=s3cr3t", "bad =s3cr3t", "bad"},
-		{"t=1&s3cr3t=", "bad s3cr3t=", "bad"},
-		{"client&&my key=1", "no client=a, my KEY=1, key=1", "no client=a, my KEY=1, key=1"},
-		{"version=1", "\ufeff \t\r\n<?xml\nversion='1'?><error>no</error>",
-			"\ufeff \t\r\n<?xml\nversion='1'?><error>no</error>"},
-		{"key=s3cr3t", "<?xml version='1'?><e>bad key=s3cr3t</e>", "<?xml version='1'?><e>bad"},
-		{"key=s3cr3t", "<?xml version='1'?><?xsl href='/t?key=s3cr3t'?>", "<?xml version='1'?><"},
-		{"s3cr3t", "<?xml-model href='/t?s3cr3t'?>", "<"},
-		{"s3cr3t", "<?xml version='1'><e>/t?s3cr3t</e><?end?>", "<"},
-		{"key=s3cr3t", "bad key=s3cr3t <?xml version='1'?>", "bad"},
-	}
-}
-
-func TestErrorMembersRepeatedQuery(t *testing.T) {
-	t.Parallel()
-	for _, tc := range repeatedQueries() {
-		if _, description := errorMembers([]byte(tc.body), tc.query); description != tc.want {
-			t.Errorf("errorMembers(%q, %q) description = %q, want %q", tc.body, tc.query, description, tc.want)
-		}
-	}
 }
 
 // FuzzErrorMembers checks errorMembers against oauthError, a reference that picks the
@@ -104,14 +64,23 @@ func FuzzErrorMembers(f *testing.F) {
 	for _, body := range variations(f, `{"error":"invalid_grant","error_description":"d"}`) {
 		f.Add(body, "")
 	}
-	for _, tc := range repeatedQueries() {
-		f.Add(tc.body, tc.query)
-	}
 	for _, body := range []string{
 		`{"error":"no v?","error_description":"key=s3cr3t"}`, `{"error":" key=s3cr3t","error_description":"?d"}`,
-		strings.Repeat(oneByte, excerptBytes-1) + "key=s3cr3t",
+		strings.Repeat("x", excerptBytes-1) + "key=s3cr3t",
 	} {
 		f.Add(body, "v=1&key=s3cr3t")
+	}
+	for _, seed := range [][2]string{
+		{"key=s3cr3t", "<a href='&#x2F;in?next=%2Ft%3Fkey%3Ds3cr3t'>"}, {"=s3cr3t", "bad =s3cr3t"},
+		{"v=1&t=2;key=s3cr3t==", "bad key=s3cr3t%3D%3D, v=1, key=?"}, {"t=1&s3cr3t=", "bad s3cr3t="},
+		{"client&&my key=1", "no client=a, my KEY=1, key=1"}, {"key=s3cr3t", "<?xml?>bad key=s3cr3t"},
+		{"version=1", "\ufeff \t\r\n<?xml\nversion='1'?><error>no</error>"},
+		{"key=s3cr3t", "<?xml version='1' encoding='utf-8'?><e>bad key=s3cr3t</e>"},
+		{"key=s3cr3t", "<?xml version='1'?><?xsl href='/t?key=s3cr3t'?>"},
+		{"s3cr3t", "<?xml-model href='/t?s3cr3t'?>"}, {"s3cr3t", "<?xml version='1'><e>/t?s3cr3t</e><?end?>"},
+		{"key=s3cr3t", "bad key=s3cr3t <?xml version='1'?>"},
+	} {
+		f.Add(seed[1], seed[0])
 	}
 	f.Fuzz(func(t *testing.T, body, query string) {
 		code, description := errorMembers([]byte(body), query)

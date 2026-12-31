@@ -354,7 +354,7 @@ func TestTenantLoginTokenErrors(t *testing.T) {
 	check(known, "502", http.StatusBadGateway, "cred: login: oauth2: status 502")
 	srv.status = answering(http.StatusUnauthorized)
 	check(known, "401", http.StatusUnauthorized, "cred: login: "+refused)
-	check(known, "401", http.StatusUnauthorized, held)
+	check(other, "401", http.StatusUnauthorized, held)
 }
 
 // dice returns a function that draws numbers below its argument, 256 at most, the same

@@ -10,7 +10,7 @@ func TestNewVerifierConfigRejects(t *testing.T) {
 	t.Parallel()
 	for text, window := range map[string]time.Duration{
 		"0s": 0, "-1s": -time.Second, "1.5s": 1500 * time.Millisecond,
-		"1h0m1s": time.Hour + time.Second,
+		"1h0m1s": time.Hour + time.Second, "1193046h33m16s": (1<<32 + 300) * time.Second,
 	} {
 		c, err := newVerifierConfig([]VerifierOption{WithWindow(window)})
 		want := "replay: invalid config: option out of range: window " + text
@@ -20,21 +20,14 @@ func TestNewVerifierConfigRejects(t *testing.T) {
 	}
 }
 
-// TestNewVerifierConfigNilOption skips a nil option and applies the others in order.
-func TestNewVerifierConfigNilOption(t *testing.T) {
-	t.Parallel()
-	c, err := newVerifierConfig([]VerifierOption{WithWindow(time.Hour), nil, WithWindow(time.Minute), nil})
-	if err != nil || c.window != time.Minute {
-		t.Fatalf("newVerifierConfig(1h, nil, 1m, nil) = window %v, %v, want 1m", c.window, err)
-	}
-}
-
+// TestWithWindow admits a window of whole seconds from 1s to 1h, the last of the ones
+// given, and skips a nil option.
 func TestWithWindow(t *testing.T) {
 	t.Parallel()
 	for _, d := range []time.Duration{time.Second, 90 * time.Second, time.Hour} {
-		c, err := newVerifierConfig([]VerifierOption{WithWindow(d)})
+		c, err := newVerifierConfig([]VerifierOption{WithWindow(time.Minute), nil, WithWindow(d), nil})
 		if err != nil || c.window != d {
-			t.Errorf("WithWindow(%v) = window %v, %v, want the window", d, c.window, err)
+			t.Errorf("window of 1m, nil, %v and nil = %v, %v, want %v", d, c.window, err, d)
 		}
 	}
 }

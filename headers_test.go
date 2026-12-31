@@ -20,7 +20,7 @@ const (
 )
 
 // TestSecurityHeaders writes each header in place of one already there, whatever the
-// method, and gives every response values of its own.
+// method, and gives every response values of its own, in one allocation for them all.
 func TestSecurityHeaders(t *testing.T) {
 	cfg := SecurityHeadersConfig{
 		HSTSMaxAge: 31536000, HSTSIncludeSubDomains: true, HSTSPreload: true, CSP: testCSP,
@@ -74,6 +74,8 @@ func TestSecurityHeaders(t *testing.T) {
 	if got := edited.Header().Get(headerFrameOptions); got != "SAMEORIGIN" {
 		t.Fatalf("%s of an earlier response = %q, want the SAMEORIGIN its handler wrote", headerFrameOptions, got)
 	}
+	reused, r := newBenchWriter(), newReq(t, http.MethodGet, pathRoot, http.NoBody)
+	assertAllocs(t, 1, func() { h.ServeHTTP(reused, r) })
 }
 
 func TestSecurityHeadersPassthrough(t *testing.T) {

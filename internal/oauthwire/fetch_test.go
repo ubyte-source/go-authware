@@ -63,7 +63,9 @@ const (
 
 func TestFetch(t *testing.T) {
 	t.Parallel()
-	for status, sent := range map[int]string{http.StatusOK: oddText + "/", lastSuccess: oddText + "="} {
+	for status, sent := range map[int]string{
+		http.StatusOK: oddText + "/", http.StatusCreated: "", lastSuccess: oddText + "=",
+	} {
 		body := &closeBody{Reader: strings.NewReader(sent)}
 		if got, err := fetchBody(t, status, body, int64(len(sent))); err != nil || got != sent || body.closes != 1 {
 			t.Errorf("status %d: Fetch = %q, %v after %d closes, want the body after 1", status, got, err, body.closes)
@@ -146,7 +148,8 @@ func TestFetchReadsTheStatusFirst(t *testing.T) {
 }
 
 // TestFetchRejectsAFailedRead refuses an error answer by what arrived before its body
-// failed, joining a failed close, and fails with a send, a read or a close that fails.
+// failed, joining a failed close, and fails with a send, a read or a close that fails
+// and past the limit.
 func TestFetchRejectsAFailedRead(t *testing.T) {
 	t.Parallel()
 	failing := &closeBody{Reader: io.MultiReader(strings.NewReader(testBody), iotest.ErrReader(errRead)), err: errClose}
@@ -158,9 +161,10 @@ func TestFetchRejectsAFailedRead(t *testing.T) {
 			"failure and the close failure after 1", err, failing.closes)
 	}
 	for want, transport := range map[error]http.RoundTripper{
-		errSend:  roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, errSend }),
-		errRead:  answerTransport{&closeBody{Reader: iotest.ErrReader(errRead)}, http.StatusOK},
-		errClose: answerTransport{&closeBody{Reader: strings.NewReader(testBody), err: errClose}, http.StatusOK},
+		errSend:     roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, errSend }),
+		errRead:     answerTransport{&closeBody{Reader: iotest.ErrReader(errRead)}, http.StatusOK},
+		errTooLarge: answerTransport{&closeBody{Reader: strings.NewReader(testBody + "x")}, http.StatusOK},
+		errClose:    answerTransport{&closeBody{Reader: strings.NewReader(testBody), err: errClose}, http.StatusOK},
 	} {
 		client := &http.Client{Transport: transport}
 		got, err := Fetch(client, NewGetRequest(t.Context(), tokenURL()), bodySize, errTooLarge, refuse)

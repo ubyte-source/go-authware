@@ -14,6 +14,8 @@ import (
 // control byte and a cut at 64 bytes all alter; a test ends it in "/" or in "=".
 const oddText = " \x01\xffOdd bytes, and more of them than the 64 that a cut might keep of a text"
 
+// TestError answers as http.Error does with the header value set beside, though the
+// values of the answer before have changed in place.
 func TestError(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -35,6 +37,9 @@ func TestError(t *testing.T) {
 			t.Errorf("Error(%d, %s, %q) = %d %v %q, want %d %v %q", tc.status, tc.name, tc.value,
 				got.Code, got.Header(), got.Body, want.Code, want.Header(), want.Body)
 		}
+		for _, values := range got.Header() {
+			values[0] = "changed"
+		}
 	}
 }
 
@@ -54,11 +59,13 @@ func TestErrorHeadersApart(t *testing.T) {
 	}
 }
 
-// stale returns a recorder whose header holds values an answer must replace.
+// stale returns a recorder whose header holds values an answer must replace, and one it
+// must keep.
 func stale() *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	rec.Header().Set("Content-Length", "99")
 	rec.Header().Set("Content-Type", "application/json")
+	rec.Header().Set("Vary", "Origin")
 	return rec
 }
 

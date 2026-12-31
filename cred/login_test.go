@@ -183,7 +183,7 @@ func TestNewLoginErrorLog(t *testing.T) {
 	const failed = `level=WARN msg="cred: login failed" `
 	refusing := func(tenant string) int {
 		if tenant == "" {
-			return http.StatusUnauthorized
+			return http.StatusBadGateway
 		}
 		return http.StatusForbidden
 	}
@@ -198,7 +198,8 @@ func TestNewLoginErrorLog(t *testing.T) {
 				failed + `tenant=beta error="oauth2: status 502"`, failed + `tenant=gamma error="oauth2: status 502"`}},
 		"refused": {refusing, http.StatusForbidden,
 			[]string{failed + `tenant=alpha error="oauth2: status 403"`,
-				failed + `tenant="" error="oauth2: status 401"`, failed + `tenant=beta error="oauth2: status 403"`}},
+				failed + `tenant="" error="oauth2: status 502"`, failed + `tenant=beta error="oauth2: status 403"`,
+				failed + `tenant=gamma error="oauth2: status 403"`}},
 		"refused after one": {openingOnce(http.StatusForbidden), 0,
 			[]string{failed + `tenant=beta error="oauth2: status 403"`,
 				failed + `tenant=alpha error="oauth2: status 403"`}},

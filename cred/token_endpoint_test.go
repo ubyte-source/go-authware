@@ -17,18 +17,13 @@ import (
 
 const plainIDP = "http://169.254.169.254/token"
 
-// clientConfig returns a ClientConfig of the token endpoint at tokenURL.
-func clientConfig(tokenURL string) ClientConfig {
-	return ClientConfig{TokenURL: tokenURL, ClientID: testClientID, ClientSecret: secret.New("s")}
-}
-
 func TestClientConfigValidate(t *testing.T) {
 	if err := (*ClientConfig)(nil).Validate(); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("nil Validate() = %v, want ErrInvalidConfig", err)
 	}
-	cfg := clientConfig(idpEndpoint)
-	cfg.Scopes = []string{"read", "api://x/.default"}
-	if err := cfg.Validate(); err != nil {
+	valid := &ClientConfig{TokenURL: idpEndpoint, ClientID: testClientID, ClientSecret: secret.New("s"),
+		Scopes: []string{"read", "api://x/.default"}}
+	if err := valid.Validate(); err != nil {
 		t.Fatalf("valid Validate() = %v, want nil", err)
 	}
 	for want, bad := range map[string]ClientConfig{
@@ -44,23 +39,6 @@ func TestClientConfigValidate(t *testing.T) {
 		insecure := bad.TokenURL == plainIDP
 		if !eachInvalid(err) || err.Error() != want || errors.Is(err, ErrInsecureTokenURL) != insecure {
 			t.Errorf("Validate() = %v, want every problem: %s", err, want)
-		}
-	}
-}
-
-func TestClientConfigEndpoint(t *testing.T) {
-	base := &http.Client{Timeout: time.Minute}
-	for timeout, want := range map[time.Duration]time.Duration{0: wantTimeout, customTimeout: customTimeout} {
-		cfg := clientConfig(idpEndpoint)
-		cfg.HTTPClient, cfg.AuthStyle, cfg.Timeout = base, AuthStyleParams, timeout
-		ep, err := cfg.endpoint()
-		if err != nil || ep.client.Timeout != want || !guarded(ep.client) || ep.client == base {
-			t.Fatalf("endpoint(Timeout %v) client = %+v, %v, want a copy refusing redirects within %v", timeout,
-				ep.client, err, want)
-		}
-		if ep.url.String() != idpEndpoint || ep.id != testClientID || ep.secret.Reveal() != "s" ||
-			ep.style != AuthStyleParams {
-			t.Fatalf("endpoint = %+v, want the URL, client and style of the config", ep)
 		}
 	}
 }

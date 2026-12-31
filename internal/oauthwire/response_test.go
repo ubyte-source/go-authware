@@ -35,8 +35,8 @@ func stale(names ...string) *httptest.ResponseRecorder {
 
 func TestWriteError(t *testing.T) {
 	rec := stale(headerContentType, "Cache-Control", "Pragma")
-	WriteError(rec, http.StatusUnauthorized, "invalid_request", `bad "redirect_uri"`)
-	const body = `{"error":"invalid_request","error_description":"bad \"redirect_uri\""}`
+	WriteError(rec, http.StatusUnauthorized, CodeTemporarilyUnavailable, `bad "redirect_uri"`)
+	const body = `{"error":"temporarily_unavailable","error_description":"bad \"redirect_uri\""}`
 	want := http.Header{headerContentType: {"application/json"}, "Cache-Control": {"no-store"}, "Pragma": {"no-cache"}}
 	if h := sentHeader(t, rec); rec.Code != http.StatusUnauthorized || rec.Body.String() != body ||
 		!reflect.DeepEqual(h, want) {
@@ -57,7 +57,8 @@ func sentHeader(t *testing.T, rec *httptest.ResponseRecorder) http.Header {
 	return sent.Header
 }
 
-// heldWriter runs meanwhile before it keeps the body it is given.
+// heldWriter runs meanwhile before it keeps the body it is given, and fails as one
+// whose client is gone.
 type heldWriter struct {
 	http.ResponseWriter
 
@@ -68,7 +69,7 @@ type heldWriter struct {
 func (w *heldWriter) Write(p []byte) (int, error) {
 	w.meanwhile()
 	w.body += string(p)
-	return len(p), nil
+	return 0, errSend
 }
 
 // TestWriteErrorOverlapping writes an answer while another is sent: each keeps its
@@ -86,27 +87,25 @@ func TestWriteErrorOverlapping(t *testing.T) {
 	}
 }
 
-func TestWriteJSON(t *testing.T) {
-	t.Parallel()
-	rec := stale(headerContentType, "Cache-Control")
-	const body = ` {"a":` + oddJSON + `"} `
-	WriteJSON(rec, http.StatusCreated, []byte(body))
-	want := http.Header{headerContentType: {"application/json"}, "Cache-Control": {"no-store"}}
-	if h := sentHeader(t, rec); rec.Code != http.StatusCreated || rec.Body.String() != body ||
-		!reflect.DeepEqual(h, want) {
-		t.Fatalf("WriteJSON = %d %v %s, want 201 JSON no-store without Pragma", rec.Code, h, rec.Body)
-	}
-}
-
+// TestWriteBody sends the body as it is behind the headers set before and no other,
+// over two of which WriteJSON sets its own.
 func TestWriteBody(t *testing.T) {
 	t.Parallel()
-	for _, body := range []string{oddText, ""} {
-		rec := httptest.NewRecorder()
-		rec.Header().Set(headerContentType, "text/plain")
-		WriteBody(rec, http.StatusAccepted, []byte(body))
-		if h := sentHeader(t, rec); rec.Code != http.StatusAccepted || rec.Body.String() != body ||
-			h.Get(headerContentType) != "text/plain" {
-			t.Fatalf("WriteBody = %d %v %q, want 202 %q with the headers set before", rec.Code, h, rec.Body, body)
+	for _, tc := range []struct {
+		write func(w http.ResponseWriter, status int, body []byte)
+		rec   *httptest.ResponseRecorder
+		body  string
+		want  http.Header
+	}{
+		{WriteBody, stale(headerContentType), oddText, http.Header{headerContentType: {"stale"}}},
+		{WriteBody, stale("Cache-Control"), "", http.Header{"Cache-Control": {"stale"}}},
+		{WriteJSON, stale(headerContentType, "Cache-Control"), ` {"a":` + oddJSON + `"} `,
+			http.Header{headerContentType: {"application/json"}, "Cache-Control": {"no-store"}}},
+	} {
+		tc.write(tc.rec, http.StatusCreated, []byte(tc.body))
+		if h := sentHeader(t, tc.rec); tc.rec.Code != http.StatusCreated || tc.rec.Body.String() != tc.body ||
+			!reflect.DeepEqual(h, tc.want) {
+			t.Fatalf("answer = %d %v %q, want 201 %v %q", tc.rec.Code, h, tc.rec.Body, tc.want, tc.body)
 		}
 	}
 }
