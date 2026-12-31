@@ -157,7 +157,7 @@ func (t *Token) check(invalid error) error {
 		p.Addf("token type %q is set on a bare token", t.Type)
 	}
 	if t.Type != "" && !syntax.IsToken(t.Type) {
-		p.Addf("token type %q is not a valid scheme", t.Type)
+		p.Addf("token type %.256q is not a valid scheme", t.Type)
 	}
 	if !syntax.IsFieldValue(t.Value.Reveal()) {
 		p.Addf(notHeaderValue, "token value")
@@ -202,8 +202,9 @@ func (t *Token) shared() *Token {
 	return &c
 }
 
-// TokenSource produces tokens. Implementations must be safe for concurrent use,
-// and a caller must not modify a Token it receives, which may be shared.
+// TokenSource produces tokens. Implementations must be safe for concurrent use and
+// return once the context ends, and a caller must not modify a Token it receives,
+// which may be shared.
 type TokenSource interface {
 	// Token returns a token, or the error that kept it from producing one.
 	Token(ctx context.Context) (*Token, error)

@@ -328,6 +328,14 @@ func TestSigV4Sign(t *testing.T) {
 	})
 }
 
+// TestSigV4SignNoURL refuses a request without a URL and leaves it as it was.
+func TestSigV4SignNoURL(t *testing.T) {
+	r := &http.Request{Host: "h.example"}
+	if err := newTestSigV4(t, "s3", "").Sign(t.Context(), r); !errors.Is(err, ErrMissingHost) || r.Header != nil {
+		t.Fatalf("Sign without a URL = %v, headers %v, want ErrMissingHost and none", err, r.Header)
+	}
+}
+
 // TestSigV4SignUnsignedPayload leaves the body alone, and says so also of a request
 // that has none.
 func TestSigV4SignUnsignedPayload(t *testing.T) {
@@ -824,9 +832,9 @@ func TestCanonicalHeaders(t *testing.T) {
 // rewrite, in the case a request map holds them.
 func hopByHop() []string {
 	return []string{
-		"Authorization", "Content-Length", "Cookie", "Expect", "User-Agent", "X-Amzn-Trace-Id", connectionHeader,
-		"Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Proxy-Connection", "Te", "Trailer",
-		"Transfer-Encoding", "Upgrade",
+		"Accept-Encoding", "Authorization", "Content-Length", "Cookie", "Expect", "User-Agent", "X-Amzn-Trace-Id",
+		connectionHeader, "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Proxy-Connection", "Te",
+		"Trailer", "Transfer-Encoding", "Upgrade",
 	}
 }
 
@@ -866,7 +874,7 @@ func FuzzCanonicalHeaders(f *testing.F) {
 func referenceCanonicalHeaders(host string, h http.Header) (canonical, signed string) {
 	values := map[string][]string{}
 	add := func(lower, v string) {
-		words := strings.FieldsFunc(strings.TrimSpace(v), func(r rune) bool { return r == ' ' })
+		words := strings.FieldsFunc(strings.Trim(v, " \t\r\n"), func(r rune) bool { return r == ' ' })
 		values[lower] = append(values[lower], strings.Join(words, " "))
 	}
 	add("host", host)

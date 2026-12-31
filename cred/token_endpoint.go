@@ -168,10 +168,14 @@ func setScopes(form url.Values, scopes []string) {
 	}
 }
 
-// tokenFromResponse refuses a token that is not a clean header credential
-// and stamps the relative lifetime, when there is one, on the local clock.
+// tokenFromResponse refuses a token that is not a clean header credential, writes a
+// bearer type as APIs that compare its case expect it, and stamps the relative
+// lifetime, when there is one, on the local clock.
 func tokenFromResponse(resp *oauthwire.TokenResponse) (*Token, error) {
 	tok := &Token{Value: secret.New(resp.AccessToken), Type: resp.TokenType}
+	if strings.EqualFold(tok.Type, defaultTokenType) {
+		tok.Type = defaultTokenType
+	}
 	if err := tok.check(ErrInvalidTokenResponse); err != nil {
 		return nil, err
 	}

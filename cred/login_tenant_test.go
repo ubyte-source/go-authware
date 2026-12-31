@@ -51,7 +51,7 @@ func verdict(err error, seen []string) string {
 		words = slices.Insert(words, 0, "held")
 	}
 	if now := time.Now(); err != nil {
-		if own := heldUntil(err, now).Sub(now); own > 0 {
+		if own := heldUntil(err, now, 0).Sub(now); own > 0 {
 			words = append(words, own.String())
 		}
 	}
@@ -310,17 +310,17 @@ func TestTenantLoginTokenElsewhere(t *testing.T) {
 		cause := &heldError{err: ErrTooManyLogins, until: now.Add(time.Hour)}
 		a := accountOf(t, roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, cause }))
 		_, err := (&tenantLogin{account: a, tenant: "a"}).Token(t.Context())
-		if wait := heldUntil(err, now).Sub(now); !errors.Is(err, cause) || wait != pause {
+		if wait := heldUntil(err, now, time.Second).Sub(now); !errors.Is(err, cause) || wait != pause {
 			t.Fatalf("login through a client that fails with %v = %v, held %v, want 30s", cause, err, wait)
 		}
 	})
 }
 
 // TestHeldUntil waits 30s after a refresh that fails though no login did, such as that
-// of a session over before its answer arrives.
+// of a session over before its answer arrives, also when the one before ends sooner.
 func TestHeldUntil(t *testing.T) {
 	now := time.Now()
-	if wait := heldUntil(errRefreshedExpired, now).Sub(now); wait != pause {
+	if wait := heldUntil(errRefreshedExpired, now, time.Second).Sub(now); wait != pause {
 		t.Fatalf("wait after %v = %v, want 30s", errRefreshedExpired, wait)
 	}
 }

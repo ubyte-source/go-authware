@@ -140,6 +140,9 @@ func NewSigV4(cfg *SigV4Config) (Signer, error) {
 // ErrMissingHost or ErrInvalidHost before r changes; a body it hashes that fails to
 // read or close with ErrInvalidBody, and one over 1 MiB with it and ErrBodyTooLarge.
 func (s *sigV4) Sign(_ context.Context, r *http.Request) error {
+	if r.URL == nil {
+		return ErrMissingHost
+	}
 	host := signingHost(r)
 	switch {
 	case host == "":
@@ -562,7 +565,7 @@ func writeHeaderValues(b *strings.Builder, values []string) {
 
 // writeTrimmed writes v to b trimmed, with each inner run of spaces as one.
 func writeTrimmed(b *strings.Builder, v string) {
-	v = strings.TrimSpace(v)
+	v = textproto.TrimString(v)
 	for {
 		before, after, found := strings.Cut(v, "  ")
 		b.WriteString(before)
@@ -579,9 +582,9 @@ func writeTrimmed(b *strings.Builder, v string) {
 // may drop or rewrite the others it refuses.
 func signableHeader(lower string) bool {
 	switch lower {
-	case headerHost, "authorization", "content-length", "cookie", "expect", "user-agent", "x-amzn-trace-id",
-		headerConnection, "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te",
-		"trailer", "transfer-encoding", "upgrade":
+	case headerHost, "accept-encoding", "authorization", "content-length", "cookie", "expect", "user-agent",
+		"x-amzn-trace-id", headerConnection, "keep-alive", "proxy-authenticate", "proxy-authorization",
+		"proxy-connection", "te", "trailer", "transfer-encoding", "upgrade":
 		return false
 	}
 	return true

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ubyte-source/go-authware/v2/internal/oauthwire"
 	"github.com/ubyte-source/go-authware/v2/secret"
 )
 
@@ -166,6 +167,17 @@ func TestOAuth2ErrorTransient(t *testing.T) {
 	for _, code := range slices.Concat(near("temporarily_unavailable"), near("slow_down"), others) {
 		if e := (&OAuth2Error{Status: http.StatusBadRequest, Code: code}); e.Transient() {
 			t.Errorf("%+v Transient = true, want false", e)
+		}
+	}
+}
+
+// TestTokenFromResponseType writes a bearer type in any case as Bearer, and keeps any
+// other as it came.
+func TestTokenFromResponseType(t *testing.T) {
+	for _, tc := range [][2]string{{"bearer", "Bearer"}, {"BEARER", "Bearer"}, {"dpop", "dpop"}, {"", ""}} {
+		tok, err := tokenFromResponse(&oauthwire.TokenResponse{AccessToken: wantAccess, TokenType: tc[0]})
+		if err != nil || tok.Type != tc[1] {
+			t.Errorf("token of type %q = %+v, %v, want the type %q", tc[0], tok, err, tc[1])
 		}
 	}
 }

@@ -417,7 +417,9 @@ func TestSeatRank(t *testing.T) {
 	const used = 7
 	src, end := &sequence{}, time.Unix(expiresOn, 1)
 	st := &seat{used: used, cached: &CachedSource{src: src, settings: &cacheConfig{
-		resume: func(error, time.Time) time.Time { return end }, report: reportTo(nil), timeout: wantTimeout}}}
+		resume: func(error, time.Time, time.Duration) time.Time { return end },
+		report: reportTo(nil), timeout: wantTimeout,
+	}}}
 	check := func(when string, now time.Time, want uint64) {
 		t.Helper()
 		if got := st.rank(now); got != want {
