@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ubyte-source/go-authware/v2/internal/age"
 	"github.com/ubyte-source/go-authware/v2/internal/flight"
 	"github.com/ubyte-source/go-authware/v2/internal/retry"
 )
@@ -20,13 +21,13 @@ var errRetryBackoff = errors.New("waiting after a failed fetch")
 func isPause(err error) bool { return errors.Is(errRetryBackoff, err) }
 
 type snapshot[T any] struct {
-	fetched time.Time
+	fetched age.Stamp
 	value   T
 }
 
-// youngerAt reports whether snap exists and is younger than age at now.
-func (snap *snapshot[T]) youngerAt(now time.Time, age time.Duration) bool {
-	return snap != nil && now.Before(snap.fetched.Add(age))
+// youngerAt reports whether snap exists and is younger than limit at now.
+func (snap *snapshot[T]) youngerAt(now time.Time, limit time.Duration) bool {
+	return snap != nil && snap.fetched.Within(limit, now)
 }
 
 type fetcher[T any] func(ctx context.Context, now time.Time) (T, error)
@@ -141,7 +142,7 @@ func (c *cache[T]) refresh(ctx context.Context, now time.Time) (T, error) {
 		var zero T
 		return zero, err
 	}
-	c.snap.Store(&snapshot[T]{fetched: now, value: v})
+	c.snap.Store(&snapshot[T]{fetched: age.NewStamp(now), value: v})
 	c.backoff.Reset()
 	return v, nil
 }

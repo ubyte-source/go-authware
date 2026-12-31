@@ -13,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ubyte-source/go-authware/v2/internal/age"
 	"github.com/ubyte-source/go-authware/v2/internal/flight"
 )
 
@@ -265,7 +266,7 @@ func TestKeySourceKeyPausedClient(t *testing.T) {
 	})}
 	now, alg := time.Unix(testUnix, 1), mustAlgorithm(t, algRS256)
 	first, forced := newTestKeySource(paused), newTestKeySource(paused)
-	forced.sets.snap.Store(&snapshot[*jwkSet]{fetched: now, value: &jwkSet{}})
+	forced.sets.snap.Store(&snapshot[*jwkSet]{fetched: age.NewStamp(now), value: &jwkSet{}})
 	const sent = `send request: Get "` + testJWKSURL + `": waiting after a failed fetch`
 	for want, s := range map[string]*keySource{
 		"authware: verification keys unavailable: " + sent:                                                     first,
@@ -326,9 +327,9 @@ func TestKeySourceKeyFromErrorLog(t *testing.T) {
 			return nil, errUpstream
 		})}
 		s, alg := newKeySource(&cfg.OAuth, newIssuer(cfg)), mustAlgorithm(t, algRS256)
-		s.sets.snap.Store(&snapshot[*jwkSet]{fetched: time.Now(), value: set})
+		s.sets.snap.Store(&snapshot[*jwkSet]{fetched: age.NewStamp(time.Now()), value: set})
 		s.idp.metadata.snap.Store(&snapshot[*serverMetadata]{
-			fetched: time.Now(), value: &serverMetadata{jwksURI: testJWKSURL},
+			fetched: age.NewStamp(time.Now()), value: &serverMetadata{jwksURI: testJWKSURL},
 		})
 		logs.then = func() {
 			turn <- struct{}{}

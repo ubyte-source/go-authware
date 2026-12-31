@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ubyte-source/go-authware/v2/internal/age"
 	"github.com/ubyte-source/go-authware/v2/internal/flight"
 	"github.com/ubyte-source/go-authware/v2/internal/problems"
 	"github.com/ubyte-source/go-authware/v2/internal/retry"
@@ -71,24 +72,26 @@ func reportTo(log *slog.Logger) func(ctx context.Context, err error) {
 	}
 }
 
-// entry pairs a token with the instant it becomes due for refresh, a zero
-// refreshAt never coming due, and with the instant from which Invalidate may
-// drop a token again; an entry without a token marks a drop.
+// entry pairs a token with the ages at which it is due for refresh and expires, both
+// without a meaning for one that never expires, and with the instant from which
+// Invalidate may drop a token again; an entry without a token marks a drop.
 type entry struct {
-	tok       *Token
-	refreshAt time.Time
-	nextDrop  time.Time
+	tok      *Token
+	fetched  age.Stamp
+	nextDrop time.Time
+	due      time.Duration
+	lifetime time.Duration
 }
 
 // fresh reports whether e holds a token not yet due for refresh, reading the
-// clock only when e has a refresh instant.
+// clock only when the token expires.
 func (e *entry) fresh() bool {
-	return e.tok != nil && (e.refreshAt.IsZero() || time.Now().Before(e.refreshAt))
+	return e.tok != nil && (e.tok.Expires.IsZero() || e.fetched.Within(e.due, time.Now()))
 }
 
 // live reports whether e exists and holds a token that has not expired at now.
 func (e *entry) live(now time.Time) bool {
-	return e != nil && e.tok != nil && (e.tok.Expires.IsZero() || now.Before(e.tok.Expires))
+	return e != nil && e.tok != nil && (e.tok.Expires.IsZero() || e.fetched.Within(e.lifetime, now))
 }
 
 // CachedSource memoizes the tokens of a TokenSource until they are due for
@@ -195,10 +198,9 @@ func (c *CachedSource) fetch(ctx context.Context) (*Token, error) {
 	}
 	c.backoff.Reset()
 	tok = tok.shared()
-	e := &entry{tok: tok}
-	if !tok.Expires.IsZero() {
-		e.refreshAt = tok.Expires.Add(-min(c.settings.skew, tok.Expires.Sub(now)/skewDivisor))
-	}
+	lifetime := tok.Expires.Sub(now)
+	due := lifetime - min(c.settings.skew, lifetime/skewDivisor)
+	e := &entry{tok: tok, fetched: age.NewStamp(now), due: due, lifetime: lifetime}
 	for !c.replace(seen, e) {
 		seen = c.cur.Load()
 	}
