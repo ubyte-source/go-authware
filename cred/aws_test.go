@@ -1032,8 +1032,8 @@ const (
 // sixteenth name or the body hash of S3, whose path is read decoded, costs one more.
 func TestSigV4SignAllocs(t *testing.T) {
 	s := newTestSigV4(t, testService, "")
-	// request returns a bodiless GET of n query pairs whose header map, once
-	// signed, holds names names: X-Amz-Date, Authorization and X-<i> headers.
+	// request returns a bodiless GET of n query pairs whose header map, once signed,
+	// holds names names: X-Amz-Date, Authorization and others with the last ASCII byte.
 	request := func(n, names int) *http.Request {
 		pairs := make([]string, n)
 		for i := range pairs {
@@ -1041,7 +1041,7 @@ func TestSigV4SignAllocs(t *testing.T) {
 		}
 		r := newReq(t, http.MethodGet, "https://example.amazonaws.com/p?"+strings.Join(pairs, "&"), http.NoBody)
 		for i := range names - 2 {
-			r.Header.Set("X-"+strconv.Itoa(i), "v")
+			r.Header.Set("X-\x7f"+strconv.Itoa(i), "v")
 		}
 		return r
 	}

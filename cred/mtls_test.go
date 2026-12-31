@@ -115,8 +115,8 @@ func TestLoadClientTLSCleansCAFile(t *testing.T) {
 	missing := dir + "/./none"
 	_, err = LoadClientTLS(&ClientTLSConfig{CertFile: certFile, KeyFile: keyFile, CAFile: missing})
 	refusal := invalidConfig("read CA file: open " + filepath.Clean(missing) + ": " + syscall.ENOENT.Error())
-	if err == nil || !errors.Is(err, fs.ErrNotExist) || err.Error() != refusal {
-		t.Fatalf("CAFile %s: %v; want fs.ErrNotExist in %s", missing, err, refusal)
+	if !errors.Is(err, ErrInvalidConfig) || !errors.Is(err, fs.ErrNotExist) || err.Error() != refusal {
+		t.Fatalf("CAFile %s: %v; want ErrInvalidConfig and fs.ErrNotExist in %s", missing, err, refusal)
 	}
 }
 
