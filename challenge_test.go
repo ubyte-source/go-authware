@@ -101,10 +101,13 @@ func TestChallenge(t *testing.T) {
 }
 
 // TestChallengeHeaderAllocs renders in one allocation a challenge a byte longer than a
-// size class of the allocator, which room for a few bytes less would not hold.
+// size class of the allocator, which room for a few bytes less would not hold, whether
+// the names of its parameters are longer than their values or shorter.
 func TestChallengeHeaderAllocs(t *testing.T) {
-	const sizeClass = 240
-	e := insufficientScope([]string{"a", "b"})
-	realm := strings.Repeat("r", sizeClass+1-len(challengeHeader(schemeBearer, "", e, "https://m")))
-	assertAllocs(t, 1, func() { challengeHeader(schemeBearer, realm, e, "https://m") })
+	for sizeClass, e := range map[int]*authError{
+		48: failure(ErrMissingCredentials, "", nil), 240: insufficientScope([]string{"a", "b"}),
+	} {
+		realm := strings.Repeat("r", sizeClass+1-len(challengeHeader(schemeBearer, "", e, "https://m")))
+		assertAllocs(t, 1, func() { challengeHeader(schemeBearer, realm, e, "https://m") })
+	}
 }

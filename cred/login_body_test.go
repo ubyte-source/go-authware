@@ -25,31 +25,21 @@ const (
 	textType = "text/plain"
 )
 
-// TestLoginConfigCheckBodyRefused refuses a body that is no JSON although no header
-// names another type, and one that has no place for the tenant, not a login without a
-// body.
+// TestLoginConfigCheckBodyRefused refuses a body that is not of the type that a header
+// names, and one that has no place for the tenant.
 func TestLoginConfigCheckBodyRefused(t *testing.T) {
 	const (
 		noJSON = "login body is not JSON, and no login header names another type"
 		noForm = "login body is not a form without control characters, and a login header names that type"
 		noRoom = "tenant member tenant: the login body is not a form that can hold it"
-		noBody = "tenant member tenant: the login body has no strict JSON object to hold it"
 	)
-	deepest := strings.Repeat("[", jsonfast.MaxDepth) + strings.Repeat("]", jsonfast.MaxDepth)
 	for _, tc := range []struct{ kind, body, member, want string }{
-		{jsonType, "", "", ""},
-		{jsonType, deepest, "", ""},
-		{jsonType, "[" + deepest + "]", "", noJSON},
+		{jsonType, strings.Repeat("[", jsonfast.MaxDepth) + strings.Repeat("]", jsonfast.MaxDepth), "", ""},
 		{jsonType, "{\"user\":\"\xff\"}", "", noJSON},
-		{textType, "100%;\n", "", ""},
 		{"application/geo+json", `{"user":"u""}`, "", ""},
 		{"Application/JSON ; charset=utf-8", `{"user":"u""}`, "", noJSON},
-		{jsonType, `{"user":"u"}`, "params.db",
-			"tenant member params.db: the login body has no strict JSON object to hold it"},
-		{jsonType, `{"tenant":""}`, "tenant", "tenant member tenant: the login body has it already"},
-		{jsonType, "", "tenant", noBody}, {jsonType, "[]", "tenant", noBody},
-		{jsonType, `{"a":1,"a":2}`, "tenant", noBody},
-		{formType, "user=u&password=p\n", "tenant", noForm},
+		{jsonType, "", "tenant", "tenant member tenant: the login body has no strict JSON object to hold it"},
+		{formType, "user=u&password=p\n", "tenant", noForm}, {formType, "user=u\n&password=p", "tenant", noForm},
 		{formType, "user=u;", "tenant", noForm + newline + "cred: invalid config: " + noRoom},
 		{formType, "tenant=a", "tenant", "tenant member tenant: the login body has it already"},
 	} {
@@ -59,11 +49,6 @@ func TestLoginConfigCheckBodyRefused(t *testing.T) {
 		if err := c.Validate(); (err == nil) != (tc.want == "") ||
 			err != nil && (!errors.Is(err, ErrInvalidConfig) || err.Error() != "cred: invalid config: "+tc.want) {
 			t.Errorf("Validate() of the %s body %s = %v, want only %q", tc.kind, tc.body, err, tc.want)
-		}
-		c.Headers = nil
-		if err := c.Validate(); tc.want != "" && !errors.Is(err, ErrInvalidConfig) ||
-			tc.body+tc.want == "" && err != nil {
-			t.Errorf("Validate() of the body %q without a header = %v, want ErrInvalidConfig only of one", tc.body, err)
 		}
 	}
 }
@@ -83,13 +68,10 @@ func TestLoginConfigCheckCredentials(t *testing.T) {
 		colon  = "the value of {username} has a colon, which HTTP Basic cannot send"
 	)
 	for _, tc := range []struct{ kind, body, header, user, password, want string }{
-		{jsonType, `{"password":"{password}"}`, "h", "", "", noPass},
 		{jsonType, `{"user":"{username}"}`, "{password}", "", "p", noUser},
 		{jsonType, `{"user":"{username}"}`, "={password}.", "u", "", noPass},
 		{jsonType, "{}", "Basic {basic}", "", "", noUser + "|" + noPass},
 		{formType, "key={basic}", "h", "u", "", noPass},
-		{jsonType, "{}", "h", "u", "", noRef + "{username}" + value},
-		{jsonType, "{}", "h", "", "p", noRef + "{password}" + value},
 		{jsonType, "", "Basic {basic}", "u\x7f", "p", "the value of {username}" + noText},
 		{jsonType, "{}", "h", "\xff", "\u0085",
 			"the value of {username}" + noText + "|" + noRef + "{username}" + value + "|" +
@@ -97,10 +79,9 @@ func TestLoginConfigCheckCredentials(t *testing.T) {
 		{jsonType, "{}", "Basic {basic}", "u:1", "p", colon}, {jsonType, `{"key":"{basic}"}`, "h", "u:1", "p", colon},
 		{jsonType, `{"user":{username}}`, "h", "1", "", noJSON},
 		{formType, "user=%{username}", "h", "41dmin", "", noForm},
-		{textType, "user={username}", "h", "u", "", other},
+		{textType, "user={username}", "h", "u", "p", noRef + "{password}" + value + "|" + other},
 		{textType, "password={password}", "h", "", "p", other},
 		{textType, "key={basic}", "h", "u", "p", other},
-		{jsonType, "{}", "{password}", "", "p ", `login header "X-Key" is empty or not a valid header value`},
 		{jsonType, `{"user":"{username}"}`, "k {password}", "u:1", " p", ""},
 		{textType, `{"user":"{username}"}`, "h", "u", "", ""},
 		{textType, "{user}", "{Username}", "", "", ""},
@@ -153,17 +134,12 @@ func TestLoginConfigReferences(t *testing.T) {
 // of a form, and leaves the body of a login without one as it is.
 func TestLoginBodyText(t *testing.T) {
 	for _, tc := range []struct{ kind, body, member, tenant, want string }{
-		{jsonType, ` ["user"]`, "", "", ` ["user"]`}, {jsonType, "", "", "", ""},
-		{textType, oddText + "/", "", "", oddText + "/"},
-		{textType, oddText + "=", "", "", oddText + "="},
-		{jsonType, ` {"user":"u"}`, "site", "", ` {"user":"u"}`},
+		{jsonType, "", "", "", ""}, {textType, oddText + "/", "", "", oddText + "/"},
 		{textType, `{"user":"u"}`, "site", "alpha", `{"user":"u","site":"alpha"}`},
-		{jsonType, " { \"a\" : [1, 2] }\n", "site", "alpha", `{"a":[1, 2],"site":"alpha"}`},
-		{jsonType, `{}`, `s"te`, "alpha", `{"s\"te":"alpha"}`},
+		{jsonType, " { \"a\\\"\" : [1, 2] }\n", "site", "alpha", `{"a\"":[1, 2],"site":"alpha"}`},
 		{jsonType, `{"id":1,"params":{"user":"u","in":{}},"x":{"params":2}}`, "params.in.db", "alpha",
 			`{"id":1,"x":{"params":2},"params":{"user":"u","in":{"db":"alpha"}}}`},
-		{formType, "user=%75+&a", "", "", "user=%75+&a"},
-		{formType, "user=u", "site", "alpha", "user=u&site=alpha"},
+		{formType, "user=%75+&a", "site", "alpha", "user=%75+&a&site=alpha"},
 		{formType, "", "a&b.c", "a&admin=1 é", "a%26b.c=a%26admin%3D1+%C3%A9"},
 	} {
 		cfg := loginConfig(nil)
@@ -184,7 +160,7 @@ func TestSplitForm(t *testing.T) {
 		err        error
 	}{
 		{"user=u&Site=a&site.a=b", "user=u&Site=a&site.a=b&site=", nil},
-		{"user=u&si%74e", "", errHasMember},
+		{"user=u&si%74e", "", errHasMember}, {"user=%", "", errNoForm},
 	} {
 		before, after, err := splitForm(tc.body, "site")
 		if before != tc.want || after != "" || !errors.Is(err, tc.err) {

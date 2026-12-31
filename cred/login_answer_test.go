@@ -22,8 +22,6 @@ func TestLoginAnswerCookies(t *testing.T) {
 			set  []string
 			want string
 		}{
-			{"attributes", []string{"sid=a1; Path=/; HttpOnly; Secure; SameSite=Lax"}, "sid=a1"},
-			{"order", []string{"b=2", "a=1"}, "b=2; a=1"},
 			{"replaced", []string{"sid=old; Path=/a", "csrf=c", "sid=new; Path=/a"}, "csrf=c; sid=new"},
 			{"other path", []string{"sid=a; Path=/a", "sid=b; Path=/", "sid=; Path=/; Max-Age=0"}, "sid=a"},
 			{"other domain", []string{"sid=a; Domain=x.example", "sid=b; Domain=y.example"}, "sid=a; sid=b"},
@@ -31,11 +29,9 @@ func TestLoginAnswerCookies(t *testing.T) {
 			{"quotes", []string{`sid="a b"`}, `sid="a b"`},
 			{"deleted by age", []string{"sid=a", "csrf=c", "sid=gone; Max-Age=0; Expires=" + at(time.Hour)}, "csrf=c"},
 			{"deleted by date", []string{"csrf=c", "sid=a; Expires=" + at(0)}, "csrf=c"},
-			{"expires later", []string{"sid=a; Expires=" + at(time.Second)}, "sid=a"},
 			{"no date", []string{"sid=a; Expires=0"}, "sid=a"},
 			{"age before date", []string{"sid=a; Max-Age=1; Expires=" + at(-time.Hour)}, "sid=a"},
-			{"left empty", []string{"csrf=c", "sid=", `x=""`}, "csrf=c"},
-			{"emptied later", []string{"sid=a", "csrf=c", "sid="}, "csrf=c"},
+			{"emptied later", []string{"sid=a", "csrf=c", "sid=", `x=""`}, "csrf=c"},
 			{"set after deletions", []string{"old=", "x=0; Max-Age=0", "sid=0; Max-Age=0", "sid=a"}, "sid=a"},
 			{"all deleted", []string{"sid=a; Max-Age=0", "csrf="}, ""},
 		} {

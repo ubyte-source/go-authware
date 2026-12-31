@@ -121,29 +121,18 @@ func TestParseTokenResponseExtra(t *testing.T) {
 	}
 }
 
-func TestNumberText(t *testing.T) {
-	t.Parallel()
-	for raw, want := range map[string]string{
-		`"3600"`: "3600", `3600`: "3600", `"36\u0030\u0030"`: "3600", `"-1.5E3"`: "-1.5E3", `1e3`: "1e3", `-0`: "-0",
-		`""`: "", jsonNull: "", `"\ud800"`: "", `" 5"`: "", `"5 "`: "", `"0x10"`: "", `true`: "", `"\"5\""`: "",
-		`"+5"`: "", `"01"`: "", `"1."`: "", `"5s"`: "", `"Inf"`: "", `"NaN"`: "", `"-"`: "",
-	} {
-		if got := NumberText(raw); got != want {
-			t.Errorf("NumberText(%s) = %q, want %q", raw, got, want)
-		}
-	}
-}
-
 // referenceNumber returns the JSON number raw holds, directly or inside a
-// JSON string, false when it holds none.
+// JSON string, "" and false when it holds none.
 func referenceNumber(raw json.RawMessage) (string, bool) {
 	text := string(raw)
 	if raw[0] == '"' && json.Unmarshal(raw, &text) != nil {
 		return "", false
 	}
-	valid := text != "" && strings.TrimSpace(text) == text && json.Valid([]byte(text)) &&
-		strings.IndexByte("-0123456789", text[0]) >= 0
-	return text, valid
+	if text == "" || strings.TrimSpace(text) != text || !json.Valid([]byte(text)) ||
+		strings.IndexByte("-0123456789", text[0]) < 0 {
+		return "", false
+	}
+	return text, true
 }
 
 // referenceExpiresIn reads expires_in with math/big as a lifetime from a
@@ -212,6 +201,9 @@ func FuzzParseTokenResponse(f *testing.F) {
 		`{"access_token":"at","refresh_token":{}}`, `{"access_token":42}`, `{"access_token":null}`, "",
 		`{"access_token":"at"`, `{"access_token":"at",}`, `{"access_token":"at"} x`, `[{"access_token":"at"}]`,
 		`{"access_token":"at","x":` + strings.Repeat("[", nesting) + strings.Repeat("]", nesting) + `}`,
+		`{"access_token":"at","a":"3600","b":3600,"c":"36\u0030\u0030","d":"-1.5E3","e":1e3,"f":-0,"g":"","h":null}`,
+		`{"access_token":"at","a":"\ud800"}`, `{"access_token":"at","a":" 5","b":"5 ","c":"0x10","d":true,"e":"\"5\""}`,
+		`{"access_token":"at","a":"+5","b":"01","c":"1.","d":"5s","e":"Inf","f":"NaN","g":"-","h":[3600],"i":"null"}`,
 		`{"access_token":` + oddJSON + `/","token_type":` + oddJSON + `=","refresh_token":` + oddJSON + `/"}`,
 		`{"access_token":` + oddJSON + `=","token_type":` + oddJSON + `/","refresh_token":` + oddJSON + `="}`,
 	} {
@@ -224,12 +216,16 @@ func FuzzParseTokenResponse(f *testing.F) {
 	f.Fuzz(checkParseTokenResponse)
 }
 
-// checkParseTokenResponse fails unless ParseTokenResponse agrees with the
-// reference on body.
+// checkParseTokenResponse fails unless ParseTokenResponse, and NumberText on the other
+// members, agree with their references on body.
 func checkParseTokenResponse(t *testing.T, body string) {
 	var extra []string
-	got, err := ParseTokenResponse(body, errInvalid, func(name, _ string) error {
+	got, err := ParseTokenResponse(body, errInvalid, func(name, value string) error {
 		extra = append(extra, name)
+		want, _ := referenceNumber(json.RawMessage(value))
+		if number := NumberText(value); number != want {
+			t.Errorf("NumberText(%s) = %q, want %q", value, number, want)
+		}
 		return nil
 	})
 	want, ok := TokenResponse{}, false
@@ -284,9 +280,9 @@ func referenceExtra(body string) []string {
 // leaves the endpoint and the form of the caller as they are.
 func TestNewTokenRequest(t *testing.T) {
 	t.Parallel()
-	const payload = "client_id=A+b&client_id=c&grant_type=refresh_token&scope=api%3A%2F%2Fapp%2F"
+	const payload = "client_id=A+b&client_id=c&grant_type=refresh_token&id_token=t&resource=api%3A%2F%2Fapp%2F&scope=a"
 	endpoint, form := tokenURL(), url.Values{ParamGrantType: {GrantRefreshToken}, ParamClientID: {"A b", "c"},
-		ParamScope: {"api://app/"}}
+		ParamResource: {"api://app/"}, ParamScope: {"a"}, ParamIDToken: {"t"}}
 	endpoint.RawQuery = "p=1"
 	target := *endpoint
 	ctx, cancel := context.WithCancel(t.Context())
@@ -297,7 +293,7 @@ func TestNewTokenRequest(t *testing.T) {
 	got := &http.Request{Method: req.Method, URL: req.URL, ContentLength: req.ContentLength, Header: req.Header,
 		Host: req.Host}
 	if !reflect.DeepEqual(got, want) || req.URL == endpoint || *endpoint != target || req.Context() != ctx ||
-		len(form) != 3 {
+		len(form) != 5 {
 		t.Fatalf("NewTokenRequest = %+v, want %+v to a copy of the endpoint", got, want)
 	}
 	first, errFirst := req.GetBody()

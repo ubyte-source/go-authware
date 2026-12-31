@@ -142,47 +142,6 @@ func TestParseJWSBuffer(t *testing.T) {
 	}
 }
 
-func TestParseHeader(t *testing.T) {
-	tests := []struct {
-		header     string
-		want       error
-		kid        string
-		accessType bool
-	}{
-		{`{"alg":"RS256","kid":"k` + escape('\u00e9') + `"}`, nil, "k\u00e9", false},
-		{`{"alg":"ES256","typ":"jwt"}`, nil, "", false},
-		{`{"alg":"ES256","typ":"AT+JWT"}`, nil, "", true},
-		{`{"alg":"HS256","jku":"https://evil.example","x5u":"x","jwk":{},"x5c":[],"b64":false,"cty":"JWT"}`, nil, "",
-			false},
-		{`{"alg":"ES256","typ":"Application/JWT"}`, nil, "", false},
-		{`{"alg":"ES256","typ":"logout+jwt"}`, errTokenType, "", false},
-		{`{"alg":"ES256","typ":"at+jwt;x=1"}`, errTokenType, "", false},
-		{`{"alg":"ES256","typ":"application/xat+jwt"}`, errTokenType, "", false},
-		{`{"alg":"ES256","typ":"application/jose"}`, errTokenType, "", false},
-		{`{"alg":"HS256"}x`, errHeaderShape, "", false},
-	}
-	for _, tc := range tests {
-		h, err := parseHeader(tc.header)
-		switch text := headerRefusal(tc.want); {
-		case !errors.Is(err, tc.want):
-			t.Errorf("parseHeader(%s) = %v, want %v", tc.header, err, tc.want)
-		case err != nil && (h != (joseHeader{}) || tokenText(err) != text):
-			t.Errorf("parseHeader(%s) = %+v, %v, want the zero header and a refusal the client reads as %q", tc.header,
-				h, err, text)
-		case err == nil && (h.kid != tc.kid || h.accessType != tc.accessType):
-			t.Errorf("parseHeader(%s) = %+v, want kid %q and access type %v", tc.header, h, tc.kid, tc.accessType)
-		}
-	}
-}
-
-// headerRefusal returns what the client reads when parseHeader fails with err.
-func headerRefusal(err error) string {
-	if errors.Is(err, errTokenType) || errors.Is(err, errCriticalHeader) {
-		return err.Error()
-	}
-	return "malformed token"
-}
-
 // TestParseHeaderQuotesWhatItRefuses names an alg or a typ that a token made up in the
 // refusal, which a log may hold, without the line break in it.
 func TestParseHeaderQuotesWhatItRefuses(t *testing.T) {
@@ -209,8 +168,8 @@ func TestJOSEHeaderSetTypeAllocs(t *testing.T) {
 	})
 }
 
-// FuzzParseHeader checks every decoded header against referenceHeader: the
-// alg, kid and access type of a header it accepts, else its refusal class.
+// FuzzParseHeader checks every decoded header against referenceHeader: the alg, kid and
+// access type of a header it accepts, else its refusal class, which the client reads.
 func FuzzParseHeader(f *testing.F) {
 	for _, s := range []string{
 		`{"alg":"HS256"}`, `{"alg":"RS256","kid":"a","typ":"at+jwt"}`, `{"alg":"ES256","crit":[]}`,
@@ -219,11 +178,18 @@ func FuzzParseHeader(f *testing.F) {
 		`{"alg":"HS256","x":{"a":1,"a":1}}`, `{"alg":"HS256","x":1e400,"y":[{"a":-1E+999}]}`,
 		`{"alg":"HS256","alg":"HS256"}`, `{"alg":"HS256"`, `{"alg":"HS256","kid":"` + "\xff" + `"}`,
 		`{"alg":"HSxx6"}`, `{"alg":"HS256","crit":"x"}`, `{"alg":"HS256","crit":{}}`,
+		`{"alg":"ES256","typ":"AT+JWT"}`, `{"alg":"ES256","typ":"Application/JWT"}`, `{"alg":"HS256"}x`,
+		`{"alg":"ES256","typ":"logout+jwt"}`, `{"alg":"ES256","typ":"at+jwt;x=1"}`,
+		`{"alg":"ES256","typ":"application/xat+jwt"}`, `{"alg":"ES256","typ":"application/jose"}`,
+		`{"alg":"HS256","jku":"https://evil.example","x5u":"x","jwk":{},"x5c":[],"b64":false,"cty":"JWT"}`,
 	} {
 		f.Add([]byte(s))
 	}
+	for _, name := range near(algHS256) {
+		f.Add([]byte(mustJSON(f, map[string]string{memberAlg: name})))
+	}
 	for _, header := range []string{`{"alg":"HS256","kid":"a","typ":"at+jwt"}`, `{"alg":"HS256","crit":["b64"]}`} {
-		for _, doc := range variations(f, header) {
+		for _, doc := range append(variations(f, header), spelledOut(header)) {
 			f.Add([]byte(doc))
 		}
 	}
@@ -231,7 +197,8 @@ func FuzzParseHeader(f *testing.F) {
 		h, err := parseHeader(string(data))
 		want, wantErr := referenceHeader(string(data))
 		got := referenceJOSE{algName: h.alg.name, kid: h.kid, accessType: h.accessType}
-		if !errors.Is(err, wantErr) || (wantErr == nil) != (err == nil) || got != want {
+		if !errors.Is(err, wantErr) || (wantErr == nil) != (err == nil) || got != want ||
+			err != nil && tokenText(err) != wantErr.Error() {
 			t.Fatalf("parseHeader(%q) = %+v, %v; want %+v, %v", data, got, err, want, wantErr)
 		}
 	})

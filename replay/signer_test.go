@@ -4,15 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -25,18 +26,19 @@ import (
 	"github.com/ubyte-source/go-authware/v2/secret"
 )
 
-// Literals of the signer tests: the nonces drawn and a body.
+// Literals of the signer tests: the requests signed at once and a body.
 const (
-	nonceDraws  = 1000
+	signings    = 1000
 	testPayload = "payload"
 )
 
 // TestNewSigner refuses a key under 32 bytes, and signs with all of a longer one.
 func TestNewSigner(t *testing.T) {
 	t.Parallel()
+	const short = "replay: invalid config: key shorter than 32 bytes"
 	for _, key := range []secret.Value{secret.New(testKeyRaw[1:]), {}} {
-		if _, err := NewSigner(key); !errors.Is(err, ErrShortKey) {
-			t.Fatalf("%d-byte key: err = %v, want ErrShortKey", key.Len(), err)
+		if s, err := NewSigner(key); s != nil || !errors.Is(err, ErrShortKey) || err.Error() != short {
+			t.Fatalf("NewSigner(%d-byte key) = %v, %v, want nil, %s", key.Len(), s, err, short)
 		}
 	}
 	for _, tc := range []struct {
@@ -63,54 +65,46 @@ func TestNewSigner(t *testing.T) {
 	}
 }
 
-// TestSignerSignMatchesTheReference signs at the second of the clock with a
-// nonce of 32 lowercase hex digits and the reference signature of the request.
+// TestSignerSignMatchesTheReference signs as the reference does, with the second in
+// which the body ends, here by a nanosecond, as the timestamp, and keeps the host.
 func TestSignerSignMatchesTheReference(t *testing.T) {
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		s := newTestSigner(t)
-		names := envelopeNames()
-		for _, tc := range []struct{ method, target, body string }{
-			{http.MethodGet, "https://api.example./v1/./items?b=2&a=1", ""},
-			{http.MethodPost, "https://API.Example:443/a%20b/c/?x=%2F", `{"a":1}`},
-		} {
-			r := signedRequest(t, s, tc.method, tc.target, tc.body)
-			ts, nonce := r.Header.Values(names[0]), r.Header.Values(names[1])
-			if len(ts) != 1 || ts[0] != strconv.Itoa(testUnix) || len(nonce) != 1 || !lowerHex32.MatchString(nonce[0]) {
-				t.Fatalf("%s %s: timestamp %q and nonce %q, want %d and 32 hex digits", tc.method,
-					tc.target, ts, nonce, testUnix)
+	for _, tc := range []struct{ method, target, body string }{
+		{http.MethodPost, "https://api.example./v1/./items?b=2&a=1", ""},
+		{http.MethodPut, "http://[fe80::1%25en%2531]:8080/p", oneByte},
+		{http.MethodGet, "https://API.Example:443/a%20b/c/?x=%2F", `{"a":1}`},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			r := newRequest(t, tc.method, tc.target, "")
+			late := stall(func() { time.Sleep(2*time.Second - time.Nanosecond) })
+			r.Body = io.NopCloser(io.MultiReader(late, strings.NewReader(tc.body)))
+			if err := newTestSigner(t).Sign(t.Context(), r); err != nil {
+				t.Fatalf("Sign = %v, want nil", err)
 			}
-			want := referenceSignature(r, []byte(tc.body), ts[0], nonce[0])
-			if got := r.Header.Values(names[2]); len(got) != 1 || got[0] != want ||
-				!strings.Contains(tc.target, "//"+r.Host+"/") {
-				t.Errorf("%s %s: signature %q and host %s, want %s and the host kept", tc.method, tc.target, got,
-					r.Host, want)
+			names, ts := envelopeNames(), strconv.Itoa(testUnix+1)
+			want := referenceSignature(r, []byte(tc.body), ts, r.Header.Get(names[1]))
+			if r.Header.Get(names[0]) != ts || r.Header.Get(names[2]) != want || r.Host != r.URL.Host {
+				t.Errorf("%s %s: headers %v and host %s, want the timestamp %s, the signature %s and the host kept",
+					tc.method, tc.target, r.Header, r.Host, ts, want)
 			}
-		}
-	})
+		})
+	}
 }
 
-// TestSignerSignNonceUnique draws nonces of 32 lowercase hex digits that never repeat,
-// each of whose bits takes both values.
-func TestSignerSignNonceUnique(t *testing.T) {
-	t.Parallel()
+// TestSignerSignNonce signs each request with the next 16 bytes of crypto/rand, in
+// lowercase hex, as its nonce.
+func TestSignerSignNonce(t *testing.T) {
+	source := rand.Reader
+	t.Cleanup(func() { rand.Reader = source })
+	var drawn bytes.Buffer
+	rand.Reader = io.TeeReader(source, &drawn)
 	s := newTestSigner(t)
-	seen := make(map[string]bool, nonceDraws)
-	var ones, zeros [nonceSize]byte
-	for range nonceDraws {
-		n := signedRequest(t, s, http.MethodGet, testURL, "").Header.Get(HeaderNonce)
-		b, err := hex.DecodeString(n)
-		if err != nil || !lowerHex32.MatchString(n) || seen[n] {
-			t.Fatalf("nonce = %q, seen before %t, want 32 fresh lowercase hex digits per request", n, seen[n])
+	for range 2 {
+		got := signedRequest(t, s, http.MethodGet, testURL, "").Header.Get(HeaderNonce)
+		if want := hex.EncodeToString(drawn.Next(nonceSize)); got != want || drawn.Len() != 0 {
+			t.Fatalf("nonce = %q with %d bytes more drawn, want %q, the 16 bytes that crypto/rand gives", got,
+				drawn.Len(), want)
 		}
-		seen[n] = true
-		for i := range b {
-			ones[i], zeros[i] = ones[i]|b[i], zeros[i]|^b[i]
-		}
-	}
-	every := [nonceSize]byte(bytes.Repeat([]byte{math.MaxUint8}, nonceSize))
-	if ones != every || zeros != every {
-		t.Fatalf("bits set in some nonce %x and clear in some %x, want all of both", ones, zeros)
 	}
 }
 
@@ -123,7 +117,7 @@ func TestSignerSignConcurrent(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	var wg sync.WaitGroup
-	for i := range nonceDraws {
+	for i := range signings {
 		n := strconv.Itoa(i)
 		r := newRequest(t, http.MethodPost, testURL+n, n)
 		wg.Go(func() {
@@ -161,13 +155,13 @@ func TestSignerSignRefusesAHostNetHTTPAlters(t *testing.T) {
 	t.Parallel()
 	const valid = "h.example"
 	s := newTestSigner(t)
+	signed := signedRequest(t, s, http.MethodGet, testURL, "").Header
 	refuses := func(r *http.Request) {
 		t.Helper()
-		r.Body = errBody{}
-		if err := s.Sign(t.Context(), r); !errors.Is(err, ErrInvalidHost) || !errors.Is(err, ErrRejected) ||
-			r.Header != nil {
-			t.Errorf("Sign(host %q, URL %v) = %v, header %v; want ErrInvalidHost and no header", r.Host, r.URL, err,
-				r.Header)
+		r.Header, r.Body = signed.Clone(), errBody{}
+		if err := s.Sign(t.Context(), r); !errors.Is(err, ErrInvalidHost) || !reflect.DeepEqual(r.Header, signed) {
+			t.Errorf("Sign(host %q, URL %v) = %v, header %v; want ErrInvalidHost and the header %v", r.Host, r.URL, err,
+				r.Header, signed)
 		}
 	}
 	for _, host := range []string{
@@ -179,36 +173,8 @@ func TestSignerSignRefusesAHostNetHTTPAlters(t *testing.T) {
 	refuses(&http.Request{Host: valid, URL: &url.URL{Scheme: "https", Opaque: "//b\u00fccher.example/"}})
 }
 
-// TestSignerSignZoneHost signs requests to IPv6 literal hosts with and without a
-// zone, a zone holding a "%" included, sends them through net/http's wire form
-// and verifies what a server reads.
-func TestSignerSignZoneHost(t *testing.T) {
-	t.Parallel()
-	s, v := newTestSigner(t), newTestVerifier(t)
-	for _, target := range []string{
-		"http://[fe80::1%25eth0]:8080/p", "http://[fe80::1%25en%2531]/p", "http://[fe80::1%25a%25b]:8080/p",
-		"http://[::1]:8080/p",
-	} {
-		r := signedRequest(t, s, http.MethodGet, target, "")
-		got := received(t, r)
-		if err := v.Verify(t.Context(), got); err != nil {
-			t.Errorf("Signer godoc: \"signing a valid ASCII host with its letters lowercased and without an "+
-				"IPv6 zone\": signed %q, received %q: Verify = %v, want nil", r.URL.Host, got.Host, err)
-		}
-	}
-}
-
-// received returns the request a server reads from what net/http writes for r.
-func received(t *testing.T, r *http.Request) *http.Request {
-	t.Helper()
-	got, err := onWire(r)
-	if err != nil {
-		t.Fatalf("request on the wire = %v, want one", err)
-	}
-	return got
-}
-
-// onWire is received for a request that net/http may refuse to write or to read.
+// onWire returns the request a server reads from what net/http writes for r, which it
+// may refuse to write or to read.
 func onWire(r *http.Request) (*http.Request, error) {
 	var wire bytes.Buffer
 	if err := r.Write(&wire); err != nil {
@@ -271,8 +237,11 @@ func TestSignerSignOpaque(t *testing.T) {
 	if err := newTestSigner(t).Sign(t.Context(), r); err != nil {
 		t.Fatalf("Sign = %v, want nil", err)
 	}
-	got := received(t, r)
-	if err := newTestVerifier(t).Verify(t.Context(), got); err != nil {
+	got, err := onWire(r)
+	if err != nil {
+		t.Fatalf("request on the wire = %v, want one", err)
+	}
+	if err = newTestVerifier(t).Verify(t.Context(), got); err != nil {
 		t.Errorf("Verify = %v, want nil", err)
 	}
 	if b, err := io.ReadAll(got.Body); err != nil || string(b) != testPayload {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"hash"
 	"io"
 	"math"
 	"net/http"
@@ -74,17 +75,26 @@ func textOf(t *testing.T, body io.ReadCloser) string {
 	return string(text)
 }
 
+// TestDigesterDigestStreams digests the GetBody copy of each body for itself, also
+// after one cut short, closes it once and leaves r.Body alone.
 func TestDigesterDigestStreams(t *testing.T) {
 	t.Parallel()
 	var d Digester
-	sent := &trackedBody{Reader: strings.NewReader("sent")}
-	large := strings.Repeat("0123456789", largeRepeats)
-	fresh := &trackedBody{Reader: iotest.HalfReader(strings.NewReader(large))}
-	r := outbound(t, sent)
-	r.GetBody = func() (io.ReadCloser, error) { return fresh, nil }
-	got, err := d.Digest(r, int64(len(large)), errTooLarge)
-	if err != nil || got != digest(large) || fresh.closes != 1 || sent.closes != 0 || r.Body != sent {
-		t.Fatalf("Digest = %x, %v, want the digest of the GetBody copy, read in full, with r.Body untouched", got, err)
+	for _, in := range []string{"first", "", strings.Repeat("0123456789", largeRepeats)} {
+		sent, fresh := &trackedBody{Reader: strings.NewReader("sent")}, &trackedBody{Reader: strings.NewReader(in)}
+		r := outbound(t, sent)
+		r.GetBody = func() (io.ReadCloser, error) { return fresh, nil }
+		got, err := d.Digest(r, int64(len(in)), errTooLarge)
+		if err != nil || got != digest(in) || fresh.closes != 1 || sent.closes != 0 || r.Body != sent {
+			t.Fatalf("Digest(%.5q) = %x, %v after %d closes, want its digest after 1 with r.Body untouched", in, got,
+				err, fresh.closes)
+		}
+		r.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(io.MultiReader(strings.NewReader("cut"), iotest.ErrReader(errSigner))), nil
+		}
+		if _, err = d.Digest(r, wideLimit, errTooLarge); !errors.Is(err, errSigner) {
+			t.Fatalf("Digest of a body cut short = %v, want the failure of its reader", err)
+		}
 	}
 }
 
@@ -155,27 +165,23 @@ func TestDigesterDigestRejects(t *testing.T) {
 	}
 }
 
-// TestDigesterDigestReuses digests each body for itself, also after one cut short.
-func TestDigesterDigestReuses(t *testing.T) {
-	t.Parallel()
-	var d Digester
-	for _, in := range []string{"first", "", "third"} {
-		r := outbound(t, strings.NewReader("x"))
-		r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(in)), nil }
-		if got, err := d.Digest(r, wireLimit, errTooLarge); got != digest(in) || err != nil {
-			t.Fatalf("Digest(%q) after other bodies = %x, %v, want its own digest", in, got, err)
-		}
-		r.GetBody = func() (io.ReadCloser, error) {
-			return io.NopCloser(io.MultiReader(strings.NewReader("cut"), iotest.ErrReader(errSigner))), nil
-		}
-		if _, err := d.Digest(r, wireLimit, errTooLarge); !errors.Is(err, errSigner) {
-			t.Fatalf("Digest of a body cut short = %v, want the failure of its reader", err)
-		}
-	}
+// overlapped is a hash that runs meanwhile before its first sum.
+type overlapped struct {
+	hash.Hash
+
+	meanwhile func()
+}
+
+func (h *overlapped) Sum(b []byte) []byte {
+	meanwhile := h.meanwhile
+	h.meanwhile = func() {}
+	meanwhile()
+	return h.Hash.Sum(b)
 }
 
 // TestDigesterDigestOverlapping digests a body while the copy of another is opened, in
-// several goroutines at once: each gets its own digest.
+// several goroutines at once, and while the sum of another is taken: each gets its own
+// digest. It repeats as the race detector drops one pooled value in four.
 func TestDigesterDigestOverlapping(t *testing.T) {
 	t.Parallel()
 	var d Digester
@@ -186,9 +192,14 @@ func TestDigesterDigestOverlapping(t *testing.T) {
 			t.Errorf("Digest(%s) = %x, %v, want its own digest", body, got, err)
 		}
 	}
+	none := func() {}
+	for range 8 {
+		d.pool.Put(&digestState{h: &overlapped{Hash: sha256.New(), meanwhile: func() { check("inner", none) }}})
+		check("outer", none)
+	}
 	var wg sync.WaitGroup
 	for range 16 {
-		wg.Go(func() { check("outer", func() { check("inner", func() {}) }) })
+		wg.Go(func() { check("outer", func() { check("inner", none) }) })
 	}
 	wg.Wait()
 }
@@ -223,10 +234,13 @@ const (
 // errTooLarge above it, for a body read in pieces of every size, from its copy or
 // buffered without GetBody.
 func FuzzDigesterDigest(f *testing.F) {
-	f.Add([]byte(atLimit), uint16(testLimit), byte(0), false)
-	f.Add([]byte(pastLimit), uint16(testLimit), byte(1), true)
-	f.Add([]byte(pastLimit), uint16(testLimit), byte(0), false)
-	f.Add([]byte(atLimit), uint16(testLimit), byte(0), true)
+	for _, buffered := range []bool{false, true} {
+		for piece := range byte(2) {
+			f.Add([]byte(atLimit), uint16(testLimit), piece, buffered)
+			f.Add([]byte(pastLimit), uint16(testLimit), piece, buffered)
+			f.Add([]byte("1"), uint16(0), piece, buffered)
+		}
+	}
 	f.Add(bytes.Repeat([]byte("x"), overHint), uint16(overHint), byte(seedChunk), false)
 	f.Fuzz(func(t *testing.T, body []byte, limit uint16, piece byte, buffered bool) {
 		var d Digester

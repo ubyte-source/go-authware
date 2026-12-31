@@ -14,7 +14,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -172,68 +171,6 @@ func TestFacadeServeTokenRejects(t *testing.T) {
 	}
 }
 
-// TestFacadeServeTokenUpstreamFailures answers 503 when the provider redirects the
-// relay, which is not followed, and when discovery fails, which the issuer logs.
-func TestFacadeServeTokenUpstreamFailures(t *testing.T) {
-	var elsewhere atomic.Int32
-	evil := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { elsewhere.Add(1) })
-	redirect := func(status int) func(*fakeIDP) {
-		return func(idp *fakeIDP) {
-			idp.answer = func(w http.ResponseWriter, r *http.Request) {
-				http.Redirect(w, r, "https://evil.example/steal", status)
-			}
-		}
-	}
-	const relayFailed = "authware: token relay failed"
-	for name, tc := range map[string]struct {
-		setup func(*fakeIDP)
-		msg   string
-		cause error
-	}{
-		"found":              {redirect(http.StatusFound), relayFailed, errUpstreamStatus},
-		"see other":          {redirect(http.StatusSeeOther), relayFailed, errUpstreamStatus},
-		"temporary redirect": {redirect(http.StatusTemporaryRedirect), relayFailed, errUpstreamStatus},
-		"discovery": {func(idp *fakeIDP) {
-			idp.doc = func() (int, string) { return http.StatusNotFound, "" }
-		}, "authware: metadata fetch failed", errDiscovery},
-	} {
-		synctest.Test(t, func(t *testing.T) {
-			idp := newFakeIDP(t)
-			tc.setup(idp)
-			var logs logCapture
-			cfg := facadeConfig(idp)
-			cfg.HTTPClient = &http.Client{Transport: hostTransport{testIDPHost: idp, "evil.example": evil}}
-			cfg.ErrorLog = slog.New(&logs)
-			w := postToken(t, testFacade(t, cfg), codeExchange().Encode(), oauthwire.FormContentType)
-			synctest.Wait()
-			if !unavailableAnswer(t, w) || elsewhere.Load() != 0 || !logs.warned(tc.msg, tc.cause) {
-				t.Errorf("%s: token = %d %v %s after %d requests elsewhere, logged %+v; want the 503 to retry in 30s, "+
-					"none elsewhere and %q", name, w.Code, w.Header(), w.Body, elsewhere.Load(), logs.logged(), tc.msg)
-			}
-		})
-	}
-}
-
-// TestFacadeServeTokenPassesTheContext discovers, relays and warns of an oversized
-// answer under the context of the request.
-func TestFacadeServeTokenPassesTheContext(t *testing.T) {
-	idp := newFakeIDP(t)
-	idp.answer = func(w http.ResponseWriter, _ *http.Request) {
-		writeBody(t, w, string(make([]byte, mib+1)))
-	}
-	var sends atomic.Int32
-	logs := &logCapture{}
-	cfg := facadeConfig(idp)
-	cfg.HTTPClient.Transport, cfg.ErrorLog = markCounting(&sends, cfg.HTTPClient.Transport), slog.New(logs)
-	r := tokenRequest(t, codeExchange().Encode(), oauthwire.FormContentType).WithContext(marked(t))
-	w := serve(http.HandlerFunc(testFacade(t, cfg).serveToken), r)
-	if got := logs.logged(); w.Code != http.StatusServiceUnavailable || sends.Load() != 2 ||
-		len(got) != 1 || !got[0].inMarked || !errors.Is(got[0].err, errBodyTooLarge) {
-		t.Fatalf("token = %d after %d marked requests, logged %+v; want 503 after the discovery and the relay, "+
-			"warned of errBodyTooLarge under the request's context", w.Code, sends.Load(), got)
-	}
-}
-
 // onTokenPost answers the token request of cfg with rt and fails tb when another comes;
 // it sends every other request through the transport cfg had.
 func onTokenPost(tb testing.TB, cfg *Config, rt roundTripFunc) {
@@ -251,33 +188,41 @@ func onTokenPost(tb testing.TB, cfg *Config, rt roundTripFunc) {
 	})}
 }
 
-// TestFacadeServeTokenStalls stalls the upstream token endpoint: the relay
-// gives up after exactly FetchTimeout, or at once when the client leaves.
+// TestFacadeServeTokenStalls stalls the relay, which gives up after exactly
+// FetchTimeout, or at once when the client leaves, then or while the discovery stalls.
 func TestFacadeServeTokenStalls(t *testing.T) {
 	for name, tc := range map[string]struct {
-		want  time.Duration
-		leave bool
-	}{"timeout": {want: wantFetchTimeout}, "client gone": {leave: true}} {
-		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				ctx, cancel := context.WithCancel(t.Context())
-				defer cancel()
-				cfg := facadeConfig(newFakeIDP(t))
-				onTokenPost(t, cfg, func(r *http.Request) (*http.Response, error) {
-					if tc.leave {
-						cancel()
-					}
-					return stall(r)
-				})
-				f := testFacade(t, cfg)
-				r := tokenRequest(t, codeExchange().Encode(), oauthwire.FormContentType).WithContext(ctx)
-				start := time.Now()
-				w := serve(http.HandlerFunc(f.serveToken), r)
-				if elapsed := time.Since(start); !unavailableAnswer(t, w) || elapsed != tc.want {
-					t.Fatalf("token = %d %v %s after %v, want the 503 to retry in 30s after %v", w.Code, w.Header(),
-						w.Body, elapsed, tc.want)
+		stalled string
+		want    time.Duration
+		leave   bool
+	}{
+		"timeout":                      {stalled: http.MethodPost, want: wantFetchTimeout},
+		"client gone":                  {stalled: http.MethodPost, leave: true},
+		"client gone at the discovery": {stalled: http.MethodGet, leave: true},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cfg := facadeConfig(newFakeIDP(t))
+			routes := cfg.HTTPClient.Transport
+			cfg.HTTPClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Method != tc.stalled {
+					return routes.RoundTrip(r)
 				}
+				if tc.leave {
+					cancel()
+				}
+				return stall(r)
 			})
+			f := testFacade(t, cfg)
+			r := tokenRequest(t, codeExchange().Encode(), oauthwire.FormContentType).WithContext(ctx)
+			start := time.Now()
+			w := serve(http.HandlerFunc(f.serveToken), r)
+			if elapsed := time.Since(start); !unavailableAnswer(t, w) || elapsed != tc.want {
+				t.Errorf("%s: token = %d %v %s after %v, want the 503 to retry in 30s after %v", name, w.Code,
+					w.Header(), w.Body, elapsed, tc.want)
+			}
+			time.Sleep(wantFetchTimeout) // the discovery that the client left ends
 		})
 	}
 }
@@ -397,7 +342,7 @@ func TestWriteUpstreamAnswerNoContentOverHTTP2(t *testing.T) {
 }
 
 // TestFacadePost returns the zero answer beside the failure to send a request, beside a
-// status it refuses and beside a 204 with a body.
+// status it refuses, beside a 204 with a body and beside a body past 1 MiB.
 func TestFacadePost(t *testing.T) {
 	for _, tc := range []struct {
 		upstream roundTripFunc
@@ -409,6 +354,7 @@ func TestFacadePost(t *testing.T) {
 		{answerWith(http.StatusInternalServerError, ""), errUpstreamStatus,
 			"upstream answered neither 2xx nor 4xx: status 500"},
 		{answerWith(http.StatusNoContent, "0"), errBodyNotAllowed, "upstream answered 204 with a body"},
+		{answerWith(http.StatusOK, strings.Repeat("0", mib+1)), errBodyTooLarge, "body too large"},
 	} {
 		cfg := facadeConfig(newFakeIDP(t))
 		onTokenPost(t, cfg, tc.upstream)
@@ -507,11 +453,11 @@ func addTokenSeeds(f *testing.F) {
 		codeExchange().Encode() + "&" + smuggled().Encode(),
 		refreshGrant().Encode() + "&" + smuggled().Encode(),
 		"grant_type=refresh_token&refresh_token=r&scope=memory+openid&resource=x",
-		"grant_type=refresh_token&refresh_token=r&scope=memory%3Aread+api%3A%2F%2Fmemory-app%2Fx",
+		with(refreshGrant(), oauthwire.ParamScope, "memory:read "+testScopePrefix+"/memory:read").Encode(),
 		"grant_type=refresh_token&refresh_token=r&scope=https%3A%2F%2Fgraph.microsoft.com%2F.default",
 		"grant_type=refresh_token&refresh_token=r&scope=urn%3Aother",
 		"grant_type=refresh_token&refresh_token=r&scope=memory%0AMail.Read",
-		"grant_type=refresh_token&refresh_token=r&scope=api%3A%2F%2Fmemory-app%2F%22",
+		with(refreshGrant(), oauthwire.ParamScope, testScopePrefix+`/"`).Encode(),
 		"grant%5Ftype=client_credentials&grant_type=authorization_code",
 		"grant_type=refresh_token&refresh_token=r&client%5Fid=evil&client%5Fsecret=evil",
 		"grant_type=refresh_token&refresh_token=%zz",
@@ -576,13 +522,14 @@ func relayFailure(status int, body string) error {
 
 // FuzzFacadeServeTokenUpstreamAnswer draws a grant and the status, body and presence of
 // the headers of its answer, asked for once: one the oracle accepts is relayed uncached
-// with its type and challenges alone; any other gives a 503 and a warning of its cause.
+// with its type and challenges alone; any other, unfollowed, gives a 503 and a warning.
 func FuzzFacadeServeTokenUpstreamAnswer(f *testing.F) {
 	for _, status := range []int{
 		0, http.StatusContinue - 1, http.StatusSwitchingProtocols, lastInformational, http.StatusOK,
-		http.StatusNoContent, lastSuccess, http.StatusMultipleChoices, lastRedirect, http.StatusBadRequest,
-		http.StatusUnauthorized, http.StatusTooManyRequests, lastClientError, http.StatusInternalServerError,
-		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout,
+		http.StatusNoContent, lastSuccess, http.StatusMultipleChoices, http.StatusFound,
+		http.StatusTemporaryRedirect, lastRedirect, http.StatusBadRequest, http.StatusUnauthorized,
+		http.StatusTooManyRequests, lastClientError, http.StatusInternalServerError, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout,
 	} {
 		for _, body := range []string{testTokenReply + "\n", ""} {
 			f.Add(status, body, true, true)
@@ -594,7 +541,8 @@ func FuzzFacadeServeTokenUpstreamAnswer(f *testing.F) {
 	challenges := []string{testRealm, testRealm + "="}
 	const answered = "application/json;charset=UTF-8"
 	received := http.Header{headerContentType: {answered}, "Www-Authenticate": challenges,
-		"Set-Cookie": {"upstream=1"}, "Cache-Control": {"max-age=3600"}, "Retry-After": {"120"}}
+		"Set-Cookie": {"upstream=1"}, "Cache-Control": {"max-age=3600"}, "Retry-After": {"120"},
+		headerLocation: {testIDPToken}}
 	uncached := http.Header{headerContentType: nil, "Cache-Control": {"no-store"}, headerPragma: {"no-cache"}}
 	relayed := uncached.Clone()
 	relayed[headerContentType], relayed["Www-Authenticate"] = []string{answered}, challenges

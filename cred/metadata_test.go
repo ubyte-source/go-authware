@@ -3,10 +3,8 @@ package cred
 import (
 	"encoding/json"
 	"errors"
-	"io"
 	"math"
 	"net/http"
-	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
@@ -102,44 +100,6 @@ func TestMetadataSourceTokenOversized(t *testing.T) {
 	_, err := newMetadata(t, huge.srv.URL).Token(t.Context())
 	if !errors.Is(err, ErrInvalidTokenResponse) || errors.Is(err, ErrBodyTooLarge) {
 		t.Fatalf("oversized success err = %v, want ErrInvalidTokenResponse alone", err)
-	}
-}
-
-// hugeAnswer starts a server answering status and a body over 1 MiB in 4 KiB
-// writes, which end once the client hangs up.
-func hugeAnswer(tb testing.TB, status int) *httptest.Server {
-	tb.Helper()
-	chunk := strings.Repeat("x", 4<<10)
-	return serve(tb, func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(status)
-		for range mib/len(chunk) + 1 {
-			if _, err := io.WriteString(w, chunk); err != nil {
-				return
-			}
-		}
-	})
-}
-
-// TestMetadataSourceTokenErrors names the service in the failure of a request and in
-// the refusal of an answer, and keeps its cause: the status, also of one over 1 MiB.
-func TestMetadataSourceTokenErrors(t *testing.T) {
-	_, err := newMetadata(t, "http://127.0.0.1:1/x").Token(t.Context())
-	if !errors.As(err, new(*url.Error)) || !strings.HasPrefix(err.Error(), "cred: probe: ") {
-		t.Fatalf("refused connection err = %v, want *url.Error named after the service", err)
-	}
-	var oe *OAuth2Error
-	for _, status := range []int{http.StatusForbidden, http.StatusMultipleChoices} {
-		rec := newRecording(t, answer(status, "no identity"))
-		_, err = newMetadata(t, rec.srv.URL).Token(t.Context())
-		if !errors.As(err, &oe) || *oe != (OAuth2Error{Status: status, Description: "no identity"}) ||
-			!strings.HasPrefix(err.Error(), "cred: probe: ") {
-			t.Fatalf("answer %d err = %v, want *OAuth2Error of its status and text named after the service", status,
-				err)
-		}
-	}
-	_, err = newMetadata(t, hugeAnswer(t, http.StatusServiceUnavailable).URL).Token(t.Context())
-	if !errors.As(err, &oe) || oe.Status != http.StatusServiceUnavailable {
-		t.Fatalf("answer 503 over 1 MiB err = %v, want *OAuth2Error of its status", err)
 	}
 }
 

@@ -61,7 +61,7 @@ func TestExchange(t *testing.T) {
 		"close": {io.EOF, nil, errClose, "", []error{errClose}},
 		"named": {named(errRead), errSend, named(errClose), "", []error{errRead, errSend, errClose}},
 	} {
-		content := io.MultiReader(strings.NewReader(atLimit), iotest.ErrReader(tc.body))
+		content := iotest.DataErrReader(io.MultiReader(strings.NewReader(atLimit), iotest.ErrReader(tc.body)))
 		rc, req := &trackedBody{Reader: content, err: tc.closing}, outbound(t, nil)
 		answer := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: rc}
 		req.URL.RawQuery = query
@@ -84,17 +84,21 @@ func TestExchange(t *testing.T) {
 	}
 }
 
-// TestExchangeSwitchedProtocols reads nothing of the connection that a 101 hands over
-// and closes it.
+// TestExchangeSwitchedProtocols closes a body of which read takes a byte with no more
+// taken, and the connection that a 101 hands over with none.
 func TestExchangeSwitchedProtocols(t *testing.T) {
 	t.Parallel()
-	conn, req := &trackedBody{Reader: iotest.ErrReader(errRead)}, outbound(t, nil)
-	answer := &http.Response{StatusCode: http.StatusSwitchingProtocols, Header: http.Header{}, Body: conn}
-	got, err := Exchange(expecting(t, req, answer), req, func(resp *http.Response) ([]byte, error) {
-		return io.ReadAll(resp.Body)
-	})
-	if len(got) != 0 || err != nil || conn.closes != 1 {
-		t.Fatalf("Exchange(101) = %q, %v after %d closes, want an empty body and 1 close", got, err, conn.closes)
+	for status, want := range map[int]string{http.StatusSwitchingProtocols: "", http.StatusBadGateway: atLimit[:1]} {
+		sent, req := strings.NewReader(atLimit), outbound(t, nil)
+		conn := &trackedBody{Reader: sent}
+		answer := &http.Response{StatusCode: status, Header: http.Header{}, Body: conn}
+		got, err := Exchange(expecting(t, req, answer), req, func(resp *http.Response) ([]byte, error) {
+			return io.ReadAll(io.LimitReader(resp.Body, 1))
+		})
+		if string(got) != want || err != nil || conn.closes != 1 || sent.Len() != len(atLimit)-len(want) {
+			t.Fatalf("Exchange(%d) = %q, %v with %d bytes unread after %d closes, want %q, the others and 1 close",
+				status, got, err, sent.Len(), conn.closes, want)
+		}
 	}
 }
 
@@ -187,13 +191,14 @@ func TestUnqueried(t *testing.T) {
 		{"a=1", "a=1: ", "a=1: "},
 		{"a=1", "lost /t?a=1&key=s3cr3t twice: ", "lost /t? twice: "},
 		{"a 1", "lost /t?a 1 twice: ", "lost /t? twice: "},
-		{"", "lost \"/t?key=s3cr3t?x\" at /?\xff: ", "lost \"/t?\" at /? "},
+		{"", "lost \"/t?!key=s3cr3t?x\" at /?\xff: ", "lost \"/t?\" at /? "},
 	} {
 		err := fmt.Errorf("%s%w", tc.text, errSend)
 		got, want := unqueried(err, tc.query), tc.want+errSend.Error()
 		var other *reworded
 		if got.Error() != want || !errors.Is(got, errSend) || errors.As(got, &other) == (tc.want == tc.text) {
-			t.Errorf("unqueried(%v, %q) = %v, want %s, wrapping the error when its text changes", err, tc.query, got, want)
+			t.Errorf("unqueried(%v, %q) = %v, want %s, wrapping the error when its text changes", err, tc.query, got,
+				want)
 		}
 	}
 }

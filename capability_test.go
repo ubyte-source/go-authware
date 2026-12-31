@@ -21,13 +21,15 @@ func TestCapabilityAllow(t *testing.T) {
 	}
 }
 
+// TestCapabilityDenial gives each capability a denial of its own, built once but for
+// the zero Capability; that of a scope capability names its scopes.
 func TestCapabilityDenial(t *testing.T) {
 	var last *authError
 	want := authError{class: ErrInsufficientScope, msg: "capability not satisfied", status: http.StatusForbidden}
-	for _, c := range []Capability{{}, NewCapability(func(*Identity) bool { return false }), HasMode(ModeNone)} {
+	for i, c := range []Capability{{}, NewCapability(func(*Identity) bool { return false }), HasMode(ModeNone)} {
 		e := c.denial()
-		if *e != want || e == last {
-			t.Fatalf("denial = %+v, want %+v, one of its own", *e, want)
+		if *e != want || e == last || (c.denial() == e) != (i > 0) {
+			t.Fatalf("denial %d = %+v, want %+v, one of its own, built once but for the zero Capability", i, *e, want)
 		}
 		last = e
 	}
@@ -43,8 +45,8 @@ func TestHasAnyScope(t *testing.T) {
 	c := HasAnyScope(scopes...)
 	scopes[0] = testAdmin
 	for scope, want := range map[string]bool{testRead: true, testWrite: true, scopeA: true, testAdmin: false} {
-		if got := c.Allow(scoped(scope)); got != want {
-			t.Errorf("HasAnyScope.Allow(%s) = %t, want %t after the slice edit", scope, got, want)
+		if got := c.Allow(scoped(testScopeMemory, scope, scopeB)); got != want {
+			t.Errorf("HasAnyScope.Allow(%s between others) = %t, want %t after the slice edit", scope, got, want)
 		}
 	}
 	if got, want := c.denial().scope, testRead+" "+testWrite+" "+scopeA; got != want {
@@ -59,11 +61,11 @@ func TestHasAllScopes(t *testing.T) {
 	scopes := []string{testRead, testWrite, scopeA}
 	c := HasAllScopes(scopes...)
 	scopes[0] = testAdmin
-	allowed := []bool{c.Allow(scoped(testRead, testWrite, scopeA)), c.Allow(scoped(testRead, testWrite)),
+	allowed := []bool{c.Allow(scoped(testRead, testWrite, scopeA)), c.Allow(scoped(testRead, testWrite, testWrite)),
 		c.Allow(scoped(testAdmin, testWrite, scopeA))}
 	if !slices.Equal(allowed, []bool{true, false, false}) {
-		t.Fatalf("HasAllScopes.Allow(read write a, read write, admin write a) = %v, want [true false false] after "+
-			"the slice edit", allowed)
+		t.Fatalf("HasAllScopes.Allow(read write a, read write write, admin write a) = %v, want [true false false] "+
+			"after the slice edit", allowed)
 	}
 	allowed = []bool{HasAllScopes().Allow(scoped()), HasAllScopes("").Allow(scoped(testRead))}
 	if !slices.Equal(allowed, []bool{true, false}) {

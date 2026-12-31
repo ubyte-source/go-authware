@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
+	"math"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -97,13 +97,13 @@ func TestCacheGetStale(t *testing.T) {
 
 // TestCacheGetLongTTL serves a value younger than its TTL, though older than the 24 h
 // of staleLimit, while a failed forced refetch backs off for 30s, and nothing once
-// expired.
+// expired, under a TTL near the longest one.
 func TestCacheGetLongTTL(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var src countingSource
-		const ttl = 2 * staleLimit
+		const ttl = math.MaxInt64 - fetchPause
 		c := newCountingCache(&src, ttl)
-		runCacheSteps(t, c, &src, []cacheStep{{at: 0, result: 1, fetches: 1}})
+		runCacheSteps(t, c, &src, []cacheStep{{at: 0, result: 1, fetches: 1}, {at: time.Second, result: 1, fetches: 1}})
 		src.failing.Store(true)
 		var gap retry.Backoff
 		failed := time.Unix(testUnix, 1).Add(ttl - time.Second)
@@ -119,91 +119,38 @@ func TestCacheGetLongTTL(t *testing.T) {
 	})
 }
 
-// TestCacheGetFreshDuringForcedRefetch serves the value at once in its last instant
-// while a refetch that another caller forced, bounded by the timeout, is in flight.
-func TestCacheGetFreshDuringForcedRefetch(t *testing.T) {
+// TestCacheGetDuringForcedRefetch reads the cache while a refetch that another caller
+// forced, bounded by the timeout, is in flight: get serves the value at once in its
+// last instant, and a second force, which the gap pauses, waits for the refetched one.
+func TestCacheGetDuringForcedRefetch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		release := make(chan struct{})
+		const takes = time.Second
 		c := &cache[int32]{ttl: time.Hour, timeout: time.Minute}
 		c.fetch = func(ctx context.Context, _ time.Time) (int32, error) {
 			if end, ok := ctx.Deadline(); !ok || time.Until(end) != c.timeout {
 				t.Errorf("forced fetch until %v (%t), want a bound of %v", end, ok, c.timeout)
 			}
-			<-release
+			time.Sleep(takes)
 			return refetched, nil
 		}
 		now := time.Now()
 		c.snap.Store(&snapshot[int32]{fetched: now.Add(time.Nanosecond - c.ttl), value: lastValue})
 		var gap retry.Backoff
-		forced, served := make(chan int32, 1), make(chan int32, 1)
-		go func() {
-			v, err := c.force(t.Context(), now, &gap)
-			if err != nil {
-				t.Errorf("force = %v, want the refetched value", err)
-			}
-			forced <- v
-		}()
-		synctest.Wait()
-		go func() {
-			v, err := c.get(t.Context(), now)
-			if err != nil {
-				t.Errorf("get during the forced refetch = %v, want the fresh value", err)
-			}
-			served <- v
-		}()
-		synctest.Wait()
-		select {
-		case v := <-served:
-			if v != lastValue {
-				t.Errorf("get during the forced refetch = %d, want the fresh %d", v, lastValue)
-			}
-		default:
-			t.Error("get waited for the forced refetch, want the fresh value at once")
-		}
-		close(release)
-		if v := <-forced; v != refetched {
-			t.Errorf("force = %d, want %d", v, refetched)
-		}
-	})
-}
-
-func TestCacheGetCanceled(t *testing.T) {
-	var src countingSource
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	v, err := newCountingCache(&src, time.Minute).get(ctx, time.Unix(testUnix, 1))
-	if !errors.Is(err, context.Canceled) || v != 0 || src.calls.Load() != 0 {
-		t.Fatalf("get(canceled) = %d, %v after %d fetches, want context.Canceled before any", v, err, src.calls.Load())
-	}
-}
-
-// TestCacheGetShared runs one fetch for callers that all find the value expired, and
-// gives each what it returns, not the expired value.
-func TestCacheGetShared(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		release, fetched := make(chan struct{}), new(int)
-		var calls atomic.Int32
-		c := &cache[*int]{timeout: time.Second, ttl: time.Minute, fetch: func(context.Context, time.Time) (*int,
-			error) {
-			calls.Add(1)
-			<-release
-			return fetched, nil
-		}}
-		now := time.Unix(testUnix, 1)
-		c.snap.Store(&snapshot[*int]{fetched: now.Add(-time.Minute), value: new(int)})
-		var done sync.WaitGroup
-		for range callers {
-			done.Go(func() {
-				if v, err := c.get(t.Context(), now); v != fetched || err != nil {
-					t.Errorf("get = %p, %v, want the value fetched, %p", v, err, fetched)
+		for range 2 {
+			go func() {
+				if v, err := c.force(t.Context(), now, &gap); err != nil || v != refetched {
+					t.Errorf("force = %d, %v, want %d of the one refetch", v, err, refetched)
 				}
-			})
+			}()
+			synctest.Wait()
 		}
-		synctest.Wait()
-		close(release)
-		done.Wait()
-		if n := calls.Load(); n != 1 {
-			t.Fatalf("fetches = %d, want 1", n)
+		for _, want := range []int32{lastValue, refetched} {
+			at := time.Now()
+			if v, err := c.get(t.Context(), now); err != nil || v != want || time.Since(at) != 0 {
+				t.Errorf("get %v into the refetch = %d, %v after %v, want %d at once", at.Sub(now), v, err,
+					time.Since(at), want)
+			}
+			time.Sleep(2 * takes)
 		}
 	})
 }
@@ -356,33 +303,6 @@ func TestCacheForceOnce(t *testing.T) {
 				tc.result, tc.want)
 		}
 	}
-}
-
-// TestCacheForceBackingOff forces a refetch that fails: while the failure
-// backs off, force fails without an allocation and claims no gap.
-func TestCacheForceBackingOff(t *testing.T) {
-	var src countingSource
-	c := newCountingCache(&src, time.Hour)
-	runCacheSteps(t, c, &src, []cacheStep{{at: 0, result: 1, fetches: 1}})
-	src.failing.Store(true)
-	var gap retry.Backoff
-	failed := time.Unix(testUnix, 1).Add(time.Second)
-	if v, err := c.force(t.Context(), failed, &gap); !errors.Is(err, errUpstream) || v != 0 || src.calls.Load() != 2 {
-		t.Fatalf("force(failing) = %d, %v after %d fetches, want errUpstream after 2", v, err, src.calls.Load())
-	}
-	var unclaimed retry.Backoff
-	later := failed.Add(time.Second)
-	if v, err := c.force(t.Context(), later, &unclaimed); !errors.Is(err, errRetryBackoff) ||
-		err.Error() != "waiting after a failed fetch" || v != 0 ||
-		src.calls.Load() != 2 || unclaimed.Waiting(later) {
-		t.Fatalf("force(backing off) = %d, %v after %d fetches, claimed %v; want errRetryBackoff after 2, unclaimed",
-			v, err, src.calls.Load(), unclaimed.Waiting(later))
-	}
-	assertAllocs(t, 0, func() {
-		if _, err := c.force(t.Context(), later, &unclaimed); !errors.Is(err, errRetryBackoff) {
-			t.Fatalf("force(backing off) = %v, want errRetryBackoff", err)
-		}
-	})
 }
 
 // TestCacheForcePausedFetch forces a refetch at now that a pause of the fetch itself

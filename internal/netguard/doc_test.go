@@ -36,10 +36,10 @@ func assertAllocs(t *testing.T, want float64, f func()) {
 }
 
 // testLimit is the body limit of the tests, which atLimit reaches and pastLimit passes
-// by one byte, and wireLimit the largest the module passes, 1 MiB.
+// by one byte, and wideLimit one that no int of 32 bits holds.
 const (
 	testLimit = 5
-	wireLimit = 1 << 20
+	wideLimit = 1 << 32
 	atLimit   = "12345"
 	pastLimit = "123456"
 )

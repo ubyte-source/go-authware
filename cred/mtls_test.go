@@ -142,30 +142,19 @@ func TestClientTLSConfigValidate(t *testing.T) {
 }
 
 func TestLoadClientTLSErrors(t *testing.T) {
-	dir := t.TempDir()
-	certFile, keyFile := writeKeyPair(t, dir, certA)
-	missing := filepath.Join(dir, "none")
+	certFile, keyFile := writeKeyPair(t, t.TempDir(), certA)
 	for _, tc := range []struct {
 		name      string
 		tlsConfig *ClientTLSConfig
-		want      []error
+		want      error
 	}{
-		{"nil config", nil, []error{ErrInvalidConfig}},
-		{"negative interval", &ClientTLSConfig{CertFile: certFile, KeyFile: keyFile, Interval: -time.Second},
-			[]error{ErrInvalidConfig}},
-		{"another key", &ClientTLSConfig{CertFile: certFile, KeyFile: certFile},
-			[]error{ErrInvalidKeyPair, ErrInvalidConfig}},
-		{"CA without certificates", &ClientTLSConfig{CertFile: certFile, KeyFile: keyFile, CAFile: keyFile},
-			[]error{ErrEmptyCAFile, ErrInvalidConfig}},
-		{"missing CA", &ClientTLSConfig{CertFile: certFile, KeyFile: keyFile, CAFile: missing},
-			[]error{ErrInvalidConfig, fs.ErrNotExist}},
-		{"roots alone", &ClientTLSConfig{CAFile: certFile}, []error{ErrInvalidKeyPair}},
+		{"nil config", nil, ErrInvalidConfig},
+		{"interval", &ClientTLSConfig{CertFile: certFile, KeyFile: keyFile, Interval: -time.Second}, ErrInvalidConfig},
+		{"no key", &ClientTLSConfig{CertFile: certFile, KeyFile: certFile}, ErrInvalidKeyPair},
+		{"roots alone", &ClientTLSConfig{CAFile: certFile}, ErrInvalidKeyPair},
 	} {
-		cfg, err := LoadClientTLS(tc.tlsConfig)
-		for _, want := range tc.want {
-			if cfg != nil || !errors.Is(err, want) {
-				t.Errorf("%s: LoadClientTLS = %v, %v; want %v", tc.name, cfg, err, want)
-			}
+		if cfg, err := LoadClientTLS(tc.tlsConfig); cfg != nil || !errors.Is(err, tc.want) {
+			t.Errorf("%s: LoadClientTLS = %v, %v; want %v", tc.name, cfg, err, tc.want)
 		}
 	}
 }

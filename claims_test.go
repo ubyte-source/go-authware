@@ -65,25 +65,6 @@ func TestClaimPolicyValidateClaimsExact(t *testing.T) {
 	}
 }
 
-// TestClaimPolicyValidateClaimsEncoding reads names and strings through their
-// escapes, and refuses a member that repeats another one through them.
-func TestClaimPolicyValidateClaimsEncoding(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		time.Sleep(time.Until(time.Unix(testUnix, 0)))
-		valid := `{"iss":"` + strings.ReplaceAll(testIssuerURL, "/", `\/`) + `","aud":["` + escape('m') +
-			testMCPServer[1:] + `"],"exp":1800000060,"scp":["a\/b"],`
-		c, err := testPolicy().validateClaims(valid + `"sub":"` + escape('u') + testUser[1:] + `"}`)
-		if err != nil || c.subject != testUser || !slices.Equal(c.scopes, []string{"a/b"}) {
-			t.Errorf("validateClaims(escaped strings) = %+v, %v, want subject %s and scope a/b", c, err, testUser)
-		}
-		c, err = testPolicy().validateClaims(valid + `"sub":"a","s` + escape('u') + `b":"b"}`)
-		if !errors.Is(err, errClaimsShape) || !reflect.ValueOf(c).IsZero() {
-			t.Errorf("validateClaims(sub repeated through an escape) = %+v, %v, want the zero claims, errClaimsShape",
-				c, err)
-		}
-	})
-}
-
 // TestClaimPolicyValidateClaimsNamesTheClaim compares the whole refusal of each claim
 // that holds a boolean, of no audience, and of a scope and a subject out of form.
 func TestClaimPolicyValidateClaimsNamesTheClaim(t *testing.T) {
@@ -140,37 +121,28 @@ func TestNumericDate(t *testing.T) {
 // referenceClaims: the subject and scopes of claims testPolicy accepts at
 // testUnix, else the class of the refusal.
 func FuzzClaimPolicyValidateClaims(f *testing.F) {
-	for _, c := range []map[string]any{
-		testClaims(), claimsWith(map[string]any{claimAud: []string{testMCPServer}, claimScp: []string{"x"}}),
-		claimsWith(map[string]any{testClaimNonce: "n", testClaimRoles: []string{"r"}, testClaimNbf: 0, claimIat: 1.5}),
-		claimsWith(map[string]any{claimScope: " a  b a ", claimScp: []string{"c"}}),
-		claimsWith(map[string]any{claimScp: []string{"a b", "", "c"}, testClaimNbf: testUnix + policySkew,
-			claimIat: testUnix + policySkew + 1}),
-		claimsWith(map[string]any{testClaimNonce: "n", claimCHash: "h"}),
-		claimsWith(map[string]any{claimSub: "", claimClientID: "c", testClaimAzp: 7}),
-		claimsWith(map[string]any{claimSub: nil}), claimsWith(map[string]any{claimSub: "", testClaimAzp: ""}),
-		claimsWith(map[string]any{claimSub: " u"}), claimsWith(map[string]any{claimSub: "a\tb", claimScope: "a\tb"}),
-		claimsWith(map[string]any{claimSub: "", claimClientID: "c\n"}), claimsWith(map[string]any{claimSub: "u\t"}),
-		claimsWith(map[string]any{claimSub: "u\x7f"}), claimsWith(map[string]any{claimSub: "u\x00u"}),
-		claimsWith(map[string]any{claimScope: `a"`}), claimsWith(map[string]any{claimScope: `a\`}),
-		claimsWith(map[string]any{claimScope: "a\r\nb"}), claimsWith(map[string]any{claimScope: "caf\u00e9"}),
-		claimsWith(map[string]any{claimScope: "a \x7f"}), claimsWith(map[string]any{claimScope: nil, claimScp: "\x01"}),
-		claimsWith(map[string]any{claimScope: nil, claimScp: []string{`a"`, scopeA}}),
-		claimsWith(map[string]any{claimScope: nil, claimScp: []string{"x y", "z"}}),
-		claimsWith(map[string]any{claimExp: testUnix - policySkew, testClaimNbf: testUnix + policySkew,
-			claimIat: testUnix + policySkew, claimClientID: "c", testClaimAzp: "z", testClaimNonce: "n",
-			claimAud: []string{"x", testMCPServer}, claimScp: scopeA}),
-		claimsWith(map[string]any{claimExp: testUnix - policySkew - 0.5}),
-		claimsWith(map[string]any{testClaimNbf: testUnix + policySkew + 0.25}),
-		claimsWith(map[string]any{claimExp: testUnix - policySkew - 1, claimAud: []any{testMCPServer, 1}}),
-		claimsWith(map[string]any{claimExp: json.Number(longDate())}),
-		claimsWith(map[string]any{claimExp: int64(1 << 53)}),
-		claimsWith(map[string]any{testClaimNbf: int64(1 << 53)}), claimsWith(map[string]any{claimIat: int64(1 << 53)}),
-		claimsWith(map[string]any{claimExp: int64(1 << 36)}), claimsWith(map[string]any{testClaimNbf: int64(1 << 36)}),
-		claimsWith(map[string]any{claimAud: []any{testMCPServer, true}}),
-		claimsWith(map[string]any{claimExp: 1, claimSub: 1}), claimsWith(map[string]any{claimCHash: "h", claimIss: 1}),
+	for _, members := range []map[string]any{
+		{}, {claimAud: []string{testMCPServer}, claimScp: []string{"x"}},
+		{claimScope: " a  b a ", claimScp: []string{"c"}},
+		{testClaimNonce: "n", testClaimRoles: []string{"r"}, testClaimNbf: 0, claimIat: 1.5},
+		{claimScp: []string{"a b", "", "c"}, testClaimNbf: testUnix + policySkew, claimIat: testUnix + policySkew + 1},
+		{testClaimNonce: "n", claimCHash: "h"}, {claimSub: "", claimClientID: "c", testClaimAzp: 7}, {claimSub: nil},
+		{claimSub: "", testClaimAzp: ""}, {claimSub: " u"}, {claimSub: "a\tb", claimScope: "a\tb"},
+		{claimSub: "", claimClientID: "c\n"}, {claimSub: "u\t"}, {claimSub: "u\x7f"}, {claimSub: "u\x00u"},
+		{claimScope: `a"`}, {claimScope: `a\`}, {claimScope: "a\r\nb"}, {claimScope: "caf\u00e9"},
+		{claimScope: "a \x7f"}, {claimScope: nil, claimScp: "\x01"},
+		{claimScope: nil, claimScp: []string{`a"`, scopeA}}, {claimScope: nil, claimScp: []string{"x y", "z"}},
+		{claimExp: testUnix - policySkew, testClaimNbf: testUnix + policySkew, claimIat: testUnix + policySkew,
+			claimClientID: "c", testClaimAzp: "z", testClaimNonce: "n", claimAud: []string{"x", testMCPServer},
+			claimScp: scopeA},
+		{claimExp: testUnix - policySkew - 0.5}, {testClaimNbf: testUnix + policySkew + 0.25},
+		{claimExp: testUnix - policySkew - 1, claimAud: []any{testMCPServer, 1}}, {claimExp: json.Number(longDate())},
+		{claimExp: int64(1 << 53)}, {testClaimNbf: int64(1 << 53)}, {claimIat: int64(1 << 53)},
+		{claimExp: int64(1 << 36)}, {testClaimNbf: int64(1 << 36)}, {claimAud: []any{testMCPServer, true}},
+		{claimExp: 1, claimSub: 1}, {claimCHash: "h", claimIss: 1},
+		{claimExp: 1, testClaimNbf: testUnix + hourSeconds, claimIat: testUnix + hourSeconds},
 	} {
-		f.Add(mustJSON(f, c))
+		f.Add(mustJSON(f, claimsWith(members)))
 	}
 	for _, c := range []map[string]any{
 		claimsWith(map[string]any{testClaimNbf: testUnix, claimIat: testUnix, claimScp: []string{"x"}}),
@@ -186,6 +158,9 @@ func FuzzClaimPolicyValidateClaims(f *testing.F) {
 		}
 	}
 	f.Add(mustJSON(f, testClaims()) + "x")
+	inArrays := claimsWith(map[string]any{claimAud: []string{testMCPServer}, claimScp: []string{"a/b"}})
+	f.Add(spelledOut(mustJSON(f, inArrays)))
+	f.Add(strings.TrimSuffix(mustJSON(f, testClaims()), "}") + `,"s` + escape('u') + `b":"b"}`)
 	f.Add(strings.TrimSuffix(mustJSON(f, testClaims()), "}") + `,"x":{"a":1,"a":1}}`)
 	f.Add(strings.TrimSuffix(mustJSON(f, testClaims()), "}") + `,"x":1e400,"y":[{"a":-1E+999}]}`)
 	f.Fuzz(func(t *testing.T, payload string) {
@@ -215,6 +190,7 @@ func TestRawClaimsSubject(t *testing.T) {
 		{"client_id number", "", `1`, `"z"`, "", errClientIDNotString},
 		{"blank sub", `" "`, `"c"`, "", "", errSubjectValue},
 		{"azp space last", "", "", `"z "`, "", errSubjectValue},
+		{"none", "", `""`, "", "", errMissingSubject},
 	}
 	for _, tc := range tests {
 		got, err := (&rawClaims{sub: tc.sub, clientID: tc.clientID, azp: tc.azp}).subject()
@@ -233,7 +209,9 @@ func TestRawClaimsScopes(t *testing.T) {
 		want       []string
 		err        error
 	}{
+		{"none", "", "", nil, nil},
 		{"scope", `" a  b "`, `"c"`, []string{scopeA, scopeB}, nil},
+		{"scope number", `1`, `"c"`, nil, errScopeNotString},
 		{"scp string", "", `"\u0061 b"`, []string{scopeA, scopeB}, nil},
 		{"scp array", "", `["","a","","b c",""]`, []string{scopeA, scopeB, "c"}, nil},
 		{"text after scp", "", `"a"x`, nil, errScopeType},
@@ -244,9 +222,8 @@ func TestRawClaimsScopes(t *testing.T) {
 	}
 	for _, tc := range tests {
 		got, err := (&rawClaims{scope: tc.scope, scp: tc.scp}).scopes()
-		if !errors.Is(err, tc.err) || (err == nil) != (tc.err == nil) || !slices.Equal(got, tc.want) ||
-			(err != nil && got != nil) {
-			t.Errorf("%s: scopes = %q, %v, want %q, %v", tc.name, got, err, tc.want, tc.err)
+		if !errors.Is(err, tc.err) || (err == nil) != (tc.err == nil) || !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%s: scopes = %#v, %v, want %#v, %v", tc.name, got, err, tc.want, tc.err)
 		}
 	}
 	refused := &rawClaims{scp: `["é","a"]`}

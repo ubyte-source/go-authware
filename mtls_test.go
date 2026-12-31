@@ -169,11 +169,15 @@ func TestMTLSAuthenticatorRejects(t *testing.T) {
 }
 
 // TestMTLSAuthenticatorExact refuses a verified certificate whose common name or DN is
-// near an allowed one.
+// near an allowed one, though its issuer and its alternative names hold the allowed
+// one.
 func TestMTLSAuthenticatorExact(t *testing.T) {
 	a := newMTLSAuthenticator(MTLSConfig{AllowedSubjects: []string{testCN, testAdminDN}})
 	refused := func(name pkix.Name) {
-		id, e := a.authenticate(verifiedMTLSRequest(t, mustSubjectCert(name.ToRDNSequence(), "spki")))
+		cert := mustSubjectCert(name.ToRDNSequence(), "spki")
+		cert.Issuer, cert.DNSNames, cert.EmailAddresses = pkix.Name{CommonName: testCN}, []string{testCN},
+			[]string{testCN}
+		id, e := a.authenticate(verifiedMTLSRequest(t, cert))
 		if id != nil || e == nil || !errors.Is(e, ErrInvalidCredentials) {
 			t.Errorf("authenticate(%s) = %+v, %v, want nil, ErrInvalidCredentials", name, id, e)
 		}
@@ -390,24 +394,23 @@ func FuzzMTLSAuthenticator(f *testing.F) {
 	})
 }
 
+// TestX520Name names the types that pkix.RDNSequence.String writes by name, and no
+// other.
 func TestX520Name(t *testing.T) {
-	for _, tc := range []struct {
-		t    asn1.ObjectIdentifier
-		want string
-	}{
-		{x520(arcCommonName), "CN"}, {x520(arcPostalCode), "POSTALCODE"}, {x520(arcSurname), ""},
-		{x520(arcPostalCode + 1), ""},
-		{x520(-1), ""}, {append(x520(arcCommonName), 1), ""},
-		{asn1.ObjectIdentifier{arcJointISOITUT, arcDS, arcAttributeType}, ""},
-		{asn1.ObjectIdentifier{1, arcDS, arcAttributeType, arcCommonName}, ""},
-		{asn1.ObjectIdentifier{3, arcDS, arcAttributeType, arcCommonName}, ""},
-		{asn1.ObjectIdentifier{arcJointISOITUT, 1, arcAttributeType, arcCommonName}, ""},
-		{asn1.ObjectIdentifier{arcJointISOITUT, 16, arcAttributeType, arcCommonName}, ""},
-		{asn1.ObjectIdentifier{arcJointISOITUT, arcDS, 1, arcCommonName}, ""},
-		{asn1.ObjectIdentifier{arcJointISOITUT, arcDS, arcDS, arcCommonName}, ""},
-	} {
-		if got := x520Name(tc.t); got != tc.want {
-			t.Errorf("x520Name(%v) = %q, want %q", tc.t, got, tc.want)
+	attributes := make([]asn1.ObjectIdentifier, byteValues)
+	for arc := range attributes {
+		attributes[arc] = asn1.ObjectIdentifier{2, 5, 4, arc}
+	}
+	for _, typ := range slices.Concat(attributes, []asn1.ObjectIdentifier{
+		{2, 5, 4}, {2, 5, 4, 3, 1}, {1, 5, 4, 3}, {3, 5, 4, 3}, {2, 1, 4, 3}, {2, 16, 4, 3}, {2, 5, 1, 3}, {2, 5, 5, 3},
+		{2, 5, 4, -1},
+	}) {
+		want, _, _ := strings.Cut(pkix.RDNSequence{{{Type: typ, Value: "v"}}}.String(), "=")
+		if want == typ.String() {
+			want = ""
+		}
+		if got := x520Name(typ); got != want {
+			t.Errorf("x520Name(%v) = %q, want %q", typ, got, want)
 		}
 	}
 }

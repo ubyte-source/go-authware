@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -126,17 +128,23 @@ func TestNewRefreshToken(t *testing.T) {
 	}
 }
 
+// TestNewRefreshTokenScopes posts the grant, the refresh token as it is, the client and
+// its scopes, and yields the token of the answer with its type and its expiry.
 func TestNewRefreshTokenScopes(t *testing.T) {
 	rec := newRecording(t, answer(http.StatusOK, okToken))
-	for i, want := range []string{"a", "b a"} {
-		cfg := &ClientConfig{TokenURL: rec.srv.URL, ClientID: testClientID, Scopes: strings.Fields(want)}
-		src, err := NewRefreshToken(cfg, NewMemoryRefreshStore(secret.New(firstRT)))
+	for i, scope := range []string{"a", "b a"} {
+		cfg := &ClientConfig{TokenURL: rec.srv.URL, ClientID: testClientID, Scopes: strings.Fields(scope)}
+		src, err := NewRefreshToken(cfg, NewMemoryRefreshStore(secret.New(rotatedRT)))
 		if err != nil {
 			t.Fatalf("NewRefreshToken = %v, want a source", err)
 		}
-		mustToken(t, src)
-		if got := rec.requests()[i].form.Get("scope"); got != want {
-			t.Errorf("scope = %q, want %q", got, want)
+		if tok := nextToken(t, src); tok.Value.Reveal() != wantAccess || tok.Type != "Bearer" || tok.Expires.IsZero() {
+			t.Errorf("Token = %q %v, want the value, the type and the expiry of the answer", tok.Value.Reveal(), tok)
+		}
+		want := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {rotatedRT}, "client_id": {testClientID},
+			"scope": {scope}}
+		if got := rec.requests()[i].form; !reflect.DeepEqual(got, want) {
+			t.Errorf("form = %v, want %v", got, want)
 		}
 	}
 }
@@ -274,9 +282,8 @@ func (blockingStore) Save(context.Context, secret.Value) error {
 
 func TestRefreshTokenTokenTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		cfg := &ClientConfig{
-			TokenURL: idpEndpoint, ClientID: testClientID, Timeout: customTimeout,
-		}
+		cfg := &ClientConfig{HTTPClient: &http.Client{Timeout: time.Nanosecond}, TokenURL: idpEndpoint,
+			ClientID: testClientID, Timeout: customTimeout}
 		src, err := NewRefreshToken(cfg, blockingStore{})
 		if err != nil {
 			t.Fatalf("NewRefreshToken = %v, want a source", err)
@@ -377,7 +384,7 @@ func TestRefreshTokenTokenSaveFails(t *testing.T) {
 		}
 		st.saveErr = nil
 		if tok, err := src.Token(t.Context()); (tok == nil) != (name == "fails") {
-			t.Fatalf("Token() whose exchange %s = %v, %v", name, tok, err)
+			t.Fatalf("Token() whose exchange %s = %v, %v, want a token unless it fails", name, tok, err)
 		}
 		mustToken(t, src)
 		mustToken(t, src)
@@ -391,31 +398,6 @@ func TestRefreshTokenTokenSaveFails(t *testing.T) {
 		if want := "1 load, saves rt-1,rt-1,rt-1, exchanges of rt-0,rt-1,rt-1,rt-1"; got != want {
 			t.Errorf("%s: %s; want %s: no exchange while Save fails, no Save once it succeeded", name, got, want)
 		}
-	}
-}
-
-func TestRefreshTokenTokenNotRotated(t *testing.T) {
-	st := &fakeStore{initial: rotatedRT, saved: make(chan string, 1)}
-	echo := `{"access_token":"at","refresh_token":"` + rotatedRT + `"}`
-	var calls atomic.Int32
-	rec := newRecording(t, func(captured) (int, string) {
-		if calls.Add(1) == 1 {
-			return http.StatusOK, okToken
-		}
-		return http.StatusOK, echo
-	})
-	src := newRefresh(t, nil, rec.srv.URL, st)
-	if tok := nextToken(t, src); tok.Type != "Bearer" || tok.Expires.IsZero() {
-		t.Fatalf("Token = %v, want the type and the expiry of the answer", tok)
-	}
-	mustToken(t, src)
-	for _, c := range rec.requests() {
-		if c.form.Get(oauthwire.ParamRefreshToken) != rotatedRT || c.form.Get("grant_type") != "refresh_token" {
-			t.Fatalf("form = %v, want a refresh_token grant of %s", c.form, rotatedRT)
-		}
-	}
-	if len(st.saved) != 0 {
-		t.Fatalf("saves = %d, want 0: the token did not rotate", len(st.saved))
 	}
 }
 

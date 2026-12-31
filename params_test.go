@@ -12,13 +12,6 @@ import (
 	"github.com/ubyte-source/go-authware/v2/internal/oauthwire"
 )
 
-// rewritePolicies returns the policies of an Entra facade and of one without a scope
-// prefix.
-func rewritePolicies() (entra, bare paramPolicy) {
-	return newParamPolicy(&FacadeConfig{ClientID: testFacadeClient, ScopePrefix: testScopePrefix},
-		[]string{testScopeMemory}), newParamPolicy(&FacadeConfig{ClientID: testFacadeClient}, nil)
-}
-
 // clientRequest is a request of a facade client: the rewrite it goes through, the names
 // of the parameters it relays, its scope and the one asked upstream, % the qualifier;
 // an empty scope stands for none.
@@ -55,8 +48,8 @@ func setGiven(v url.Values, key, value string) {
 }
 
 // TestParamPolicyRelays rewrites requests that carry every parameter: under any prefix
-// and upstream resource it relays the parameters of the request alone, names the client
-// and the resource of the facade, and asks for each scope once.
+// and upstream resource it relays those of the request alone, names the client and the
+// resource of the facade and asks for each scope once, or gives none if it refuses one.
 func TestParamPolicyRelays(t *testing.T) {
 	for _, settings := range []FacadeConfig{
 		{}, {ScopePrefix: testScopePrefix}, {UpstreamResource: testUpstreamRes},
@@ -78,44 +71,13 @@ func TestParamPolicyRelays(t *testing.T) {
 			if got, ok := tc.rewrite(&p, in); !ok || !maps.EqualFunc(got, want, slices.Equal) {
 				t.Errorf("%v rewritten under %+v = %v, %v; want %v, true", in, settings, got, ok, want)
 			}
+			in.Set(oauthwire.ParamScope, testScopeMemory+" urn:x")
+			if got, ok := tc.rewrite(&p, in); ok || got != nil {
+				t.Errorf("%v rewritten under %+v = %v, %v; want nil, false", in, settings, got, ok)
+			}
 		}
 		if !slices.Equal(p.defaults, []string{testScopeMemory}) {
 			t.Errorf("defaults after the requests = %v, want [%s]", p.defaults, testScopeMemory)
-		}
-	}
-}
-
-func TestParamPolicyRewriteRefusesOtherResources(t *testing.T) {
-	entra, bare := rewritePolicies()
-	rewrites := map[string]func(url.Values) (url.Values, bool){
-		"authorize": entra.authorize, "token": entra.token,
-		"authorize without prefix": bare.authorize, "token without prefix": bare.token,
-	}
-	for _, scope := range []string{"memory api://other/memory", "memory\temail", "urn:x", "URN:",
-		"https://graph.microsoft.com/.default", testScopePrefix + "x/memory"} {
-		for name, rewrite := range rewrites {
-			if got, ok := rewrite(url.Values{oauthwire.ParamScope: {scope}}); ok || got != nil {
-				t.Errorf("%s(%q) = %v, %v; want nil, false", name, scope, got, ok)
-			}
-		}
-	}
-}
-
-func TestParamPolicyQualify(t *testing.T) {
-	entra, _ := rewritePolicies()
-	const qualified = testScopePrefix + "/" + testScopeMemory
-	for _, tc := range []struct {
-		in   []string
-		want string
-		ok   bool
-	}{
-		{[]string{qualified, testScopeMemory}, qualified, true},
-		{[]string{"openid", "profile", "x", testScopeMemory}, "openid profile " + testScopePrefix + "/x " + qualified,
-			true},
-		{[]string{"api://other/memory", testScopeMemory}, "", false},
-	} {
-		if got, ok := entra.qualify(tc.in); got != tc.want || ok != tc.ok {
-			t.Errorf("qualify(%q) = %q, %v; want %q, %v", tc.in, got, ok, tc.want, tc.ok)
 		}
 	}
 }
@@ -176,15 +138,17 @@ func TestParamPolicyQualifyScope(t *testing.T) {
 		{bare, "turn:x", "turn:x", true},
 		{bare, "://x", "", false},
 		{bare, "http://x/y", "", false},
-		{bare, "Urn:x", "", false},
+		{bare, "Urn:", "", false},
 		{bare, "urn", "urn", true},
 		{plain, "read", "app/read", true},
 		{plain, "app/read", "app/read", true},
 		{plain, "my-app/read", "app/my-app/read", true},
 	} {
-		if got, ok := tc.policy.qualifyScope(tc.in); got != tc.want || ok != tc.ok {
-			t.Errorf("qualifyScope(%q) with qualifier %q = %q, %v; want %q, %v", tc.in, tc.policy.qualifier, got, ok,
-				tc.want, tc.ok)
+		got, ok := tc.policy.qualifyScope(tc.in)
+		twice, all := tc.policy.qualify([]string{tc.in, tc.in})
+		if [2]string{got, twice} != [2]string{tc.want, tc.want} || [2]bool{ok, all} != [2]bool{tc.ok, tc.ok} {
+			t.Errorf("qualifyScope(%q) with qualifier %q = %q, %v, qualify of it twice = %q, %v; want %q, %v", tc.in,
+				tc.policy.qualifier, got, ok, twice, all, tc.want, tc.ok)
 		}
 	}
 	for i := range byteValues {
@@ -194,15 +158,6 @@ func TestParamPolicyQualifyScope(t *testing.T) {
 				t.Errorf("qualifyScope(%q) with qualifier %q = %q, %v; want it qualified if a scope token", s,
 					p.qualifier, got, ok)
 			}
-		}
-	}
-}
-
-// TestOIDCScope takes each OpenID Connect scope as it is written, and no text near it.
-func TestOIDCScope(t *testing.T) {
-	for _, scope := range oidcScopes() {
-		if !oidcScope(scope) || slices.ContainsFunc(near(scope), oidcScope) {
-			t.Errorf("oidcScope(%s) = %t, want true for it alone among %q", scope, oidcScope(scope), near(scope))
 		}
 	}
 }

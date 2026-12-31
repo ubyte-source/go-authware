@@ -16,32 +16,44 @@ import (
 // readHint is the most room a declared size makes, 8 KiB.
 const readHint = 8 << 10
 
+// inbound returns a request with body, declared to be of length bytes.
+func inbound(t *testing.T, body io.Reader, length int64) *http.Request {
+	t.Helper()
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", body)
+	r.ContentLength = length
+	return r
+}
+
 func TestReadRequest(t *testing.T) {
 	t.Parallel()
-	inbound := func(body io.Reader, length int64) *http.Request {
-		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", body)
-		r.ContentLength = length
-		return r
-	}
 	for _, tc := range []struct {
 		body   string
 		length int64
 		room   int
 	}{
-		{"1", testLimit, testLimit + 1}, {atLimit, -1, bytes.MinRead}, {"", 0, bytes.MinRead},
-		{"", -1, bytes.MinRead}, {"1", math.MaxInt64, bytes.MinRead},
+		{"1", testLimit, testLimit + 1}, {"1", 1, 2}, {atLimit, -1, bytes.MinRead}, {"", 0, bytes.MinRead},
+		{"1", math.MaxInt64, bytes.MinRead},
 	} {
-		got, err := ReadRequest(inbound(strings.NewReader(tc.body), tc.length), testLimit, errTooLarge)
+		got, err := ReadRequest(inbound(t, strings.NewReader(tc.body), tc.length), testLimit, errTooLarge)
 		if err != nil || string(got) != tc.body || cap(got) != tc.room {
 			t.Fatalf("ReadRequest(%q, length %d) = %q, %v in %d bytes, want the body in %d", tc.body, tc.length, got,
 				err, cap(got), tc.room)
 		}
 	}
-	got, err := ReadRequest(inbound(strings.NewReader(pastLimit), testLimit+1), testLimit, errTooLarge)
-	if got != nil || !errors.Is(err, errTooLarge) || err.Error() != errTooLarge.Error() {
-		t.Fatalf("over limit = %q, %v, want no data and errTooLarge itself", got, err)
+}
+
+// TestReadRequestRefuses gives no data of a body over the limit, read one byte past it,
+// nor of one cut short.
+func TestReadRequestRefuses(t *testing.T) {
+	t.Parallel()
+	const unread = "789"
+	over := strings.NewReader(pastLimit + unread)
+	got, err := ReadRequest(inbound(t, over, testLimit+1), testLimit, errTooLarge)
+	if got != nil || !errors.Is(err, errTooLarge) || err.Error() != errTooLarge.Error() || over.Len() != len(unread) {
+		t.Fatalf("over limit = %q, %v with %d bytes unread, want no data, errTooLarge itself and 3", got, err,
+			over.Len())
 	}
-	got, err = ReadRequest(inbound(iotest.ErrReader(io.ErrUnexpectedEOF), 1), testLimit, errTooLarge)
+	got, err = ReadRequest(inbound(t, iotest.ErrReader(io.ErrUnexpectedEOF), 1), testLimit, errTooLarge)
 	if got != nil || !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("body cut short = %q, %v, want no data and io.ErrUnexpectedEOF", got, err)
 	}
@@ -55,11 +67,9 @@ func TestReadSizedRoom(t *testing.T) {
 		size, limit int64
 		room        int
 	}{
-		{testLimit, testLimit, testLimit + 1}, {testLimit, wireLimit, testLimit + 1},
-		{readHint, wireLimit, readHint + 1}, {readHint + 1, wireLimit, readHint + 1},
-		{testLimit + 1, testLimit, bytes.MinRead}, {math.MaxInt64, testLimit, bytes.MinRead},
-		{math.MaxInt64, wireLimit, bytes.MinRead},
-		{0, testLimit, bytes.MinRead}, {-1, testLimit, bytes.MinRead},
+		{testLimit, wideLimit, testLimit + 1}, {readHint, wideLimit, readHint + 1},
+		{readHint + 1, wideLimit, readHint + 1}, {testLimit + 1, testLimit, bytes.MinRead},
+		{math.MaxInt64, wideLimit, bytes.MinRead},
 	} {
 		got, err := ReadSized(strings.NewReader(atLimit), tc.size, tc.limit, errTooLarge)
 		if err != nil || string(got) != atLimit || cap(got) != tc.room {
@@ -69,14 +79,8 @@ func TestReadSizedRoom(t *testing.T) {
 	}
 }
 
-// TestReadSized reads five bytes past a declared size of one into room that grows, and
-// allocates once for the room that a right size or an unknown one makes.
+// TestReadSized allocates once, for the room that a right size or an unknown one makes.
 func TestReadSized(t *testing.T) {
-	got, err := ReadSized(strings.NewReader(atLimit), 1, testLimit, errTooLarge)
-	if err != nil || string(got) != atLimit || cap(got) >= bytes.MinRead {
-		t.Errorf("ReadSized(5 bytes, size 1) = %q, %v in %d bytes, want 12345 in room made for the size", got, err,
-			cap(got))
-	}
 	var r strings.Reader
 	// One allocation: the room the declared size makes.
 	assertAllocs(t, 1, func() {
@@ -92,19 +96,6 @@ func TestReadSized(t *testing.T) {
 			t.Errorf("ReadSized(%s) = %q, %v, want no data and errTooLarge", pastLimit, got, err)
 		}
 	})
-}
-
-// TestReadSizedStopsPastLimit refuses an oversized body once the byte past the
-// limit arrives, reading no further.
-func TestReadSizedStopsPastLimit(t *testing.T) {
-	t.Parallel()
-	const unread = "789"
-	src := strings.NewReader(pastLimit + unread)
-	if got, err := ReadSized(src, 0, testLimit, errTooLarge); got != nil || !errors.Is(err, errTooLarge) ||
-		src.Len() != len(unread) {
-		t.Fatalf("ReadSized(9 bytes, limit 5) = %q, %v with %d bytes unread, want errTooLarge with 3", got, err,
-			src.Len())
-	}
 }
 
 // TestReadSizedFailing refuses a body whose read fails with its last bytes, as

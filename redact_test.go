@@ -41,13 +41,20 @@ const (
 	headerID     = "X-Id"
 )
 
+// redactedLog returns what log writes through a redactor, without the credential it
+// logs, and leaves nothing of it on the logger for the next record.
 func redactedLog(t *testing.T, log func(*slog.Logger)) string {
 	t.Helper()
 	var buf bytes.Buffer
-	log(slog.New(NewRedactor(slog.NewTextHandler(&buf, nil), SensitiveHeaders()...)))
+	logger := slog.New(NewRedactor(slog.NewTextHandler(&buf, nil), SensitiveHeaders()...))
+	log(logger)
 	out := buf.String()
 	if strings.Contains(out, leaked) {
 		t.Fatalf("log = %s, want no %s in it", out, leaked)
+	}
+	logger.Info("next")
+	if next := strings.TrimPrefix(buf.String(), out); !strings.HasSuffix(next, "level=INFO msg=next\n") {
+		t.Fatalf("next record of the logger = %s, want no attribute", next)
 	}
 	return out
 }
@@ -117,17 +124,6 @@ func TestNewRedactorCopiesTheKeys(t *testing.T) {
 	}
 }
 
-func TestNewRedactorKeepsOtherKeys(t *testing.T) {
-	for _, key := range []string{"ookie", "Cooki", "xCookie", "Cookiex", "x_custom"} {
-		out := redactedLog(t, func(l *slog.Logger) {
-			l.Info(logMessage, slog.String(key, "kept"), slog.Group("g", slog.String(key, "kept")))
-		})
-		if strings.Count(out, key+"=kept") != 2 {
-			t.Errorf("log = %s, want both values of %s kept", out, key)
-		}
-	}
-}
-
 // TestNewRedactorValues logs every value that can carry credentials under a
 // key that is not sensitive: each renders without them.
 func TestNewRedactorValues(t *testing.T) {
@@ -159,6 +155,7 @@ func TestNewRedactorValues(t *testing.T) {
 		"url value":    {*secretURL, `v="https://` + account + ":xxxxx@idp.example" + path + `"`},
 		"userinfo":     {secretURL.User, `v="` + account + `:xxxxx"`},
 		"user no pass": {url.User(account), `v="` + account + "\"\n"},
+		"empty pass":   {url.UserPassword("bob@corp:x", ""), "v=bob%40corp%3Ax:xxxxx\n"},
 		"pass no user": {url.URL{Scheme: netguard.SchemeHTTPS, User: url.UserPassword("", leaked), Host: "idp.example"},
 			"v=https://:xxxxx@idp.example\n"},
 		"url query": {queryURL,
@@ -255,12 +252,16 @@ func TestNewRedactorLocations(t *testing.T) {
 	}
 }
 
-// TestNewRedactorNoValue masks no parameter without a value, of an empty name included,
-// so a URL without parameters logs as it is.
+// TestNewRedactorNoValue masks no parameter without a value and none whose name does
+// not decode, an empty name among those to mask, so any other URL logs as it is
+// spelled.
 func TestNewRedactorNoValue(t *testing.T) {
 	for raw, want := range map[string]string{
-		"https://api.example/x":                  "v=https://api.example/x",
-		"https://api.example/x#top":              "v=https://api.example/x#top",
+		"https://api.example/a%2Fb":              "v=https://api.example/a%2Fb",
+		"https://api.example/x#a%2Fb":            "v=https://api.example/x#a%2Fb",
+		"https://api.example/x?":                 "v=https://api.example/x?",
+		"mailto:ops@example.com":                 "v=mailto:ops@example.com",
+		"https://api.example/x?%zz=v":            `v="https://api.example/x?%zz=v"`,
 		"https://api.example/x?code&&=" + leaked: `v="https://api.example/x?code&&=***"`,
 	} {
 		u, err := url.Parse(raw)
@@ -276,13 +277,17 @@ func TestNewRedactorNoValue(t *testing.T) {
 }
 
 // TestNewRedactorRecord passes a record through: behind the redactor, a JSON handler
-// writes what it writes for the record itself, its groups and attributes included.
+// writes what it writes for the record itself, its groups and attributes included,
+// those of a name near a sensitive one among them.
 func TestNewRedactorRecord(t *testing.T) {
 	name := " Name\x7f past the 64 bytes that a cut might keep of a text\xff="
 	var pcs [1]uintptr
 	runtime.Callers(1, pcs[:])
 	record := slog.NewRecord(time.Unix(testUnix, 1).UTC(), slog.LevelError, name, pcs[0])
 	record.AddAttrs(slog.String(name, name))
+	for _, other := range near(headerCookie)[2:] {
+		record.AddAttrs(slog.String(other, name), slog.Group(name, slog.String(other, name)))
+	}
 	opts := &slog.HandlerOptions{AddSource: true}
 	var got, want bytes.Buffer
 	inner := slog.NewJSONHandler(&got, opts)
@@ -312,41 +317,29 @@ func TestNewRedactorHandleFails(t *testing.T) {
 	}
 }
 
+// TestRedactHeader masks in place, without allocating, every value of the headers named
+// in any case, or of SensitiveHeaders when the caller names none, and of no header of a
+// near name.
 func TestRedactHeader(t *testing.T) {
-	tenant := strings.ToLower("X-Tenant")
-	auth := []string{"a", "b"}
-	h := http.Header{headerAuthorization: auth, headerCookie: {"c"}, "X-Trace": {"ok"}, tenant: {"t"}}
-	RedactHeader(h)
-	if !slices.Equal(h[headerAuthorization], []string{redactedValue, redactedValue}) ||
-		h.Get(headerCookie) != redactedValue || h.Get("X-Trace") != "ok" || !slices.Equal(h[tenant], []string{"t"}) {
-		t.Fatalf("RedactHeader = %v, want SensitiveHeaders masked and others kept", h)
-	}
-	if !slices.Equal(auth, []string{redactedValue, redactedValue}) {
-		t.Fatalf("RedactHeader left the Authorization values %q, want them masked in place", auth)
-	}
-	RedactHeader(h, "X-TENANT")
-	if !slices.Equal(h[tenant], []string{redactedValue}) {
-		t.Fatalf("RedactHeader(X-TENANT) = %v, want the tenant masked", h)
-	}
-	if RedactHeader(nil) != nil {
-		t.Fatal("RedactHeader(nil) = non-nil, want nil")
-	}
-}
-
-// TestRedactHeaderAllocs pins that masking two headers in place allocates
-// nothing, whether the caller names them or not.
-func TestRedactHeaderAllocs(t *testing.T) {
-	auth, cookie, trace := []string{"a"}, []string{"c"}, []string{"kept"}
-	h := http.Header{}
-	for _, keys := range [][]string{{}, {headerAuthorization, headerCookie}} {
+	const kept = "kept"
+	cookies, credentials, others := make([]string, 2), make([]string, 1), []string{kept}
+	for authorization, keys := range map[string][]string{redactedValue: {}, "c": {"COOKIE"}} {
+		h := http.Header{strings.ToLower(headerCookie): cookies, headerAuthorization: credentials}
+		for _, name := range near(headerCookie)[2:] {
+			h[name] = others
+		}
 		assertAllocs(t, 0, func() {
-			h[headerAuthorization], h[headerCookie], h["X-Trace"] = auth, cookie, trace
+			cookies[0], cookies[1], credentials[0] = "a", "b", "c"
 			RedactHeader(h, keys...)
 		})
-		if h.Get(headerAuthorization) != redactedValue || h.Get(headerCookie) != redactedValue ||
-			h.Get("X-Trace") != "kept" {
-			t.Fatalf("RedactHeader(%q) = %v, want Authorization and Cookie masked, X-Trace kept", keys, h)
+		if !slices.Equal(cookies, []string{redactedValue, redactedValue}) || credentials[0] != authorization ||
+			others[0] != kept {
+			t.Errorf("RedactHeader(%q) = %q, want both cookies masked, %q for the credentials and the others %s", keys,
+				h, authorization, kept)
 		}
+	}
+	if h := RedactHeader(nil); h != nil {
+		t.Errorf("RedactHeader(nil) = %v, want nil", h)
 	}
 }
 

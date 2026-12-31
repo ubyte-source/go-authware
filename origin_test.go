@@ -13,6 +13,8 @@ import (
 	"github.com/ubyte-source/go-authware/v2/internal/netguard"
 )
 
+// TestOriginResolverOrigin takes the scheme from X-Forwarded-Proto when it is trusted,
+// and nothing from the other headers of a proxy.
 func TestOriginResolverOrigin(t *testing.T) {
 	const host = "api-of-a-name-past-the-64-bytes-that-a-cut-might-keep-of-a-text.example"
 	tests := []struct {
@@ -33,7 +35,8 @@ func TestOriginResolverOrigin(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newReq(t, http.MethodGet, "http://"+host+"/mcp", http.NoBody)
-			r.TLS = tc.tls
+			r.TLS, r.Header = tc.tls, http.Header{"X-Forwarded-Host": {"evil.example"}, "X-Forwarded-Scheme": {"wss"},
+				"X-Forwarded-Prefix": {"/evil"}, "Forwarded": {"host=evil.example;proto=wss"}}
 			if tc.proto != "" {
 				r.Header.Set("X-Forwarded-Proto", tc.proto)
 			}

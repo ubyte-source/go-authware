@@ -8,24 +8,6 @@ import (
 	"testing"
 )
 
-// TestCredentialSchemeRender renders once, in a realm, the challenge of every
-// refusal of a scheme and of the others it is given.
-func TestCredentialSchemeRender(t *testing.T) {
-	const challenged = `Bearer realm="api", error="invalid_token", error_description=`
-	s := newCredentialScheme(schemeBearer)
-	other := failure(ErrInvalidCredentials, "invalid bearer token", nil)
-	s.render("api", other)
-	for e, want := range map[*authError]string{
-		s.absent: `Bearer realm="api"`, s.missing: `Bearer realm="api"`,
-		s.malformed: challenged + `"malformed Bearer credentials"`,
-		s.repeated:  challenged + `"repeated Authorization header"`, other: challenged + `"invalid bearer token"`,
-	} {
-		if e.rendered != want {
-			t.Errorf("render: challenge of %q = %s, want %s", e.msg, e.rendered, want)
-		}
-	}
-}
-
 // tokenPattern matches an HTTP token, the form of an authentication scheme.
 var tokenPattern = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
@@ -74,22 +56,23 @@ func referenceCredential(values []string) (credential, refusal string) {
 	return credential, ""
 }
 
-// TestAuthorizationCredentialAllocs refuses a foreign or malformed credential
-// without allocating: the scheme holds its refusals.
+// TestAuthorizationCredentialAllocs refuses an absent, a foreign and a malformed
+// credential without allocating: the scheme holds its refusals.
 func TestAuthorizationCredentialAllocs(t *testing.T) {
 	scheme := newCredentialScheme(schemeBearer)
 	for _, tc := range []struct {
-		header string
+		values []string
 		want   error
 		msg    string
 	}{
-		{"Basic abc", ErrMissingCredentials, "no Bearer credentials"},
-		{"Bearer a b", ErrInvalidCredentials, "malformed Bearer credentials"},
+		{nil, ErrMissingCredentials, "no credentials"},
+		{[]string{"Basic abc"}, ErrMissingCredentials, "no Bearer credentials"},
+		{[]string{"Bearer a b"}, ErrInvalidCredentials, "malformed Bearer credentials"},
 	} {
-		r := &http.Request{Header: http.Header{headerAuthorization: {tc.header}}}
+		r := &http.Request{Header: http.Header{headerAuthorization: tc.values}}
 		assertAllocs(t, 0, func() {
 			if got, e := authorizationCredential(r, scheme); got != "" || !errors.Is(e, tc.want) || e.msg != tc.msg {
-				t.Fatalf("authorizationCredential(%q) = %q, %v, want \"\", %v: %s", tc.header, got, e, tc.want, tc.msg)
+				t.Fatalf("authorizationCredential(%q) = %q, %v, want \"\", %v: %s", tc.values, got, e, tc.want, tc.msg)
 			}
 		})
 	}

@@ -3,6 +3,7 @@ package flight
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"slices"
 	"strings"
@@ -15,8 +16,11 @@ import (
 	"github.com/ubyte-source/go-authware/v2/internal/retry"
 )
 
-// errCall is the failure of a shared call.
-var errCall = errors.New("test: call failed")
+var (
+	// errCall is the failure of a shared call, which wraps those of a context.
+	errCall = fmt.Errorf("test: call failed: %w, %w", context.Canceled, context.DeadlineExceeded)
+	errIdle = errors.New("test: no call in flight")
+)
 
 type ctxKey struct{}
 
@@ -57,6 +61,17 @@ func share(callers int, results chan<- result, join func() (int, error)) {
 	}
 }
 
+// shareJoined is share for a Join or a Wait: errIdle stands for no call in flight.
+func shareJoined(callers int, results chan<- result, join func() (int, bool, error)) {
+	share(callers, results, func() (int, error) {
+		v, ok, err := join()
+		if !ok {
+			return v, errIdle
+		}
+		return v, err
+	})
+}
+
 // gathered returns as many results as the channel can hold.
 func gathered(results <-chan result) []result {
 	all := make([]result, 0, cap(results))
@@ -67,21 +82,22 @@ func gathered(results <-chan result) []result {
 }
 
 // joinUnderPause joins the call of g in flight while a pause waits.
-func joinUnderPause(t *testing.T, g *Group[int], fn Func[int]) (int, error) {
+func joinUnderPause(t *testing.T, g *Group[int], fn Func[int]) (v int, ok bool, err error) {
 	t.Helper()
 	var held retry.Backoff
 	now := time.Now()
 	held.Hold(now.Add(time.Nanosecond))
-	v, _, err := g.Join(t.Context(), time.Minute, fn, now, &held)
-	return v, err
+	return g.Join(t.Context(), time.Minute, fn, now, &held)
 }
 
 // TestGroupJoinShares runs one call for callers that all find none in flight, and gives
 // its value and its error to each and to those that Do, Wait or Join meanwhile: many
-// idle pauses keep the first one busy under the lock while the others arrive.
+// pauses, unset or over, keep the first one busy under the lock as the others arrive.
 func TestGroupJoinShares(t *testing.T) {
 	t.Parallel()
-	pauses := slices.Repeat([]*retry.Backoff{new(retry.Backoff)}, 1<<17)
+	var ended retry.Backoff
+	ended.Hold(time.Time{})
+	pauses := slices.Repeat([]*retry.Backoff{new(retry.Backoff), &ended}, 1<<16)
 	synctest.Test(t, func(t *testing.T) {
 		for range 8 {
 			var g Group[int]
@@ -92,17 +108,13 @@ func TestGroupJoinShares(t *testing.T) {
 				<-release
 				return sharedValue, errCall
 			}
-			share(8, results, func() (int, error) {
-				v, _, err := g.Join(t.Context(), time.Minute, fn, time.Time{}, pauses...)
-				return v, err
+			shareJoined(8, results, func() (int, bool, error) {
+				return g.Join(t.Context(), time.Minute, fn, time.Time{}, pauses...)
 			})
 			synctest.Wait()
 			share(1, results, func() (int, error) { return g.Do(t.Context(), time.Minute, fn) })
-			share(1, results, func() (int, error) { return joinUnderPause(t, &g, fn) })
-			share(2, results, func() (int, error) {
-				v, _, err := g.Wait(t.Context())
-				return v, err
-			})
+			shareJoined(1, results, func() (int, bool, error) { return joinUnderPause(t, &g, fn) })
+			shareJoined(2, results, func() (int, bool, error) { return g.Wait(t.Context()) })
 			synctest.Wait()
 			close(release)
 			got, want := gathered(results), result{value: sharedValue, err: errCall}
@@ -173,19 +185,21 @@ func TestCall(t *testing.T) {
 }
 
 // TestGroupDoLeaderCancel cancels the only caller of a call, which gives up at once:
-// the call runs on, past the deadline of that caller, and serves the next one.
+// the call runs on with the values of its context, past its deadline, and serves the
+// next caller; the context of the call ends with it.
 func TestGroupDoLeaderCancel(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		var g Group[string]
+		var g Group[any]
 		var calls atomic.Int32
-		release := make(chan struct{})
-		fn := func(ctx context.Context) (string, error) {
+		release, given := make(chan struct{}), make(chan context.Context, 1)
+		fn := func(ctx context.Context) (any, error) {
 			calls.Add(1)
 			<-release
-			return "token", ctx.Err()
+			given <- ctx
+			return ctx.Value(ctxKey{}), ctx.Err()
 		}
-		leaderCtx, cancelLeader := context.WithTimeout(t.Context(), time.Second)
+		leaderCtx, cancelLeader := context.WithTimeout(context.WithValue(t.Context(), ctxKey{}, "token"), time.Second)
 		leader := make(chan error, 1)
 		go func() {
 			_, err := g.Do(leaderCtx, time.Minute, fn)
@@ -202,55 +216,52 @@ func TestGroupDoLeaderCancel(t *testing.T) {
 		default:
 			t.Fatal("canceled leader = still waiting, want context.Canceled at once")
 		}
-		next := make(chan string, 1)
+		next := make(chan any, 1)
 		go func() {
 			v, err := g.Do(t.Context(), time.Minute, fn)
 			if err != nil {
-				v = err.Error()
+				v = err
 			}
 			next <- v
 		}()
 		time.Sleep(time.Minute / 2)
 		close(release)
 		if v := <-next; v != "token" || calls.Load() != 1 {
-			t.Fatalf("next caller got %q after %d calls, want token from the call the leader left running", v,
+			t.Fatalf("next caller got %v after %d calls, want token from the call the leader left running", v,
 				calls.Load())
+		}
+		ended := <-given
+		<-ended.Done()
+		if err := ended.Err(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("context of an ended call = %v, want it canceled with the call", err)
 		}
 	})
 }
 
-func TestGroupDoKeepsValues(t *testing.T) {
-	t.Parallel()
-	var g Group[any]
-	ctx := context.WithValue(t.Context(), ctxKey{}, "tenant")
-	v, err := g.Do(ctx, time.Minute, func(ctx context.Context) (any, error) {
-		return ctx.Value(ctxKey{}), nil
-	})
-	if err != nil || v != "tenant" {
-		t.Fatalf("Do = %v, %v, want the tenant of the context", v, err)
-	}
-}
-
+// TestGroupDoTimeout ends the context of fn after the timeout, zero included, and waits
+// on for what fn returns: the timeout is not one of the caller.
 func TestGroupDoTimeout(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		const timeout = time.Second / 2
-		var g Group[int]
-		start := time.Now()
-		_, err := g.Do(t.Context(), timeout, func(ctx context.Context) (int, error) {
-			<-ctx.Done()
-			return 0, ctx.Err()
-		})
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("err = %v, want DeadlineExceeded", err)
-		}
-		if elapsed := time.Since(start); elapsed != timeout {
-			t.Fatalf("call ran %v, want %v", elapsed, timeout)
+		for _, timeout := range []time.Duration{0, time.Second / 2} {
+			var g Group[time.Duration]
+			start := time.Now()
+			ran, err := g.Do(t.Context(), timeout, func(ctx context.Context) (time.Duration, error) {
+				<-ctx.Done()
+				elapsed := time.Since(start)
+				time.Sleep(time.Second)
+				return elapsed, ctx.Err()
+			})
+			if ran != timeout || !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrAbandoned) {
+				t.Fatalf("context of fn ended after %v, Do = %v; want DeadlineExceeded alone after %v", ran, err,
+					timeout)
+			}
 		}
 	})
 }
 
-// TestGroupJoinRefused refuses fn while the second of two pauses waits.
+// TestGroupJoinRefused refuses fn while the second of two pauses waits; Wait finds no
+// call then, nor after one that failed, and Do starts another.
 func TestGroupJoinRefused(t *testing.T) {
 	t.Parallel()
 	var g Group[int]
@@ -261,23 +272,14 @@ func TestGroupJoinRefused(t *testing.T) {
 	if v != 0 || ok || err != nil {
 		t.Fatalf("Join(refused) = %d, %t, %v, want 0, false, nil", v, ok, err)
 	}
-	v, err = g.Do(t.Context(), time.Minute, func(context.Context) (int, error) { return sharedValue, nil })
-	if v != sharedValue || err != nil {
-		t.Fatalf("Do after a refused Join = %d, %v, want 7, nil", v, err)
-	}
-}
-
-// TestGroupJoinStarts starts fn when no pause waits: one never began, the other ended.
-func TestGroupJoinStarts(t *testing.T) {
-	t.Parallel()
-	var g Group[int]
-	var idle, ended retry.Backoff
-	now := time.Now()
-	ended.Hold(now)
-	v, ok, err := g.Join(t.Context(), time.Minute, func(context.Context) (int, error) { return failedValue, errCall },
-		now, &idle, &ended)
-	if v != failedValue || !ok || !errors.Is(err, errCall) {
-		t.Fatalf("Join(started) = %d, %t, %v, want 5, true, errCall", v, ok, err)
+	for _, want := range []error{errCall, nil} {
+		if v, ok, err = g.Wait(t.Context()); v != 0 || ok || err != nil {
+			t.Fatalf("Wait with no call = %d, %t, %v, want 0, false, nil", v, ok, err)
+		}
+		v, err = g.Do(t.Context(), time.Minute, func(context.Context) (int, error) { return sharedValue, want })
+		if v != sharedValue || !errors.Is(err, want) {
+			t.Fatalf("Do with no call in flight = %d, %v, want 7, %v", v, err, want)
+		}
 	}
 }
 
@@ -302,6 +304,29 @@ func TestGroupEnter(t *testing.T) {
 		close(release)
 		<-first.done
 	})
+}
+
+// TestGroupDoQueued queues two callers for the lock until it goes from hand to hand:
+// the one that starts a call runs on after the end of that call and has its result.
+func TestGroupDoQueued(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	var g Group[int]
+	results := make(chan result, 2)
+	g.mu.Lock()
+	share(2, results, func() (int, error) {
+		return g.Do(t.Context(), time.Minute, func(context.Context) (int, error) { return sharedValue, errCall })
+	})
+	// A caller that waited over a millisecond and finds the lock taken again is given it.
+	for start := time.Now(); time.Since(start) < 2*time.Millisecond; {
+		runtime.Gosched()
+	}
+	g.mu.Unlock()
+	g.mu.Lock()
+	runtime.Gosched()
+	g.mu.Unlock()
+	if got, want := gathered(results), (result{value: sharedValue, err: errCall}); got[0] != want || got[1] != want {
+		t.Fatalf("callers that queued got %+v, want %+v each", got, want)
+	}
 }
 
 // TestGroupRunClearsFirst watches calls end: from then on the group has none in flight,
@@ -334,16 +359,13 @@ func TestGroupJoinLockFree(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		var g Group[int]
-		release := make(chan struct{})
-		go func() {
-			_, err := g.Do(t.Context(), time.Minute, func(context.Context) (int, error) {
+		release, results := make(chan struct{}), make(chan result, 3)
+		share(1, results, func() (int, error) {
+			return g.Do(t.Context(), time.Minute, func(context.Context) (int, error) {
 				<-release
-				return 3, nil
+				return sharedValue, nil
 			})
-			if err != nil {
-				t.Errorf("Do = %v, want nil", err)
-			}
-		}()
+		})
 		synctest.Wait()
 		if g.current.Load() == nil {
 			t.Fatal("Do left no call in flight, want the blocked one")
@@ -352,63 +374,23 @@ func TestGroupJoinLockFree(t *testing.T) {
 		now := time.Now()
 		failed.Hold(now.Add(time.Nanosecond))
 		g.mu.Lock()
-		joined := make(chan result, 2)
-		go func() {
-			v, ok, err := g.Join(t.Context(), time.Minute, unstarted(t), now, &failed)
-			if !ok {
-				t.Error("Join ok = false, want the call in flight joined")
-			}
-			joined <- result{value: v, err: err}
-		}()
-		go func() {
-			v, _, err := g.Wait(t.Context())
-			joined <- result{value: v, err: err}
-		}()
+		shareJoined(1, results, func() (int, bool, error) {
+			return g.Join(t.Context(), time.Minute, unstarted(t), now, &failed)
+		})
+		shareJoined(1, results, func() (int, bool, error) { return g.Wait(t.Context()) })
 		synctest.Wait()
 		close(release)
-		for range 2 {
-			if r := <-joined; r.value != 3 || r.err != nil {
-				t.Errorf("joined = %d, %v, want 3, nil with the lock held", r.value, r.err)
+		for _, r := range gathered(results) {
+			if r.value != sharedValue || r.err != nil {
+				t.Errorf("shared call = %d, %v, want %d, nil with the lock held", r.value, r.err, sharedValue)
 			}
 		}
 		g.mu.Unlock()
 	})
 }
 
-func TestGroupWait(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		var g Group[int]
-		if v, ok, err := g.Wait(t.Context()); v != 0 || ok || err != nil {
-			t.Fatalf("Wait with no call = %d, %t, %v, want 0, false, nil", v, ok, err)
-		}
-		release := make(chan struct{})
-		go func() {
-			_, err := g.Do(t.Context(), time.Minute, func(context.Context) (int, error) {
-				<-release
-				return 9, errCall
-			})
-			if !errors.Is(err, errCall) {
-				t.Errorf("Do = %v, want errCall", err)
-			}
-		}()
-		synctest.Wait()
-		go func() {
-			synctest.Wait()
-			close(release)
-		}()
-		if v, ok, err := g.Wait(t.Context()); v != 9 || !ok || !errors.Is(err, errCall) {
-			t.Fatalf("Wait during a call = %d, %t, %v, want 9, true, errCall", v, ok, err)
-		}
-		synctest.Wait()
-		if _, ok, err := g.Wait(t.Context()); ok || err != nil {
-			t.Fatalf("Wait after the call = %t, %v, want no call in flight", ok, err)
-		}
-	})
-}
-
-// TestGroupWaitCanceledCaller gives up while waiting for a call in flight: Wait
-// reports the abandonment and the call completes for its own caller.
+// TestGroupWaitCanceledCaller gives up while waiting for a call in flight: Wait and
+// Join report the abandonment and the call completes for its own caller.
 func TestGroupWaitCanceledCaller(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -423,61 +405,44 @@ func TestGroupWaitCanceledCaller(t *testing.T) {
 			leader <- err
 		}()
 		synctest.Wait()
-		waiting, stop := context.WithCancel(t.Context())
-		go func() {
-			synctest.Wait()
+		g.current.Load().val = failedValue // as of a call that has yet to wake its callers
+		for name, wait := range map[string]func(ctx context.Context) (int, bool, error){
+			"Wait": g.Wait,
+			"Join": func(ctx context.Context) (int, bool, error) {
+				return g.Join(ctx, time.Minute, unstarted(t), time.Time{})
+			},
+		} {
+			waiting, stop := context.WithTimeout(t.Context(), time.Second)
+			v, ok, err := wait(waiting)
 			stop()
-		}()
-		v, ok, err := g.Wait(waiting)
-		if v != 0 || !ok || !errors.Is(err, ErrAbandoned) || !errors.Is(err, context.Canceled) {
-			t.Fatalf("Wait given up = %d, %t, %v; want 0, true and ErrAbandoned wrapping context.Canceled", v, ok, err)
-		}
-		if g.current.Load() == nil {
-			t.Error("Wait given up left no call in flight, want the one it waited for")
+			if v != 0 || !ok || !errors.Is(err, ErrAbandoned) || !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("%s given up = %d, %t, %v; want 0, true and ErrAbandoned wrapping DeadlineExceeded", name, v,
+					ok, err)
+			}
+			if g.current.Load() == nil {
+				t.Errorf("%s given up left no call in flight, want the one it waited for", name)
+			}
 		}
 		close(release)
 		if err := <-leader; err != nil {
-			t.Fatalf("Do = %v, want nil: the waiter that gave up leaves the call running", err)
+			t.Fatalf("Do = %v, want nil: the callers that gave up leave the call running", err)
 		}
 	})
 }
 
-// TestGroupJoinCanceledCaller gives up before any call, as Do does, and while
-// waiting for one: each time Join reports the abandonment without starting fn.
+// TestGroupJoinCanceledCaller gives up before any call, as Do does: Join reports the
+// abandonment without starting fn.
 func TestGroupJoinCanceledCaller(t *testing.T) {
 	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		var g Group[int]
-		canceled, cancel := context.WithCancelCause(t.Context())
-		cancel(errCall)
-		_, err := g.Do(canceled, time.Minute, unstarted(t))
-		if !errors.Is(err, ErrAbandoned) || !errors.Is(err, context.Canceled) ||
-			err.Error() != "shared call abandoned: context canceled" {
-			t.Fatalf("Do before the call = %v, want ErrAbandoned wrapping context.Canceled", err)
-		}
-		if _, ok, err := g.Join(canceled, time.Minute, unstarted(t), time.Time{}); !ok ||
-			!errors.Is(err, ErrAbandoned) {
-			t.Fatalf("Join before the call = %t, %v; want true and ErrAbandoned", ok, err)
-		}
-		release := make(chan struct{})
-		leader := make(chan error, 1)
-		go func() {
-			_, err := g.Do(t.Context(), time.Minute, func(context.Context) (int, error) {
-				<-release
-				return 1, nil
-			})
-			leader <- err
-		}()
-		synctest.Wait()
-		waiting, stop := context.WithTimeout(t.Context(), time.Second)
-		defer stop()
-		if _, ok, err := g.Join(waiting, time.Minute, unstarted(t), time.Time{}); !ok ||
-			!errors.Is(err, ErrAbandoned) || !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("Join during the call = %t, %v; want true and ErrAbandoned wrapping DeadlineExceeded", ok, err)
-		}
-		close(release)
-		if err := <-leader; err != nil {
-			t.Fatalf("Do = %v, want nil: the joiner that gave up leaves the call running", err)
-		}
-	})
+	var g Group[int]
+	canceled, cancel := context.WithCancelCause(t.Context())
+	cancel(errCall)
+	_, err := g.Do(canceled, time.Minute, unstarted(t))
+	if !errors.Is(err, ErrAbandoned) || !errors.Is(err, context.Canceled) ||
+		err.Error() != "shared call abandoned: context canceled" {
+		t.Fatalf("Do before the call = %v, want ErrAbandoned wrapping context.Canceled", err)
+	}
+	if _, ok, err := g.Join(canceled, time.Minute, unstarted(t), time.Time{}); !ok || !errors.Is(err, ErrAbandoned) {
+		t.Fatalf("Join before the call = %t, %v; want true and ErrAbandoned", ok, err)
+	}
 }

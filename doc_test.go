@@ -194,13 +194,8 @@ func assertLinearCost(t *testing.T, small, large func()) {
 		costScale, scaled, base, costMargin*costScale)
 }
 
-// Literals of the fixtures: an hour, the digits that name a SHA-2 size and the
-// repeats of a PKCE seed.
-const (
-	hourSeconds = 3600
-	hashDigits  = 3
-	seedRepeats = 32
-)
+// hourSeconds is an hour, in seconds.
+const hourSeconds = 3600
 
 var (
 	// errNoRoute is the failure of an in-memory transport for an unknown host.
@@ -562,7 +557,7 @@ func signRaw(tb testing.TB, alg string, key any, header, payload string) string 
 func signInput(tb testing.TB, alg string, key any, input string) []byte {
 	tb.Helper()
 	h := map[string]crypto.Hash{"256": crypto.SHA256, "384": crypto.SHA384,
-		"512": crypto.SHA512}[alg[len(alg)-hashDigits:]]
+		"512": crypto.SHA512}[alg[len(alg)-3:]]
 	var sum []byte
 	if h != 0 {
 		d := h.New()
@@ -853,11 +848,9 @@ type logRecord struct {
 	inMarked bool
 }
 
-// logCapture is a slog.Handler that keeps every record it handles; with onlyMarked
-// it handles only the info records of a marked context, with hold it keeps each record
-// once hold closes, and it calls then after it kept each.
+// logCapture is a slog.Handler that keeps every record it handles, and calls then after
+// it kept each; with onlyMarked it handles only the info records of a marked context.
 type logCapture struct {
-	hold       chan struct{}
 	then       func()
 	mu         sync.Mutex
 	records    []logRecord
@@ -870,13 +863,10 @@ func (c *logCapture) Enabled(ctx context.Context, level slog.Level) bool {
 	return !c.onlyMarked || isMarked(ctx) && level == slog.LevelInfo
 }
 
-// Handle keeps what a logRecord holds of r, once hold closes, and calls then.
+// Handle keeps what a logRecord holds of r and calls then.
 //
 //nolint:gocritic // hugeParam: slog.Handler requires the Record by value
 func (c *logCapture) Handle(ctx context.Context, r slog.Record) error {
-	if c.hold != nil {
-		<-c.hold
-	}
 	source, _ := runtime.CallersFrames([]uintptr{r.PC}).Next()
 	rec := logRecord{level: r.Level, msg: r.Message, file: filepath.Base(source.File), attrs: r.NumAttrs(),
 		inMarked: isMarked(ctx) && ctx.Err() == nil}
@@ -955,17 +945,6 @@ func answerWith(status int, body string) roundTripFunc {
 	return func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: status, Header: http.Header{},
 			Body: io.NopCloser(strings.NewReader(body))}, nil
-	}
-}
-
-// markCounting returns a transport that counts in n the requests of a marked
-// context and passes every request to next.
-func markCounting(n *atomic.Int32, next http.RoundTripper) roundTripFunc {
-	return func(r *http.Request) (*http.Response, error) {
-		if isMarked(r.Context()) {
-			n.Add(1)
-		}
-		return next.RoundTrip(r)
 	}
 }
 
@@ -1104,7 +1083,7 @@ func testFacade(tb testing.TB, cfg *Config) *facade {
 
 // pkcePair returns a code verifier and its S256 challenge.
 func pkcePair(seed string) (verifier, codeChallenge string) {
-	verifier = segment(strings.Repeat(seed, seedRepeats))[:minVerifier]
+	verifier = segment(strings.Repeat(seed, minVerifier))[:minVerifier]
 	sum := sha256.Sum256([]byte(verifier))
 	return verifier, segment(string(sum[:]))
 }
@@ -1344,8 +1323,6 @@ const anyValue = "x"
 
 const jsonNull = "null"
 
-const jsonEmptyArray = "[]"
-
 const emptyObject = "{}"
 
 // Documented durations: the key cache TTL and fetch timeout defaults, and the
@@ -1355,9 +1332,6 @@ const (
 	wantFetchTimeout = 10 * time.Second
 	fetchPause       = 30 * time.Second
 )
-
-// oidcScopes returns the OpenID Connect scopes the facade relays unqualified.
-func oidcScopes() []string { return []string{"openid", "offline_access", "profile", "email"} }
 
 // policySkew is the skew, in seconds, of the claim policies referenceClaims
 // stands for.
@@ -1439,9 +1413,6 @@ type referenceToken struct {
 	claims, sigText, signedAs string
 }
 
-// jwsSegments is how many segments a compact token holds.
-const jwsSegments = 3
-
 // referenceJWS reads raw as a compact token of at most 16 KiB in three strict
 // base64url segments, whose header referenceHeader accepts.
 func referenceJWS(raw string) (referenceToken, error) {
@@ -1449,7 +1420,7 @@ func referenceJWS(raw string) (referenceToken, error) {
 		return referenceToken{}, errTokenTooLarge
 	}
 	parts := strings.Split(raw, jwsSeparator)
-	if len(parts) != jwsSegments {
+	if len(parts) != 3 {
 		return referenceToken{}, errMalformedToken
 	}
 	decoded := make([]string, len(parts))
@@ -1571,14 +1542,11 @@ func referenceTimes(m map[string]json.RawMessage) error {
 	return nil
 }
 
-// maxDate is the largest time claim accepted, 2^53 seconds.
-const maxDate = 1 << 53
-
 // referenceDate reads raw as the nearest float64, false unless it is a JSON number
-// from 0 to maxDate.
+// from 0 to 2^53 seconds.
 func referenceDate(raw json.RawMessage) (float64, bool) {
 	v, ok := nearestFloat(string(raw))
-	return v, ok && v >= 0 && v <= maxDate
+	return v, ok && v >= 0 && v <= 1<<53
 }
 
 // nearestFloat returns the float64 nearest to raw, a JSON value, false when raw is
@@ -1663,12 +1631,12 @@ func spaceFields(s string) []string {
 // facade's upstream terms (testScopePrefix before a bare API scope); it reports
 // false for a malformed scope or a URI outside the prefix.
 func referenceUpstreamScope(first, requested []string) (string, bool) {
-	scopes := slices.Clone(first)
+	scopes, openID := slices.Clone(first), []string{"openid", "offline_access", "profile", "email"}
 	for _, s := range requested {
 		switch {
 		case !scopeToken(s):
 			return "", false
-		case slices.Contains(oidcScopes(), s) || strings.HasPrefix(s, testScopePrefix+"/"):
+		case slices.Contains(openID, s) || strings.HasPrefix(s, testScopePrefix+"/"):
 		case strings.Contains(s, "://") || strings.HasPrefix(strings.ToLower(s), "urn:"):
 			return "", false
 		default:
@@ -1726,4 +1694,23 @@ const (
 // openIDDoc serves doc at the OpenID Connect discovery path.
 func openIDDoc(doc func(base string) string) map[string]func(string) string {
 	return map[string]func(string) string{testOpenIDConfiguration: doc}
+}
+
+// spelledOut returns the JSON document doc, whose strings hold no escape, with every
+// character of its names and strings written as one.
+func spelledOut(doc string) string {
+	var out strings.Builder
+	quoted := false
+	for _, r := range doc {
+		switch {
+		case r == '"':
+			quoted = !quoted
+			out.WriteRune(r)
+		case quoted:
+			out.WriteString(escape(r))
+		default:
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
 }

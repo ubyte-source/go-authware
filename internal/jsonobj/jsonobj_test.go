@@ -3,6 +3,7 @@ package jsonobj
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"testing"
@@ -251,11 +252,16 @@ func referenceName(dec *json.Decoder) string {
 	return ""
 }
 
-func FuzzIterate(f *testing.F) {
-	var many strings.Builder
+// hundred returns the members a0 to a99, a comma after each.
+func hundred() string {
+	var members strings.Builder
 	for i := range 100 {
-		many.WriteString(`"a` + strconv.Itoa(i) + `":0,`)
+		members.WriteString(`"a` + strconv.Itoa(i) + `":0,`)
 	}
+	return members.String()
+}
+
+func FuzzIterate(f *testing.F) {
 	for _, s := range []string{
 		`{}`, ` {"a":"x","b\u0063":[1,{"n":null}]} `, repeatedName, `{"a":1,"\u0061":2}`,
 		`{"\ud800":1}`, `{"\ud83d\ude00":1}`, `{"a":"\ud800"}`, `{"a":"\\ud800"}`, `{"a":` + nest(levels-1) + `}`,
@@ -267,14 +273,17 @@ func FuzzIterate(f *testing.F) {
 		"{\"a\" : [1, 2 ] ,\"o\":\n\t{ \"b\" : [ \"x\" ,\n3 ] } }",
 		`{"x":1e400,"a":` + nest(levels) + `,"z":0}`, ``, `null`, `42`, `{"a":"x"`, `{"a":"x",}`, `{a:"x"}`,
 		`{"a":tru}`, `{"a":01}`, `{"a":"\x"}`, "{\"a\":\"x\ty\"}", " \t\r\n{\"a\":0} \n",
-		`{"a":1} {}`, "{\"\x87\":0}", `{"\udc00":1}`, "{" + many.String() + `"b":0}`,
-		"{" + many.String() + `"a99":0}`, `{"a":"k\u0031"}`, `{"a":"x" "b":0}`, `{"a":[1,,2]}`,
-		"  ", `{"a":"x",`, `"x"`, `{"a":null}`, `{"a":"\ud83d\ude00\/"}`, `{"a":" Xy ","b":false}`, "\ufeff{}", `{}x`,
-		`{}/`, `{}=`,
+		`{"a":1} {}`, "{\"\x87\":0}", `{"\udc00":1}`, "{" + hundred() + `"b":0}`,
+		"{" + hundred() + `"a99":0}`, `{"a":"k\u0031"}`, `{"a":"x" "b":0}`, `{"a":[1,,2]}`,
+		"  ", `{"a":"x",`, `"x"`, `{"a":null,"b":""}`, `{"a":"\ud83d\ude00\/"}`, `{"a":" Xy ","b":false}`, "\ufeff{}",
 		`{` + oddJSON + `/":` + oddJSON + `/",` + oddJSON + `=":` + oddJSON + `="}`,
 		`{` + oddJSON + `/":1,` + oddJSON + `=":2}`,
 	} {
 		f.Add(s)
+	}
+	for c := range math.MaxUint8 + 1 {
+		f.Add(string([]byte{byte(c)}) + "{}")
+		f.Add("{}" + string([]byte{byte(c)}))
 	}
 	f.Fuzz(func(t *testing.T, data string) {
 		members, want := referenceIterate(data)

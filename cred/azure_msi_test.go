@@ -29,7 +29,7 @@ func TestAzureMSIConfigValidate(t *testing.T) {
 		{&AzureMSIConfig{Endpoint: "http://imds.example/", Resource: "r"}, []string{insecure}},
 		{&AzureMSIConfig{Endpoint: "http://169.254.169.254/?a=%zz", Resource: "r"},
 			[]string{`metadata URL query: invalid URL escape "%zz"`}},
-		{&AzureMSIConfig{}, []string{resource}},
+		{&AzureMSIConfig{ClientID: "c"}, []string{resource}},
 		{&AzureMSIConfig{Resource: "r", Timeout: -1}, []string{negative}},
 	} {
 		_, err := NewAzureMSI(tc.cfg)

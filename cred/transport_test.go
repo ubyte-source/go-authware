@@ -22,7 +22,7 @@ import (
 // errTransport is the failure of a base transport.
 var errTransport = errors.New("test: transport failed")
 
-const bearerSeq2 = "Bearer t2"
+const bearerSeq2 = "Bearer " + seq2
 
 // recorder answers the status that reject maps a token to and 204 otherwise, and
 // keeps the Authorization, the body, "nil" for none, and the answer of every request.
@@ -405,7 +405,7 @@ func TestNewTransportRetriesUnderTheContext(t *testing.T) {
 		if fetches.Add(1) == 1 {
 			return &Token{Value: secret.New(seq1), Header: customHeader}, nil
 		}
-		return &Token{Value: secret.New(seq2)}, nil
+		return &Token{Value: secret.New(seq1)}, nil
 	}))
 	if err != nil {
 		t.Fatalf(wantCache, err)

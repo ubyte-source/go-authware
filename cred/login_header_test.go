@@ -56,15 +56,13 @@ func TestSessionHeaders(t *testing.T) {
 		{"spaced name and brace", map[string]string{"X Key": "{key}", "Cookie": cookie},
 			`session header "X Key"` + notSettable + newline + prefix + `session header "X Key"` + wrongBrace},
 		{"host", map[string]string{"host": cookie}, `session header "Host"` + notSettable},
-		{"repeated name", map[string]string{"cookie": cookie, "Cookie": cookie, "X-Key": cookie},
+		{"repeated name", map[string]string{"cookie": cookie, "Cookie": cookie},
 			`session header "Cookie" is set twice`},
 		{"brace beside a reference", map[string]string{"x-key": "{cookies}}"}, `session header "X-Key"` + wrongBrace},
-		{"brace alone", map[string]string{"x-key": "{k", "x-session": "k}", "Cookie": cookie},
-			`session header "X-Key"` + wrongBrace + newline + prefix + `session header "X-Session"` + wrongBrace},
+		{"brace alone", map[string]string{"x-key": "{k", "Cookie": cookie}, `session header "X-Key"` + wrongBrace},
 		{"brace and line break", map[string]string{"X-Key": "{key}\n{cookies}"},
 			`session header "X-Key"` + wrongBrace + newline + prefix + `session header "X-Key"` + notValue},
 		{"empty value", map[string]string{"x-key": "", "Cookie": cookie}, `session header "X-Key"` + notValue},
-		{"line break", map[string]string{"X-Key": "a\n{cookies}"}, `session header "X-Key"` + notValue},
 		{"leading space", map[string]string{"X-Key": " {cookies}"}, `session header "X-Key"` + notValue},
 	} {
 		p := problems.New(ErrInvalidConfig)

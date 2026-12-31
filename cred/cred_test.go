@@ -16,28 +16,28 @@ import (
 	"github.com/ubyte-source/go-authware/v2/secret"
 )
 
-// TestTokenApply sets the header of a token and of its shared copy, on a request with
-// a header map and on one without.
+// TestTokenApply sets the header of a token and of its shared copy, or every header of
+// a session, on a request with a header map and on one without.
 func TestTokenApply(t *testing.T) {
-	tests := []struct {
-		tok        *Token
-		header     string
-		wantHeader string
+	csrf := &Token{Value: secret.New("c2"), Header: "x-csrf-token", Bare: true}
+	for _, tt := range []struct {
+		tok  *Token
+		want http.Header
 	}{
-		{&Token{Value: secret.New(testPayload)}, authorization, "Bearer " + testPayload},
-		{&Token{Value: secret.New(testPayload), Type: dpop, Header: "x-auth"}, "X-Auth", dpopHeader},
-		{&Token{Value: secret.New(oddValue + "/"), Type: "bearer"}, authorization, "bearer " + oddValue + "/"},
-		{&Token{Value: secret.New(testPayload), Bare: true}, authorization, testPayload},
-	}
-	for _, tt := range tests {
+		{&Token{Value: secret.New(testPayload)}, http.Header{authorization: {"Bearer " + testPayload}}},
+		{&Token{Value: secret.New(testPayload), Type: dpop, Header: "x-auth"}, http.Header{"X-Auth": {dpopHeader}}},
+		{&Token{Value: secret.New(oddValue + "/"), Type: "bearer"},
+			http.Header{authorization: {"bearer " + oddValue + "/"}}},
+		{&Token{Value: secret.New(testPayload), Bare: true}, http.Header{authorization: {testPayload}}},
+		{&Token{Value: secret.New("sid=s1"), Header: "cookie", Bare: true, companions: []*Token{csrf}},
+			http.Header{"Cookie": {"sid=s1"}, "X-Csrf-Token": {"c2"}}},
+	} {
 		for _, tok := range []*Token{tt.tok, tt.tok.shared()} {
-			r := newReq(t, http.MethodGet, testAPIURL, http.NoBody)
+			r, bare := &http.Request{Header: http.Header{}}, &http.Request{}
 			tok.Apply(r)
-			bare := &http.Request{Method: http.MethodGet, URL: r.URL}
 			tok.Apply(bare)
-			if got, gotBare := r.Header.Get(tt.header), bare.Header.Get(tt.header); got != tt.wantHeader ||
-				gotBare != tt.wantHeader {
-				t.Errorf("%s = %q, and %q without a header map; want %q", tt.header, got, gotBare, tt.wantHeader)
+			if !reflect.DeepEqual(r.Header, tt.want) || !reflect.DeepEqual(bare.Header, tt.want) {
+				t.Errorf("Apply set %v, and %v without a header map; want %v", r.Header, bare.Header, tt.want)
 			}
 		}
 	}
@@ -66,42 +66,26 @@ func TestTokenSharedCopy(t *testing.T) {
 	}
 }
 
-// TestTokenApplyAllocs renders the header value of a fixed token on each
-// call and reuses the value and the canonical name of a shared token, whatever
-// the case of its Header; the header slice is allocated.
+// TestTokenApplyAllocs renders the header value of a fixed token on each call and
+// reuses the value and the canonical name of a shared token, whatever the case of its
+// Header; the slice of each header, a session having two, is allocated.
 func TestTokenApplyAllocs(t *testing.T) {
 	plain := &Token{Value: secret.New(strings.Repeat("a", longToken))}
 	lower := &Token{Value: plain.Value, Header: "x-api-key"}
+	session := &Token{Value: plain.Value, Header: lower.Header, companions: []*Token{plain.shared()}}
 	want := "Bearer " + plain.Value.Reveal()
 	for _, tc := range []struct {
 		tok    *Token
 		header string
 		allocs float64
-	}{{plain, authorization, 2}, {plain.shared(), authorization, 1}, {lower.shared(), "X-Api-Key", 1}} {
+	}{{plain, authorization, 2}, {plain.shared(), authorization, 1}, {lower.shared(), "X-Api-Key", 1},
+		{session.shared(), "X-Api-Key", 2}} {
 		r := newReq(t, http.MethodGet, testAPIURL, http.NoBody)
 		assertAllocs(t, tc.allocs, func() { tc.tok.Apply(r) })
 		if got := r.Header[tc.header]; len(got) != 1 || got[0] != want {
 			t.Fatalf("Apply set %s to %.20q, want Bearer and the token", tc.header, got)
 		}
 	}
-}
-
-// TestTokenApplyCompanions sets every header of a session, one allocation each, on a
-// request without a header map too.
-func TestTokenApplyCompanions(t *testing.T) {
-	csrf := &Token{Value: secret.New("c2"), Header: "x-csrf-token", Bare: true}
-	tok := &Token{Value: secret.New("sid=s1"), Header: "cookie", Bare: true, companions: []*Token{csrf.shared()}}
-	want := http.Header{"Cookie": {"sid=s1"}, "X-Csrf-Token": {"c2"}}
-	shared := tok.shared()
-	for _, apply := range []*Token{tok, shared} {
-		r := &http.Request{}
-		apply.Apply(r)
-		if !reflect.DeepEqual(r.Header, want) {
-			t.Fatalf("Apply set %v, want %v", r.Header, want)
-		}
-	}
-	r := &http.Request{Header: http.Header{}}
-	assertAllocs(t, 2, func() { shared.Apply(r) })
 }
 
 // TestTokenSign signs with one token, checks it and logs it from several goroutines at
@@ -201,19 +185,6 @@ func TestTokenLogValue(t *testing.T) {
 	}
 }
 
-func TestTokenSourceFunc(t *testing.T) {
-	want := &Token{Value: secret.New("x")}
-	got, err := TokenSourceFunc(func(ctx context.Context) (*Token, error) {
-		if ctx != t.Context() {
-			t.Errorf("context = %v, want the one of the call", ctx)
-		}
-		return want, nil
-	}).Token(t.Context())
-	if err != nil || got != want {
-		t.Fatalf("Token = %v, %v, want %v", got, err, want)
-	}
-}
-
 func TestSignerFunc(t *testing.T) {
 	want := &http.Request{}
 	err := SignerFunc(func(ctx context.Context, r *http.Request) error {
@@ -224,21 +195,6 @@ func TestSignerFunc(t *testing.T) {
 	}).Sign(t.Context(), want)
 	if !errors.Is(err, errSource) {
 		t.Fatalf("Sign = %v, want the error of the function", err)
-	}
-}
-
-// TestAsSigner asks the source for a token under the context Sign gets and applies it,
-// creating the header map of the request.
-func TestAsSigner(t *testing.T) {
-	src := TokenSourceFunc(func(ctx context.Context) (*Token, error) {
-		if !isMarked(ctx) {
-			return nil, errSource
-		}
-		return &Token{Value: secret.New(seq1)}, nil
-	})
-	r := &http.Request{}
-	if err := AsSigner(src).Sign(markedContext(t), r); err != nil || r.Header.Get(authorization) != bearerSeq1 {
-		t.Fatalf("Sign = %v with %q, want nil and %s", err, r.Header.Get(authorization), bearerSeq1)
 	}
 }
 
@@ -280,20 +236,28 @@ func BenchmarkAsSigner(b *testing.B) {
 	})
 }
 
+// TestAsSignerErrors wraps in ErrCredential the failure of a source, asked under the
+// context Sign gets, and the lack of a token, and leaves the request unsigned.
 func TestAsSignerErrors(t *testing.T) {
+	marked := TokenSourceFunc(func(ctx context.Context) (*Token, error) {
+		if isMarked(ctx) {
+			return nil, errSource
+		}
+		return &Token{Value: secret.New(seq1)}, nil
+	})
 	for _, tc := range []struct {
 		src  TokenSource
 		want error
 		text string
 	}{
-		{tokenWithError(errSource), errSource, "test: source failed"},
+		{marked, errSource, "test: source failed"},
 		{nilSource{}, ErrNoToken, "cred: source returned no token"},
 		{tokenWithError(ErrRotationNotSaved), ErrRotationNotSaved, "cred: rotated refresh token not saved"},
 		{tokenWithError(errors.Join(context.Canceled, context.DeadlineExceeded)), context.Canceled,
 			"context canceled\ncontext deadline exceeded"},
 	} {
 		r := newReq(t, http.MethodGet, testAPIURL, http.NoBody)
-		err := AsSigner(tc.src).Sign(t.Context(), r)
+		err := AsSigner(tc.src).Sign(markedContext(t), r)
 		if err == nil || !errors.Is(err, ErrCredential) || !errors.Is(err, tc.want) ||
 			!strings.HasSuffix(err.Error(), tc.text) || r.Header.Get(authorization) != "" {
 			t.Errorf("Sign = %v, Authorization %q; want ErrCredential wrapping %q and no header", err,

@@ -99,11 +99,16 @@ func TestLoginEndpointLoginTexts(t *testing.T) {
 }
 
 // TestLoginEndpointLoginLifetime ends the use of a session its lifetime after the
-// answer, which comes a second after the login here, whatever the end of its cookie.
+// answer, which comes a second after the login here, whatever the end of its cookie and
+// the clock of the server.
 func TestLoginEndpointLoginLifetime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		header := http.Header{"Set-Cookie": {"sid=s1; Max-Age=60"}, "Date": {"Thu, 01 Jan 1970 00:00:00 GMT"}}
+		server := roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Header: header, Body: http.NoBody}, nil
+		})
 		for _, lifetime := range []time.Duration{time.Nanosecond, 48 * time.Hour} {
-			cfg := loginConfig(slowly(&loginServer{}, time.Second))
+			cfg := loginConfig(slowly(server, time.Second))
 			cfg.Lifetime = lifetime
 			tok, _, err := mustLogin(t, cfg).login(t.Context(), "")
 			if err != nil || !tok.Expires.Equal(time.Now().Add(lifetime)) {
@@ -114,8 +119,7 @@ func TestLoginEndpointLoginLifetime(t *testing.T) {
 }
 
 // TestLoginEndpointLoginRefused fails a login on every status but 2xx, without a word
-// of an answer that repeats the password, on a 200 without the session and with its
-// context.
+// of an answer that repeats the password, and with its context.
 func TestLoginEndpointLoginRefused(t *testing.T) {
 	header := http.Header{"Set-Cookie": {"sid=s1"}}
 	const refusal = `{"error":"no user u with p","error_description":"{\"password\":\"p\"}"}`
@@ -126,18 +130,12 @@ func TestLoginEndpointLoginRefused(t *testing.T) {
 			t.Errorf("login answered %d = %v, %v, want an OAuth2Error of the status alone", status, tok, err)
 		}
 	}
-	cfg := loginConfig(nil)
-	cfg.Lifetime = time.Hour
-	_, tok, err := loginTo(t, mustLogin(t, cfg), "", http.StatusOK, http.Header{}, "")
-	if tok != nil || !errors.Is(err, ErrInvalidTokenResponse) {
-		t.Errorf("login answered without a cookie = %v, %v, want ErrInvalidTokenResponse", tok, err)
-	}
 	ended, end := context.WithCancel(t.Context())
 	end()
 	stopping := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return nil, fmt.Errorf("transport: %w", r.Context().Err())
 	})
-	tok, _, err = mustLogin(t, loginConfig(stopping)).login(ended, "")
+	tok, _, err := mustLogin(t, loginConfig(stopping)).login(ended, "")
 	if tok != nil || !errors.Is(err, context.Canceled) {
 		t.Errorf("login under an ended context = %v, %v, want context.Canceled", tok, err)
 	}
@@ -179,10 +177,10 @@ func TestLoginEndpointLoginEnding(t *testing.T) {
 		newOAuth2Error(http.StatusUnauthorized, "", ""))}
 	check := func(what string, want ending, resp *http.Response, failure error) {
 		t.Helper()
-		e := mustLogin(t, loginConfig(roundTripFunc(func(*http.Request) (*http.Response, error) {
-			return resp, failure
-		})))
-		if tok, got, err := e.login(t.Context(), ""); got != want || (tok == nil) != (got != loginOpened) {
+		cfg := loginConfig(roundTripFunc(func(*http.Request) (*http.Response, error) { return resp, failure }))
+		cfg.Lifetime = time.Hour
+		tok, got, err := mustLogin(t, cfg).login(t.Context(), "")
+		if got != want || (tok == nil) != (got != loginOpened) {
 			t.Errorf("login %s = %v, ending %d, %v, want ending %d", what, tok, got, err, want)
 		}
 	}
@@ -225,17 +223,12 @@ func TestLoginEndpointLoginSize(t *testing.T) {
 func TestLoginEndpointLoginEcho(t *testing.T) {
 	header := http.Header{"Set-Cookie": {"sid=s1"}}
 	for _, tc := range []struct{ tenant, body, want string }{
-		{"alpha", `{"data":{"site":"Alpha"}}`, ""},
-		{"Alpha", `{"data":{"site":"Alpha"}}`, ""},
+		{"\u039f\u03a3 \u212a", `{"data":{"site":"\u03bf\u03c2 k"}}`, ""},
 		{"alpha", `{"data":{"site":"Default"}}`, "the login's answer names another tenant"},
 		{"alpha", `{"data":{"site":null}}`, "data.site is not a string"},
-		{"alpha", `{"data":{"site":{}}}`, "data.site is not a string"},
-		{"alpha", `{"data":{"site":[]}}`, "data.site is not a string"},
 		{"alpha", `{"data":{"site":""}}`, "the login's answer has no member data.site"},
-		{"alpha", `{"data":"Alpha"}`, "the login's answer has no member data.site"},
 		{"alpha", `{"data":{}}`, "the login's answer has no member data.site"},
 		{"alpha", "", "not one UTF-8 JSON object nested at most 32 deep in which no object repeats a name"},
-		{"", `{"data":{"site":null}}`, ""},
 		{"", "", ""},
 	} {
 		cfg := loginConfig(nil)

@@ -122,9 +122,13 @@ func TestParseJWKRejects(t *testing.T) {
 	longX := map[string]any{memberX: enc.EncodeToString(point[1:34]), memberY: enc.EncodeToString(point[34:])}
 	wideXY := map[string]any{memberX: enc.EncodeToString(slices.Concat([]byte{0}, point[1:33])),
 		memberY: enc.EncodeToString(slices.Concat([]byte{0}, point[33:]))}
+	refusedBy := func(curve elliptic.Curve, point ...[]byte) string {
+		_, refusal := ecdsa.ParseUncompressedPublicKey(curve, slices.Concat(point...))
+		return refusal.Error()
+	}
 	over := make([]byte, 1024)
 	tests := []struct {
-		text    string // the refusal, after its class; "" leaves it to the curve
+		text    string // the refusal, after its class
 		members map[string]any
 	}{
 		{`use "enc"`, withMembers(rsaJWK, map[string]any{testMemberUse: "enc"})},
@@ -140,12 +144,14 @@ func TestParseJWKRejects(t *testing.T) {
 		{`kty "oct"`, withMembers(rsaJWK, map[string]any{testMemberKty: ktyOct, "k": "c2VjcmV0"})},
 		{`kty "rsa"`, withMembers(rsaJWK, map[string]any{testMemberKty: "rsa"})},
 		{`alg "ES384" does not fit the key`, withMembers(ecJWK, map[string]any{memberAlg: algES384})},
-		{"", withMembers(ecJWK, map[string]any{testMemberCrv: crvP384})},
+		{refusedBy(elliptic.P384(), point), withMembers(ecJWK, map[string]any{testMemberCrv: crvP384})},
+		{refusedBy(elliptic.P256(), point[:33], point[1:33]),
+			withMembers(ecJWK, map[string]any{memberY: ecJWK[memberX]})},
 		{`crv "p-256"`, withMembers(ecJWK, map[string]any{testMemberCrv: "p-256"})},
 		{`crv "P-224"`, publicJWK(t, mustECKey(t, elliptic.P224()), nil)},
 		{"EC coordinates of 31 and 33 bytes", withMembers(ecJWK, shortX)},
 		{"EC coordinates of 33 and 31 bytes", withMembers(ecJWK, longX)},
-		{"", withMembers(ecJWK, wideXY)},
+		{refusedBy(elliptic.P256(), []byte{4, 0}, point[1:33], []byte{0}, point[33:]), withMembers(ecJWK, wideXY)},
 		{`crv "ED25519"`, withMembers(edJWK, map[string]any{testMemberCrv: "ED25519"})},
 		{`crv "Ed25519ph"`, withMembers(edJWK, map[string]any{testMemberCrv: "Ed25519ph"})},
 		{`crv "xEd25519"`, withMembers(edJWK, map[string]any{testMemberCrv: "xEd25519"})},
@@ -153,10 +159,15 @@ func TestParseJWKRejects(t *testing.T) {
 		{"Ed25519 key of 33 bytes", withMembers(edJWK, map[string]any{memberX: enc.EncodeToString(make([]byte, 33))})},
 	}
 	for _, tc := range tests {
-		if k, err := parseJWK(mustJSON(t, tc.members)); k != nil || !errors.Is(err, errUnusableKey) ||
-			tc.text != "" && err.Error() != "unusable JWK: "+tc.text {
-			t.Errorf("parseJWK(%v) = %+v, %v, want nil, errUnusableKey: %s", tc.members, k, err, tc.text)
+		k, refusal := parseJWK(mustJSON(t, tc.members))
+		if k != nil || !errors.Is(refusal, errUnusableKey) || refusal.Error() != "unusable JWK: "+tc.text {
+			t.Errorf("parseJWK(%v) = %+v, %v, want nil, errUnusableKey: %s", tc.members, k, refusal, tc.text)
 		}
+	}
+	var chain interface{ Unwrap() []error }
+	_, err = parseJWK(mustJSON(t, withMembers(ecJWK, wideXY)))
+	if !errors.As(err, &chain) || len(chain.Unwrap()) != 2 {
+		t.Errorf("parseJWK(a point the curve refuses) = %v, want errUnusableKey and the error of the curve", err)
 	}
 }
 
@@ -197,40 +208,17 @@ func TestParseJWKNamesTheFault(t *testing.T) {
 	}
 	for doc, tc := range map[string]struct {
 		want    string
-		refusal error // the refusal built once, which wraps errInvalidJWKS
+		refusal error // the refusal built once
 	}{
 		`{"keys":[],"keys":[]}`: {"invalid JWKS: not one UTF-8 JSON object nested at most 32 deep in which no " +
 			"object repeats a name", errJWKSShape},
 		`{"keys":"x"}`: {"invalid JWKS: keys is not an array", errKeysNotArray},
+		`{"keys":[1]}`: {"invalid JWKS: no usable key\nunusable JWK: not one UTF-8 JSON object nested at most 32 " +
+			"deep in which no object repeats a name", errKeyShape},
 	} {
 		if set, err := parseJWKS(doc); set != nil || !errors.Is(err, tc.refusal) || err.Error() != tc.want {
 			t.Errorf("parseJWKS(%s) = %+v, %v, want nil, %q", doc, set, err, tc.want)
 		}
-	}
-}
-
-// TestParseECKeyKeepsTheCurveFault keeps the reason the curve refuses a point
-// off it as an error beside errUnusableKey.
-func TestParseECKeyKeepsTheCurveFault(t *testing.T) {
-	one := make([]byte, sizeP256)
-	one[len(one)-1] = 1
-	_, cause := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), slices.Concat([]byte{4}, one, one))
-	coordinate := base64.RawURLEncoding.EncodeToString(one)
-	k, err := parseECKey(crvP256, coordinate, coordinate)
-	var tree interface{ Unwrap() []error }
-	if cause == nil || k != nil || !errors.Is(err, errUnusableKey) || !errors.As(err, &tree) ||
-		err.Error() != "unusable JWK: "+cause.Error() ||
-		!slices.ContainsFunc(tree.Unwrap(), func(e error) bool { return e.Error() == cause.Error() }) {
-		t.Fatalf("parseECKey(the point 1,1) = %v, %v, want nil, errUnusableKey and %v", k, err, cause)
-	}
-}
-
-// TestParseJWKMalformed refuses a key that more text follows.
-func TestParseJWKMalformed(t *testing.T) {
-	doc := mustJSON(t, publicJWK(t, testRSAKey(), nil)) + " x"
-	const want = "unusable JWK: not one UTF-8 JSON object nested at most 32 deep in which no object repeats a name"
-	if k, err := parseJWK(doc); k != nil || !errors.Is(err, errUnusableKey) || err.Error() != want {
-		t.Errorf("parseJWK(%s) = %+v, %v, want nil, %s", doc, k, err, want)
 	}
 }
 
@@ -378,9 +366,9 @@ const overlongExponent = 4 << 10
 func TestParseJWKSCostIsLinear(t *testing.T) {
 	key := publicJWK(t, testRSAKey(), nil)
 	run := func(size int) func() {
-		e := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{0xff}, size))
+		e := base64.RawURLEncoding.EncodeToString(append([]byte{1}, make([]byte, size)...))
 		doc := string(jwksDocument(t, withMembers(key, map[string]any{memberE: e})))
-		want := "invalid JWKS: no usable key\nunusable JWK: RSA exponent of " + strconv.Itoa(8*size) + " bits"
+		want := "invalid JWKS: no usable key\nunusable JWK: RSA exponent of " + strconv.Itoa(8*size+1) + " bits"
 		return func() {
 			if set, err := parseJWKS(doc); set != nil || !errors.Is(err, errUnusableKey) || err.Error() != want {
 				t.Fatalf("parseJWKS(an exponent of %d bytes) = %+v, %.80v; want nil, %q", size, set, err, want)
@@ -489,7 +477,7 @@ func FuzzParseJWKS(f *testing.F) {
 		publicJWK(f, mustECKey(f, elliptic.P256()), map[string]any{memberAlg: algES256}),
 		publicJWK(f, mustEdKey(f), map[string]any{memberAlg: algEdDSA}),
 	} {
-		for _, doc := range variations(f, mustJSON(f, key)) {
+		for _, doc := range append(variations(f, mustJSON(f, key)), spelledOut(mustJSON(f, key))) {
 			f.Add(`{"keys":[` + doc + `]}`)
 		}
 	}
