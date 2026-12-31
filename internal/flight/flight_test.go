@@ -184,6 +184,44 @@ func TestCall(t *testing.T) {
 	})
 }
 
+// TestCallFailsWithItsGoroutine ends the goroutine of a call that never returns: its
+// caller and failed get the same failure.
+func TestCallFailsWithItsGoroutine(t *testing.T) {
+	t.Parallel()
+	reported := make(chan error, 1)
+	v, err := Call(func() (int, error) {
+		runtime.Goexit()
+		return sharedValue, nil
+	}, func(err error) { reported <- err })
+	if got := <-reported; v != 0 || !errors.Is(err, errEnded) || !errors.Is(got, errEnded) {
+		t.Fatalf("Call = %d, %v with %v reported, want errEnded twice", v, err, got)
+	}
+}
+
+// TestGroupDoFailsWithItsGoroutine ends the goroutine of a call that never returns: all
+// its callers get the failure, and the next call runs.
+func TestGroupDoFailsWithItsGoroutine(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var g Group[int]
+		release, results := make(chan struct{}), make(chan result, 3)
+		share(cap(results), results, func() (int, error) {
+			return g.Do(t.Context(), time.Minute, func(context.Context) (int, error) {
+				<-release
+				runtime.Goexit()
+				return sharedValue, nil
+			})
+		})
+		synctest.Wait()
+		close(release)
+		got, want := gathered(results), slices.Repeat([]result{{err: errEnded}}, cap(results))
+		v, err := g.Do(t.Context(), time.Minute, func(context.Context) (int, error) { return sharedValue, nil })
+		if !slices.Equal(got, want) || v != sharedValue || err != nil {
+			t.Fatalf("Do = %+v, then %d, %v; want errEnded for each caller, then 7", got, v, err)
+		}
+	})
+}
+
 // TestGroupDoLeaderCancel cancels the only caller of a call, which gives up at once:
 // the call runs on with the values of its context, past its deadline, and serves the
 // next caller; the context of the call ends with it.

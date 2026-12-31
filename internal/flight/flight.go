@@ -15,7 +15,11 @@ import (
 // ErrAbandoned reports a caller that stopped waiting for the shared call.
 var ErrAbandoned = errors.New("shared call abandoned")
 
-// Func is a call that a Group shares.
+// errEnded is the failure of a call whose function ended its goroutine, by
+// runtime.Goexit, in place of returning.
+var errEnded = errors.New("shared call ended without a result")
+
+// Func is a call that a Group shares; one that ends its goroutine has failed.
 type Func[T any] func(ctx context.Context) (T, error)
 
 // call is one run, whose result is readable once done is closed.
@@ -23,6 +27,11 @@ type call[T any] struct {
 	done chan struct{}
 	val  T
 	err  error
+}
+
+// newCall returns a call that fails with errEnded until its function returns.
+func newCall[T any]() *call[T] {
+	return &call[T]{done: make(chan struct{}), err: errEnded}
 }
 
 // wait returns the result of c, or the abandonment of the caller of ctx when
@@ -37,17 +46,19 @@ func (c *call[T]) wait(ctx context.Context) (T, error) {
 	}
 }
 
-// Call returns the result of fn, run in a goroutine of its own, which then hands a
-// failure to failed: no caller waits for failed, and a goroutine started only for it
+// Call returns the result of fn, run in a goroutine of its own, which hands a failure,
+// such as a fn that ends it, to failed: no caller waits for failed, whose own goroutine
 // would begin too late in a program that ends on the failure.
 func Call[T any](fn func() (T, error), failed func(err error)) (T, error) {
-	c := &call[T]{done: make(chan struct{})}
+	c := newCall[T]()
 	go func() {
+		defer func() {
+			close(c.done)
+			if c.err != nil {
+				failed(c.err)
+			}
+		}()
 		c.val, c.err = fn()
-		close(c.done)
-		if c.err != nil {
-			failed(c.err)
-		}
 	}()
 	<-c.done
 	return c.val, c.err
@@ -107,7 +118,7 @@ func (g *Group[T]) enter(ctx context.Context, timeout time.Duration, fn Func[T],
 	if c != nil || slices.ContainsFunc(pauses, func(p *retry.Backoff) bool { return p.Waiting(now) }) {
 		return c
 	}
-	c = &call[T]{done: make(chan struct{})}
+	c = newCall[T]()
 	g.current.Store(c)
 	go g.run(ctx, timeout, c, fn)
 	return c
@@ -117,10 +128,12 @@ func (g *Group[T]) enter(ctx context.Context, timeout time.Duration, fn Func[T],
 // call in flight clears it, so no lock orders the clearing.
 func (g *Group[T]) run(ctx context.Context, timeout time.Duration, c *call[T], fn Func[T]) {
 	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-	defer cancel()
+	defer func() {
+		cancel()
+		g.current.Store(nil)
+		close(c.done)
+	}()
 	c.val, c.err = fn(callCtx)
-	g.current.Store(nil)
-	close(c.done)
 }
 
 // abandoned reports why the caller of ctx stopped waiting.
