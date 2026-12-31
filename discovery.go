@@ -102,7 +102,7 @@ func (i *issuer) discover(ctx context.Context) (*serverMetadata, error) {
 			continue
 		}
 		if md.iss != i.url {
-			errs = append(errs, fmt.Errorf("%w: %q", errIssuerMismatch, md.iss))
+			errs = append(errs, fmt.Errorf("%w: %.256q", errIssuerMismatch, md.iss))
 			continue
 		}
 		return md, nil
@@ -161,7 +161,7 @@ func sameOrigin(base *url.URL, raw string) error {
 		return fmt.Errorf("endpoint: %w", err)
 	}
 	if !netguard.SameOrigin(u, base) {
-		return fmt.Errorf("%w: %s", errCrossOrigin, u.Redacted())
+		return fmt.Errorf("%w: %.256s", errCrossOrigin, u.Redacted())
 	}
 	return nil
 }

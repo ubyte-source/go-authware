@@ -53,13 +53,13 @@ cloud metadata services. It defends against:
 
 - **Outbound URL policy.** An issuer that is fetched, JWKS, discovered endpoints,
   facade upstream and `cred` token and login URLs must be `https`, or `http` to
-  `localhost`, `127.0.0.0/8` or `::1`, and must not carry userinfo. Only
-  `cred` cloud metadata endpoints may also be plain `http` to a link-local
-  address or `metadata.google.internal`. Every outbound client is a copy of
-  the configured one that refuses redirects, so the checked URL is the one
-  contacted; where `HTTP_PROXY` is set, `NO_PROXY` must name the host of a
-  cloud metadata service. An error of the policy never echoes the URL it
-  refuses. `CheckOutboundURL` applies the same policy to a service's own URLs.
+  `localhost`, `127.0.0.0/8` or `::1`, and must not carry userinfo. Only `cred`
+  cloud metadata endpoints may also be plain `http` to a link-local address or
+  `metadata.google.internal`. Every outbound client is a copy of the configured
+  one that refuses redirects, so the checked URL is the one contacted; where
+  `HTTP_PROXY` is set, `NO_PROXY` must name the host of a cloud metadata service.
+  An error of the policy names no more of the URL it refuses than its scheme and
+  host. `CheckOutboundURL` applies the same policy to a service's own URLs.
 - **Outbound signing.** `cred.NewTransport` sends no request that follows a
   redirect: the client that follows one gets `cred.ErrRedirect`, so neither the
   credential nor the body reaches the redirect's target.
@@ -71,7 +71,9 @@ cloud metadata services. It defends against:
   dotted type as `#` and the hex of its DER on every Go version.
 - **Discovery pinning.** The discovered `issuer` must equal the configured
   issuer exactly, and `jwks_uri`, `authorization_endpoint` and
-  `token_endpoint` must share the issuer's scheme, host and port.
+  `token_endpoint` must share the issuer's scheme, host and port: the case
+  of ASCII letters aside, a host is the same only when it is spelled the
+  same, since punycode keeps apart letters that Unicode folds together.
 - **Strict JWT parsing.** Tokens over 16 KiB are refused before decoding;
   segments are strict base64url; header and payload are UTF-8 JSON objects
   without duplicate members or lone surrogate escapes, nested at most 32
@@ -85,9 +87,11 @@ cloud metadata services. It defends against:
   salts must equal the hash length.
 - **Key hygiene.** JWKS keys are skipped unless usable for verification:
   RSA 2048 to 8192 bits with an odd exponent from 3 to 2^31-1, EC points on
-  P-256, P-384 or P-521 with full-length coordinates, 32-byte Ed25519 keys,
-  `use` absent or `sig`, `key_ops` absent or containing `verify`. A token
-  without `kid` needs exactly one compatible key.
+  P-256, P-384 or P-521 with full-length coordinates, Ed25519 keys of
+  32 bytes, of which nothing else is checked, `use` absent or `sig`,
+  `key_ops` absent or containing `verify`. A token needs exactly one
+  compatible key, among those of its `kid` when it has one; a key that the
+  set lists twice is one.
 - **Claim policy.** `iss` exact, `aud` required, `exp` required with
   `ClockSkew`, `nbf` and `iat` bounded, time claims numbers from 0 to 2^53,
   `at_hash` or `c_hash`, or `nonce` without any of `scope`, `scp` or
@@ -109,13 +113,15 @@ cloud metadata services. It defends against:
 - **Key availability.** Key and issuer metadata fetches are single-flighted,
   detached from the caller and bounded by `FetchTimeout`. Stale keys and
   metadata are served while fetches fail until 24h after their fetch, so a
-  `KeysCacheTTL` of 24h or more serves nothing stale; failed fetches back
-  off for 30s, and a missing key forces at most one refresh every 30s,
-  which the tokens that need the key wait for. Unavailable keys answer 503
-  with `Retry-After`, never a verification bypass, and so does a missing key
-  when its forced refresh fails or a failed fetch backs off;
-  `Config.ErrorLog` receives every failed fetch, also while stale values are
-  served.
+  `KeysCacheTTL` of 24h or more serves nothing stale. An empty key set is a
+  failed fetch, so a key withdrawn by one is trusted until then; a token
+  waits for a fetch that is due, `FetchTimeout` at most, also when a stale
+  key could verify it. Failed fetches back off for 30s, and a missing key
+  forces at most one refresh every 30s, which the tokens that need the key
+  wait for. Unavailable keys answer 503 with `Retry-After`, never a
+  verification bypass, and so does a missing key when its forced refresh
+  fails or a failed fetch backs off; `Config.ErrorLog` receives every failed
+  fetch, also while stale values are served.
 - **Constant-time comparison.** Bearer tokens and API keys compare SHA-256
   digests with `crypto/subtle`, once the `Authorization` scheme matched as
   an ASCII token; HMAC signatures, replay MACs and `secret.Value.Equal` are
@@ -154,26 +160,31 @@ cloud metadata services. It defends against:
   prints its type for `%T` and the address it holds, never the secret, for
   `%p`, for `%w` and inside an unexported field; `NewRedactor` and
   `RedactHeader` mask sensitive log attributes and headers, and `NewRedactor`
-  logs URLs without their password or the values of credential query and
-  fragment parameters, URL-valued headers (`Location`, `Content-Location`,
-  `Referer`) included, and requests and responses as method or status, masked
-  URL and masked header; `cred.Token` logs only its type and expiry. The error
-  text of a token, login, metadata or key request whose send, read or close
-  fails names its URL without the query and holds no word of an answer that
-  net/http cannot parse. That of a login quotes no answer. Of an answer that
-  is not 2xx, that of a key or issuer metadata request quotes only the OAuth
-  error code, and that of a token or metadata service request the code and the
-  description; if the request went out with a query, each ends at a `?` past
-  an XML declaration or at a `name=` of that query, so a key that the answer
-  repeats with neither before it is quoted. Of a refused 2xx answer, both
-  quote the value at fault, such as a `kty`, an issuer or a `token_type`.
+  logs URLs without their password or the values of credential parameters of a
+  query, a fragment or a query inside one, URL-valued headers (`Location`,
+  `Content-Location`, `Referer`) included, and requests and responses as
+  method or status, masked URL and masked header; `cred.Token` logs only its
+  type and expiry. The error text of a token, login, metadata or key request
+  whose send, read or close fails names its URL without the query and holds no
+  word of an answer that net/http cannot parse. That of a login quotes no
+  answer. Of an answer that is not 2xx, that of a key or issuer metadata
+  request quotes only the OAuth error code, and that of a token or metadata
+  service request the code and the description; if the request went out with a
+  query, each ends at a `?` past an XML declaration or at a `name=` of that
+  query, so a key that the answer repeats with neither before it is quoted. Of
+  a refused 2xx answer, both quote up to 256 characters of the value at fault,
+  such as a `kty`, an issuer or a `token_type`.
 - **Anti-replay.** `replay` binds method, host, request URI, body digest,
   timestamp and nonce under HMAC-SHA256, checks the MAC before recording
   the nonce and the window again after it, so a replay whose body outlasts
   the nonce's record is refused, and its memory store fails closed when
   full instead of evicting live nonces. The window and the store follow the
   wall clock: one set back admits again a request whose nonce the store has
-  dropped, so let the time service slew it.
+  dropped, so let the time service slew it. A memory store starts empty
+  with its program, so a request captured before a restart passes once more
+  until its window ends, and the verifiers that share a store take one
+  window, since a longer one admits a request whose nonce another let
+  expire.
 - **Refresh token rotation.** `cred.NewRefreshToken` serializes exchanges
   and saves a rotated refresh token before returning the access token,
   refusing the answer for another member or presenting it; while the store
@@ -224,6 +235,7 @@ cloud metadata services. It defends against:
 | Token endpoint, login, metadata and discovery error answer read (`cred`, root) | 4 KiB |
 | `cred.NewTransport` 401 answer drained before its retry | 4 KiB |
 | Token endpoint error code and description kept | 256 bytes each; none of a login |
+| Refused value of a token, a JWK, the issuer metadata or a token answer that an error quotes | 256 characters |
 | Tenant of a login (`cred.CheckTenant`) | 1 to 256 bytes of UTF-8 |
 | Tenants whose login session is kept (`cred.NewLogin`) | 1024 sessions |
 | Logins that wait for the one that runs | a queue of 1024, each for `Timeout` at most |
@@ -240,7 +252,7 @@ cloud metadata services. It defends against:
 | Key cache TTL (`KeysCacheTTL`) | 5m default |
 | Fetch timeout (`FetchTimeout`, `Timeout` of each `cred` source) | 10s default |
 | Stale keys and issuer metadata served while fetches fail | until 24h after their fetch |
-| Backoff after a failed key or metadata fetch, a failed `cred.CachedSource` refresh, or a login without an answer or answered with 5xx | 30s |
+| Backoff after a failed key or metadata fetch, a failed `cred.CachedSource` refresh, or a login without an answer or answered with 5xx | 30s; after a refresh, until the cached token expires when that comes first |
 | Forced key refresh interval | 30s minimum |
 | Token of a `cred.CachedSource`, session of a tenant (`cred.NewLogin`) dropped after a 401 | one every 30s |
 | Time claims | 0 to 2^53 seconds |

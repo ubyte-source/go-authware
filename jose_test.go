@@ -142,16 +142,19 @@ func TestParseJWSBuffer(t *testing.T) {
 	}
 }
 
-// TestParseHeaderQuotesWhatItRefuses names an alg or a typ that a token made up in the
-// refusal, which a log may hold, without the line break in it.
+// TestParseHeaderQuotesWhatItRefuses names 256 characters of an alg or a typ that a
+// token made up in the refusal, which a log may hold, without the line break in it.
 func TestParseHeaderQuotesWhatItRefuses(t *testing.T) {
+	quoted := strings.Repeat("x", quotedChars)
 	for header, want := range map[string]string{
-		`{"alg":"none\nx"}`:             `unsupported JWT algorithm: "none\nx"`,
-		`{"alg":"ES256","typ":"JWT\n"}`: `invalid JWT typ header: "JWT\n"`,
-		`{"kid":"k"}`:                   "malformed token: no alg",
-		`{"alg":5}`:                     "malformed token: alg is not a string",
-		`{"alg":"HS256","kid":7}`:       "malformed token: kid is not a string",
-		`{"alg":"HS256","typ":1}`:       "malformed token: typ is not a string",
+		`{"alg":"` + quoted + `y"}`:               `unsupported JWT algorithm: "` + quoted + `"`,
+		`{"alg":"ES256","typ":"` + quoted + `y"}`: `invalid JWT typ header: "` + quoted + `"`,
+		`{"alg":"none\nx"}`:                       `unsupported JWT algorithm: "none\nx"`,
+		`{"alg":"ES256","typ":"JWT\n"}`:           `invalid JWT typ header: "JWT\n"`,
+		`{"kid":"k"}`:                             "malformed token: no alg",
+		`{"alg":5}`:                               "malformed token: alg is not a string",
+		`{"alg":"HS256","kid":7}`:                 "malformed token: kid is not a string",
+		`{"alg":"HS256","typ":1}`:                 "malformed token: typ is not a string",
 	} {
 		if _, err := parseHeader(header); err == nil || err.Error() != want {
 			t.Errorf("parseHeader(%s) = %v, want %s", header, err, want)

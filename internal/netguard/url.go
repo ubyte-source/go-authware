@@ -17,7 +17,7 @@ const (
 
 // Check parses raw and returns it when it is an absolute https URL, or an
 // http URL to a loopback host, put in lower case, with a host and no userinfo.
-// Errors wrap insecure and never echo raw, which may carry credentials.
+// Errors wrap insecure and name no more of raw than its scheme and host.
 func Check(raw string, insecure error) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -49,11 +49,17 @@ func isLoopback(host string) bool {
 	return addr == netip.IPv6Loopback() || (addr.Is4() && addr.IsLoopback())
 }
 
-// SameOrigin reports whether the parsed http or https URLs a and b share scheme,
-// host compared case-insensitively, and effective port.
+// SameOrigin reports whether the parsed http or https URLs a and b share scheme, host
+// and effective port.
 func SameOrigin(a, b *url.URL) bool {
-	return a.Scheme == b.Scheme && strings.EqualFold(a.Hostname(), b.Hostname()) &&
-		effectivePort(a) == effectivePort(b)
+	return a.Scheme == b.Scheme && sameHost(a.Hostname(), b.Hostname()) && effectivePort(a) == effectivePort(b)
+}
+
+// sameHost reports whether a and b are one host name, in any case when both are ASCII:
+// two others that Unicode folds together may reach two hosts, as punycode tells apart
+// letters such as the two lower-case sigmas.
+func sameHost(a, b string) bool {
+	return a == b || SentAsIs(a) && SentAsIs(b) && strings.EqualFold(a, b)
 }
 
 // effectivePort returns the explicit port of u or the default of its scheme.

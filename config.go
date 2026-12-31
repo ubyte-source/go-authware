@@ -29,8 +29,9 @@ const (
 	ModeMTLS Mode = "mtls"
 )
 
-// Config selects the mode and carries its settings; the sections of the
-// other modes must stay empty.
+// Config selects the mode and carries its settings; the sections of the other modes
+// must stay empty. The transport of HTTPClient and the handler of ErrorLog also run in
+// goroutines of the Gate, where no server recovers a panic.
 type Config struct {
 	// HTTPClient is the base of every outbound fetch; New uses a guarded copy.
 	HTTPClient *http.Client

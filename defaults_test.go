@@ -63,6 +63,10 @@ func answerProbes() map[string][]string {
 		},
 		"`cred.NewTransport` 401 answer drained before its retry": {"cred:TestDrain"},
 		"Token endpoint error code and description kept":          {"internal/oauthwire:TestErrorMembersTruncates"},
+		"Refused value of a token, a JWK, the issuer metadata or a token answer that an error quotes": {
+			".:TestParseHeaderQuotesWhatItRefuses", ".:TestParseJWKNamesTheFault", ".:TestIssuerDiscoverRejects",
+			"cred:TestTokenValidate",
+		},
 		"`replay` body read":           {"replay:TestSignerSignAllocs", "replay:TestBodyDigest"},
 		"Secrets file (`secret.File`)": {"secret:TestDecodeFileLimit", "secret:TestFileRefusesSpecialFiles"},
 		"`cred.NewSigV4` signed body": {

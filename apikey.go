@@ -11,8 +11,9 @@ type APIKeyConfig struct {
 	// Key (AUTH_APIKEY) is the shared API key: a header value of at least 32
 	// bytes.
 	Key secret.Value
-	// Header (AUTH_APIKEY_HEADER) carries the key; default X-Api-Key. Without
-	// it, the key of an Authorization: ApiKey header is read.
+	// Header (AUTH_APIKEY_HEADER) carries the key; default X-Api-Key. Without it, the
+	// key of an Authorization: ApiKey header is read, the only one when it is Host,
+	// which net/http keeps out of the headers.
 	Header string
 }
 

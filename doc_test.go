@@ -1323,6 +1323,9 @@ const anyValue = "x"
 
 const jsonNull = "null"
 
+// quotedChars is how much of a value that a document or a token holds a refusal quotes.
+const quotedChars = 256
+
 const emptyObject = "{}"
 
 // Documented durations: the key cache TTL and fetch timeout defaults, and the

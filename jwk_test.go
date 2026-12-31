@@ -179,11 +179,22 @@ func TestParseJWKNamesTheFault(t *testing.T) {
 	padded := func(key map[string]any, member string) map[string]any {
 		return withMembers(key, map[string]any{member: stringMember(key, member) + "="})
 	}
+	quoted := strings.Repeat("x", quotedChars)
 	for _, tc := range []struct {
 		members map[string]any
 		want    string
 		refusal error // the refusal built once, or errUnusableKey for a text built per call
 	}{
+		{withMembers(rsaJWK, map[string]any{testMemberKty: quoted + "y"}), `unusable JWK: kty "` + quoted + `"`,
+			errUnusableKey},
+		{withMembers(rsaJWK, map[string]any{testMemberUse: quoted}), `unusable JWK: use "` + quoted[1:],
+			errUnusableKey},
+		{withMembers(rsaJWK, map[string]any{memberAlg: quoted + "y"}), `unusable JWK: alg "` + quoted +
+			`" does not fit the key`, errUnusableKey},
+		{withMembers(ecJWK, map[string]any{testMemberCrv: quoted + "y"}), `unusable JWK: crv "` + quoted + `"`,
+			errUnusableKey},
+		{withMembers(edJWK, map[string]any{testMemberCrv: quoted + "y"}), `unusable JWK: crv "` + quoted + `"`,
+			errUnusableKey},
 		{padded(rsaJWK, memberN), "unusable JWK: parameter n is not base64url", errParamN},
 		{padded(rsaJWK, memberE), "unusable JWK: parameter e is not base64url", errParamE},
 		{withMembers(rsaJWK, map[string]any{memberN: 5}), "unusable JWK: n is not a string", errUnusableKey},
@@ -404,6 +415,13 @@ func TestJWKSetMatch(t *testing.T) {
 		{[]map[string]any{rsa1, rsa2}, "", algRS256, errAmbiguousKey, 0},
 		{[]map[string]any{rsa1, rsa2}, "", algRS384, nil, 0},
 		{[]map[string]any{rsa1, twin}, kidR1, algRS256, errAmbiguousKey, 0},
+		{[]map[string]any{rsa1, withMembers(rsa1, map[string]any{memberAlg: algRS256})}, kidR1, algRS256, nil, 1},
+		{[]map[string]any{rsa1, rsa1, twin}, kidR1, algRS256, errAmbiguousKey, 0},
+		{[]map[string]any{ec, rsa1, ec}, "e", algES384, nil, 2},
+		{[]map[string]any{noKid, noKid}, "", algEdDSA, nil, 1},
+		{[]map[string]any{rsa1, nearKey(t, rsa1)}, kidR1, algRS256, errAmbiguousKey, 0},
+		{[]map[string]any{ec, nearKey(t, ec)}, "e", algES384, errAmbiguousKey, 0},
+		{[]map[string]any{noKid, nearKey(t, noKid)}, "", algEdDSA, errAmbiguousKey, 0},
 	}
 	for _, tc := range tests {
 		set, err := parseJWKS(string(jwksDocument(t, tc.keys...)))
@@ -427,6 +445,23 @@ func TestJWKSetMatch(t *testing.T) {
 			t.Errorf("match(%q) of the key %s = %+v, %v; want nil, %v", kid, kidR1, k, err, errNoKey)
 		}
 	}
+}
+
+// nearKey returns the JWK of the key that differs from key, a P-384 one when elliptic,
+// in one parameter alone: the exponent, the sign of y, or a bit of the Ed25519 point.
+func nearKey(t *testing.T, key map[string]any) map[string]any {
+	t.Helper()
+	member := map[string]string{"RSA": memberE, "EC": memberY, "OKP": memberX}[stringMember(key, testMemberKty)]
+	b, err := base64.RawURLEncoding.DecodeString(stringMember(key, member))
+	if err != nil {
+		t.Fatalf("DecodeString(%s of %v) = %v, want its bytes", member, key, err)
+	}
+	if member == memberY {
+		new(big.Int).Sub(elliptic.P384().Params().P, new(big.Int).SetBytes(b)).FillBytes(b)
+	} else {
+		b[len(b)-1] ^= 2
+	}
+	return withMembers(key, map[string]any{member: base64.RawURLEncoding.EncodeToString(b)})
 }
 
 // TestKeyParam refuses the standard base64 alphabet, one more character and bits past
@@ -557,11 +592,15 @@ func indexedKeys(set *jwkSet) int {
 	return n
 }
 
-// referenceKey reports, through encoding/json and crypto, whether parseJWKS
-// must keep the JWK raw, and its kid and alg.
+// referenceKey reports, through encoding/json and crypto, whether parseJWKS must keep
+// the JWK raw, whose null members count as absent, and its kid and alg.
 func referenceKey(raw json.RawMessage) (referenceJWK, bool) {
 	var m map[string]json.RawMessage
-	if json.Unmarshal(raw, &m) != nil || !referenceUse(m) {
+	if json.Unmarshal(raw, &m) != nil {
+		return referenceJWK{}, false
+	}
+	maps.DeleteFunc(m, func(_ string, value json.RawMessage) bool { return string(value) == jsonNull })
+	if !referenceUse(m) {
 		return referenceJWK{}, false
 	}
 	str, ok := referenceStrings(m)
