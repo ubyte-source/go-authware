@@ -237,6 +237,7 @@ func checkAnswer(t *testing.T, body string, tok *Token, err error, before time.T
 func FuzzParseAccessToken(f *testing.F) {
 	for _, seed := range []string{
 		okToken, `{"access_token":"at","token_type":"MAC","expires_in":"60"}`,
+		`{"access_token":"at","token_type":"bEARER"}`,
 		`{"access_token":"at","expires_in":null}`, `{"token_type":"Bearer"}`, `{"access_token":"a\r\nb"}`,
 		`{"access_token":"at","expires_in":0}`, `{"access_token":"at","expires_in":1e-700000000}`,
 		`{"access_token":"at","expires_on":"1700000000"}`, `{"access_token":"at","access_token":"bt"}`, `[]`,
