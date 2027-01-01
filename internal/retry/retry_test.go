@@ -133,6 +133,32 @@ func TestBackoffConcurrent(t *testing.T) {
 	wg.Wait()
 }
 
+// TestBackoffClaimKeepsAConcurrentHold races a claim and a failure on one Backoff after
+// the other: whichever comes first, the pause of the failure stays.
+func TestBackoffClaimKeepsAConcurrentHold(t *testing.T) {
+	t.Parallel()
+	backoffs := make([]Backoff, 200_000)
+	var racing sync.WaitGroup
+	for range 2 {
+		racing.Go(func() {
+			for i := range backoffs {
+				backoffs[i].Claim(epoch())
+			}
+		})
+	}
+	racing.Go(func() {
+		for i := range backoffs {
+			backoffs[i].Hold(epoch().Add(pause + 1))
+		}
+	})
+	racing.Wait()
+	for i := range backoffs {
+		if !backoffs[i].Waiting(epoch().Add(pause)) {
+			t.Fatalf("Waiting at the end of the claim's pause = false on Backoff %d, want the pause of the failure", i)
+		}
+	}
+}
+
 // TestBackoffClaimAfterConcurrentHold replays a claim whose load a failure follows
 // before its swap: the claim starts no pause, and the pause of the failure stays.
 func TestBackoffClaimAfterConcurrentHold(t *testing.T) {

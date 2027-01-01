@@ -197,6 +197,27 @@ func TestFacadeRecordWarnsOnce(t *testing.T) {
 	})
 }
 
+// TestFacadeRecordWarnsOnceConcurrently races callers for the record of one unusable
+// metadata after the other: one of them warns.
+func TestFacadeRecordWarnsOnceConcurrently(t *testing.T) {
+	var logs logCapture
+	cfg := facadeConfig(newFakeIDP(t))
+	cfg.ErrorLog = slog.New(&logs)
+	f := testFacade(t, cfg)
+	metadata := make([]serverMetadata, 5_000)
+	atOnce(func() {
+		for i := range metadata {
+			if _, err := f.record(t.Context(), &metadata[i]); !errors.Is(err, errUpstreamEndpoint) {
+				t.Errorf("record of a metadata without endpoints = %v, want errUpstreamEndpoint", err)
+				return
+			}
+		}
+	})
+	if got := len(logs.logged()); got != len(metadata) {
+		t.Errorf("%d callers of each of %d metadata logged %d warnings, want one each", callers, len(metadata), got)
+	}
+}
+
 func BenchmarkFacadeEndpoints(b *testing.B) {
 	idp := newFakeIDP(b)
 	f := testFacade(b, facadeConfig(idp))

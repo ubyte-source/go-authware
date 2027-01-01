@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -539,6 +540,35 @@ func TestCachedSourceDrop(t *testing.T) {
 			t.Fatalf("drop of the entry seen before the refresh = %+v, want %+v kept", got, refreshed)
 		}
 	})
+}
+
+// TestCachedSourceInvalidateKeepsAConcurrentRefresh races an Invalidate and the refresh
+// of the token it drops, on one cache after the other: the new token always stays.
+func TestCachedSourceInvalidateKeepsAConcurrentRefresh(t *testing.T) {
+	stale, next := new(Token), new(Token)
+	caches, seen := make([]CachedSource, 100_000), &entry{tok: stale}
+	for i := range caches {
+		caches[i].cur.Store(seen)
+	}
+	var racing sync.WaitGroup
+	racing.Go(func() {
+		for i := range caches {
+			caches[i].Invalidate(stale)
+		}
+	})
+	racing.Go(func() {
+		for i := range caches {
+			if c, e := &caches[i], (&entry{tok: next}); !c.replace(seen, e) {
+				c.replace(c.cur.Load(), e)
+			}
+		}
+	})
+	racing.Wait()
+	for i := range caches {
+		if caches[i].cur.Load().tok != next {
+			t.Fatalf("cache %d lost the token refreshed beside an Invalidate of the last one", i)
+		}
+	}
 }
 
 // TestCachedSourceFetchKeepsAConcurrentDrop drops the token due for refresh while its
