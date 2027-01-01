@@ -223,7 +223,7 @@ func TestNewRedactorSeveralValues(t *testing.T) {
 
 // TestNewRedactorLocations logs a URL with credentials in its fragment and a redirect
 // whose URL-valued headers carry them, one in the query of a fragment: each renders
-// without them.
+// without them, and a header that carries no URL as it is.
 func TestNewRedactorLocations(t *testing.T) {
 	fragmentURL, err := url.Parse("https://u:" + leaked + "@app.example/cb?state=s#access_token=a%26" + leaked +
 		"&id_token=" + leaked + "&token_type=Bearer")
@@ -234,7 +234,6 @@ func TestNewRedactorLocations(t *testing.T) {
 		"Location":         {"https://app.example/cb?code=" + leaked + "&state=s", "http://bad host/?code=" + leaked},
 		"Content-Location": {"/x#access_token=" + leaked, "/#/a?b?access_token=" + leaked + "&c=1"},
 		"Referer":          {"https://u:" + leaked + "@r.example/?password=" + leaked},
-		headerID:           {"?code=7"},
 	}}
 	for name, tc := range map[string]struct {
 		log  func(*slog.Logger)
@@ -245,7 +244,10 @@ func TestNewRedactorLocations(t *testing.T) {
 		"redirect": {func(l *slog.Logger) { l.Info(logMessage, slog.Any(logKey, redirect)) },
 			`v.header="map[Content-Location:[/x#access_token=*** /#/a?b?access_token=***&c=1] ` +
 				`Location:[https://app.example/cb?code=***&state=s ***] ` +
-				`Referer:[https://u:xxxxx@r.example/?password=***] X-Id:[?code=7]]"`},
+				`Referer:[https://u:xxxxx@r.example/?password=***]]"`},
+		"no location": {func(l *slog.Logger) {
+			l.Info(logMessage, slog.Any(logKey, http.Header{headerID: {"?code=7"}}))
+		}, `v="map[X-Id:[?code=7]]"`},
 	} {
 		if out := redactedLog(t, tc.log); !strings.Contains(out, tc.want) {
 			t.Errorf("%s: log = %s, want %q in it", name, out, tc.want)
