@@ -1035,9 +1035,9 @@ const (
 	signedNames = 15
 )
 
-// TestSigV4SignAllocs signs at signAllocs one pair, five escaped pairs with five
-// headers, Connection included, and eight pairs with 15 header names; a ninth pair, a
-// sixteenth name or the body hash of S3, whose path is read decoded, costs one more.
+// TestSigV4SignAllocs signs at signAllocs one pair, five escaped ones with headers of
+// one value and of two, and eight with 15 header names; a ninth pair, a sixteenth name
+// or the body hash of S3, whose path is read decoded, costs one more.
 func TestSigV4SignAllocs(t *testing.T) {
 	s := newTestSigV4(t, testService, "")
 	// request returns a bodiless GET of n query pairs whose header map, once signed,
@@ -1058,6 +1058,7 @@ func TestSigV4SignAllocs(t *testing.T) {
 	for _, name := range []string{"X-One", "X-Two", "Content-Type", "x-lower"} {
 		five.Header.Set(name, "v  v")
 	}
+	five.Header.Add("X-One", strings.Repeat("v", 99))
 	five.Header.Set(connectionHeader, "X-Two")
 	photo := newReq(t, http.MethodGet, "https://bucket.s3.amazonaws.com/my%20photo?a=1", http.NoBody)
 	for _, tc := range []struct {
