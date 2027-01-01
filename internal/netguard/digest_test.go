@@ -98,7 +98,8 @@ func TestDigesterDigestStreams(t *testing.T) {
 }
 
 // TestDigesterDigestAllocs pins the pooled scratch of a streamed copy: a 10 KB copy
-// streams through it and allocates nothing, nor does a copy past the limit.
+// streams through it and allocates nothing, nor does a copy past the limit. A body
+// without GetBody takes the room for the size it declares once, and what holds it.
 func TestDigesterDigestAllocs(t *testing.T) {
 	var d Digester
 	var s strings.Reader
@@ -112,6 +113,14 @@ func TestDigesterDigestAllocs(t *testing.T) {
 		}
 		if _, err := d.Digest(r, int64(len(large))-1, errTooLarge); !errors.Is(err, errTooLarge) {
 			t.Fatalf("Digest past the limit = %v, want errTooLarge", err)
+		}
+	})
+	// Four allocations: the room, then the reader, the NopCloser and the GetBody of it.
+	assertAllocs(t, 4, func() {
+		s.Reset(large[:readHint])
+		r.Body, r.GetBody, r.ContentLength = copied, nil, readHint
+		if _, err := d.Digest(r, readHint, errTooLarge); err != nil {
+			t.Fatalf("Digest without GetBody = %v, want the digest", err)
 		}
 	})
 }

@@ -44,6 +44,9 @@ const (
 	pastLimit = "123456"
 )
 
+// readHint is the most room a declared size makes, 8 KiB.
+const readHint = 8 << 10
+
 var (
 	errRead  = errors.New("test: read failed")
 	errClose = errors.New("test: close failed")

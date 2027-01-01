@@ -13,9 +13,6 @@ import (
 	"testing/iotest"
 )
 
-// readHint is the most room a declared size makes, 8 KiB.
-const readHint = 8 << 10
-
 // inbound returns a request with body, declared to be of length bytes.
 func inbound(t *testing.T, body io.Reader, length int64) *http.Request {
 	t.Helper()
@@ -121,8 +118,10 @@ func TestReadSizedFailing(t *testing.T) {
 func TestReadClose(t *testing.T) {
 	t.Parallel()
 	rc := &trackedBody{Reader: strings.NewReader(atLimit)}
-	if got, err := ReadClose(rc, 0, testLimit, errTooLarge); err != nil || string(got) != atLimit || rc.closes != 1 {
-		t.Fatalf("ReadClose = %q, %v after %d closes, want the body after 1", got, err, rc.closes)
+	if got, err := ReadClose(rc, testLimit, testLimit, errTooLarge); err != nil || string(got) != atLimit ||
+		cap(got) != testLimit+1 || rc.closes != 1 {
+		t.Fatalf("ReadClose = %q, %v in %d bytes after %d closes, want the body in %d after 1", got, err, cap(got),
+			rc.closes, testLimit+1)
 	}
 	tests := []struct {
 		name string
