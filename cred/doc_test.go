@@ -164,7 +164,7 @@ type referenceAnswer struct {
 
 // readAnswer reads the strict JSON object body with encoding/json; nil unless
 // access_token is a header value, token_type empty or a token, refresh_token a
-// string and expires_in a positive number.
+// string and expires_in a positive number. Bearer in any case is read as Bearer.
 func readAnswer(body string) *referenceAnswer {
 	members, ok := strictMembers(body)
 	a := &referenceAnswer{}
@@ -176,6 +176,9 @@ func readAnswer(body string) *referenceAnswer {
 	}
 	if !ok || !syntax.IsFieldValue(a.access) || a.scheme != "" && !syntax.IsToken(a.scheme) {
 		return nil
+	}
+	if strings.EqualFold(a.scheme, "bearer") {
+		a.scheme = "Bearer"
 	}
 	return a
 }
