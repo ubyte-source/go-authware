@@ -205,19 +205,24 @@ func TestNewRedactorMasksCopies(t *testing.T) {
 	}
 }
 
-// TestNewRedactorSeveralValues masks each attribute of a record, whatever comes before
-// it, and renders the nil values as they are.
+// TestNewRedactorSeveralValues masks each attribute of a record and of a logger,
+// whatever comes before it, and renders the nil values as they are.
 func TestNewRedactorSeveralValues(t *testing.T) {
-	out := redactedLog(t, func(l *slog.Logger) {
-		l.Info(logMessage, slog.String("cookie", leaked), slog.Any(logKey, headerValuer{}),
-			slog.Any("h", http.Header{headerAuthorization: {leaked}}), slog.Any("a", (*url.URL)(nil)),
-			slog.Any("b", (*http.Request)(nil)), slog.Any("c", (*http.Response)(nil)),
-			slog.Any("d", (*http.Header)(nil)), slog.Any("e", (*url.Userinfo)(nil)), slog.String("cookie", leaked))
-	})
+	attrs := []any{
+		slog.String("cookie", leaked), slog.Any(logKey, headerValuer{}),
+		slog.Any("h", http.Header{headerAuthorization: {leaked}}), slog.Any("a", (*url.URL)(nil)),
+		slog.Any("b", (*http.Request)(nil)), slog.Any("c", (*http.Response)(nil)),
+		slog.Any("d", (*http.Header)(nil)), slog.Any("e", (*url.Userinfo)(nil)), slog.String("cookie", leaked),
+	}
 	const want = `cookie=*** v.Authorization=*** v.path=/x h=map[Authorization:[***]] a="" b=<nil> c=<nil> d=<nil> ` +
 		`e="" cookie=***`
-	if !strings.Contains(out, want) {
-		t.Errorf("log = %s, want %s", out, want)
+	for name, log := range map[string]func(*slog.Logger){
+		"record": func(l *slog.Logger) { l.Info(logMessage, attrs...) },
+		"logger": func(l *slog.Logger) { l.With(attrs...).Info(logMessage) },
+	} {
+		if out := redactedLog(t, log); !strings.Contains(out, want) {
+			t.Errorf("log of the attributes of a %s = %s, want %s", name, out, want)
+		}
 	}
 }
 
